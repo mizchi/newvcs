@@ -151,17 +151,28 @@ before:
 - **A push that is sent again gets the answer it got.** The server keeps,
   for the last commit of each push that landed, where it landed. A writer
   that was killed before it heard back repeats the push and goes on.
-- **A push not heard back from can be withdrawn.** Where the writer took
-  its commits back since (a reset past them, an amend, a soft reset and a
-  commit made again), the client does not send them again: it asks
-  `POST /<o>/<r>/withdraw/<ref>?sent=<id of the last commit sent>`, which
-  answers `{"landed":true}` where the push landed, or `{"withdrawn":true}`,
-  and from then on refuses that push (409, `"status":"withdrawn"`) whenever
-  it comes. Asked in one step with every landing, so that a first sending
-  still on its way either landed before or never lands (seventy-fourth
-  round: sent again as noted, a commit taken back landed on the ref, and
-  the push said it had been refused with nothing sent). A key that may
-  write is needed.
+- **A push not heard back from can be withdrawn.** Each push names its
+  sending: `sending=<32 lowercase hex digits>` on `push`, a random name the
+  client draws and keeps with its note of the push until it hears back.
+  Where the writer took its commits back since (a reset past them, an
+  amend, a soft reset and a commit made again), or a sync put them on a
+  newer tip, the client does not send them again: it asks
+  `POST /<o>/<r>/withdraw/<ref>?sent=<id of the last commit sent>&sending=<its name>`,
+  with no body, which answers `{"landed":true}` where any push landed that
+  commit, or `{"withdrawn":true}`, and from then on refuses that sending
+  (409, `"status":"withdrawn"`) whenever it comes, before anything of it is
+  written to the bucket. Asked in one step with every landing, so that a
+  first sending still on its way either landed before or never lands
+  (seventy-fourth round: sent again as noted, a commit taken back landed on
+  the ref, and the push said it had been refused with nothing sent). Only
+  that sending is refused: the same commit sent again, by this writer
+  after bringing it back or by another workspace of its store, lands
+  (seventy-fifth round: withdrawn by its ref and commit alone, the commit
+  could never be pushed again as it was, any key that could write could
+  withdraw another's push, and a withdrawn push's contents were still
+  written to the bucket). A key that may write is needed, and the ref may
+  not be one a rule promotes to. A push from a client that names no
+  sending is never withdrawn, and is sent again as before.
 - **A commit put on a newer tip is put there unsigned**, as Git's rebase
   puts one: its `gpgsig` and `gpgsig-sha256` lines go when its first
   parent changes, and when the server merges a file for it. A signature

@@ -7816,3 +7816,77 @@ server, on a local server.
     ("a statement of union paths is what nv writes, keys and all, or it is refused").
 
 Work was lost five times, and the seventy-fourth is not counted as clean.
+
+## The seventy-fifth round
+
+Kept to the safe range, on e6bf5ac, with the same three random testers and an adversary of the
+server, on a local server.
+
+- **Beside Git**, against Git in a twin directory:
+  - **Work lost inside the range.** A `git revert -n` in the window of a restore, committed by
+    Git after the restore had written (or a `prepare-commit-msg` hook slow enough to let it
+    write first), was taken for a Git commit that had taken the restored files in; the file was
+    put back as the revert had it, and the next commit published that
+    (`beside_git_a_git_revert_committed_after_a_restore_wrote_is_not_taken_for_one_that_took_in_its_files`).
+  - **Work lost inside the range.** A `git merge --squash` stopped on conflicts leaves no
+    `MERGE_HEAD`; `restore pushed` took Git for idle, brought it along, and reset the conflicting
+    paths: the squash commit made after lacked the other side's changes. Bringing Git along waits
+    for what Git is bringing in, a squash message or unmerged entries included
+    (`beside_git_a_squash_merge_stopped_in_a_restores_window_keeps_its_conflicts`).
+  - A restore that was never cut short said it had finished one cut short when a file was saved
+    while it ran; it says the files were saved while it ran, and that the state it set aside has
+    them.
+- **Many writers on a local server** (31,600 commands, 1,291 kills): nothing was lost.
+  - A push not heard back from that was withdrawn was withdrawn for good, by its ref and last
+    commit: brought back (a reset to it, a restore of a mark, a merge of a branch that kept it)
+    or pushed by a second workspace of the store, the commit was refused for ever with a bare
+    `{"status":"withdrawn"}`. Each push now names its sending, and a withdrawal refuses that
+    sending only (`a_push_not_sent_whose_commit_was_taken_back_does_not_publish_it`, and on the
+    server "a push not heard back from is withdrawn: landed, it says so, and not landed, it
+    never lands").
+  - A workspace that went back below a commit it pushed, with nothing committed since, was told
+    it had made the commit again and that a sync takes back what was taken back; the sync
+    brings it back, and that is what is said
+    (`a_push_after_a_reset_below_a_pushed_commit_says_the_sync_brings_it_back`). `pending` there
+    no longer said which commits the push not heard back from had sent
+    (`pending_says_which_commits_a_push_not_heard_back_from_sent`).
+  - A push withdrawn after a sync put its commit on a newer tip said the commit had been taken
+    back (`a_push_not_sent_whose_commit_a_sync_put_on_a_newer_tip_does_not_say_it_was_taken_back`).
+  - A workspace made to follow a ref not there yet could not go back to its own commit: the
+    commit the clone began at was named as made elsewhere
+    (`a_workspace_on_a_new_ref_goes_back_to_its_own_commit`).
+- **Snapshots, restores, checkouts and forks**, against a model of states (274,000 commands,
+  29,700 kills):
+  - **Work lost inside the range.** A file made again, with the same bytes, after a sync was cut
+    short twice and the writer had removed it, was not seen, and the push went without it. What
+    a finishing sync brings is put in the index as the workspace has it
+    (`a_file_made_again_after_a_sync_was_cut_short_twice_is_committed`).
+  - **Work lost inside the range.** A change to a file the cut-short sync had written, put back
+    by the writer as the ref has it, was still listed after the finishing sync, and the next
+    commit published the version undone
+    (`an_edit_undone_after_a_cut_short_sync_was_finished_is_not_published`).
+  - **Work lost inside the range.** A restore cut short twice over a directory the state has as
+    a link kept its own link as a save, and the restore that finished it committed the link
+    while the disk had the directory
+    (`a_restore_cut_short_twice_over_a_link_commits_what_is_on_disk`).
+  - A restore cut short in its writes and then again keeps, as the state it set aside, the state
+    it went from with the writer's edits; that is written down in `docs/limitations.md`.
+- **The server, given its address and nothing else**:
+  - **Work lost inside the range** (with the client). A push held on its way, its commit then
+    taken back, and the workspace pointed at another ref: the withdrawal went to the new ref,
+    and the held sending landed the commit on the old one. A workspace with a push not heard
+    back from does not follow another ref until it hears back; a fork's copy of the note does
+    not name the sending, so a fork never withdraws its parent's push
+    (`a_push_not_heard_back_from_keeps_its_workspace_on_its_ref_but_not_a_fork`).
+  - Any key that could write could withdraw another's push, and the contents of a withdrawn push
+    were still written to the bucket; a withdrawal names the sending, and is checked before
+    anything is written.
+  - A withdrawal took parameters it does not know, a body, names no ref may have, refs a rule
+    promotes to, and answered "withdrawn" for a middle commit of a push that had landed; each is
+    refused, and a commit any landed push carried is "landed".
+  - A statement of union paths naming a path twice was answered 409 and kept aside, and
+    spellings nv never writes (`33188.0`, a key twice) were taken; a statement is taken only as
+    nv writes it, byte for byte, with each path once
+    ("a statement of union paths is what nv writes, keys and all, or it is refused").
+
+Work was lost six times, and the seventy-fifth is not counted as clean.

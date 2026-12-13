@@ -829,7 +829,13 @@
   between. A file the restore did not have to change, and that the writer
   changed in between, it neither records nor writes back: the change stays
   on disk, uncommitted, though the restore says it went to the state
-  (nineteenth round). Until it is finished, `nv status` says it was cut
+  (nineteenth round). Cut short twice, the state it keeps is the state it
+  went from with the writer's edits made since, not the disk exactly as
+  the second run found it: a file the first run had already written is
+  in it as the first run left it, and `nv since` against that state can
+  list as changed what only the restore changed. What the writer edited
+  is in it, and the files and the commit after it are as the state the
+  restore went to (seventy-fifth round). Until it is finished, `nv status` says it was cut
   short and compares the half-written files with what the workspace
   stood on: once (twenty-sixth round, a random tester beside Git, not
   made smaller) it listed as added and changed files that were as the
@@ -1246,11 +1252,26 @@
   hands over at most one answer of commits (16 MiB) from there to the
   tip (thirty-first round).
 - A push not heard back from whose commits a sync has since made again
-  under new ids (settling a clash) is heard back from by `nv push`,
-  which sends it again as it was; `nv sync` finds it only where it
-  landed as it was sent. Until then `restore pushed` is refused, and a
-  sync that stops at a file that cannot be merged says that `nv push`
-  comes first (thirty-first round).
+  under new ids (settling a clash, or putting them on a newer tip) is
+  heard back from by `nv push`, which withdraws the sending where it did
+  not land and pushes the commits as the sync made them; `nv sync` finds
+  it only where it landed as it was sent. Until then `restore pushed` is
+  refused, and a sync that stops at a file that cannot be merged says
+  that `nv push` comes first (thirty-first and seventy-fifth rounds).
+- While a push is not heard back from, the workspace does not follow
+  another ref (`nv remote` to another ref or repository is refused): the
+  sending is asked after, and withdrawn, where it was sent, and asked
+  elsewhere, a sending held on its way landed where it was sent though
+  its commit had been taken back (seventy-fifth round). Where that server
+  is gone for good, the workspace cannot hear back, and a new one is
+  made with `nv clone` (its files are copied over by hand).
+- A fork of a workspace whose push was not heard back from (outside the
+  safe range, which refuses that fork) has the note of the push, without
+  the name of its sending: the fork never withdraws its parent's push,
+  and its own `nv push` sends that push again, as pushes did before the
+  seventy-fourth round. A fork that took the parent's commit back is then
+  refused, as any workspace that went back below a commit on the ref,
+  and its sync brings the commit back.
 - A push that starts a ref from a workspace on history the server does
   not have (imported from Git, or taken from another repository) gives
   the ref that history first, from its first commit (thirty-second
