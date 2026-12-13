@@ -5162,6 +5162,7 @@ compared
   let written = arrived(ws);
   crate::sync_written(&ws.root, written.keys().map(Vec::as_slice))?;
   workspace::Standing::arrived_at(ws, base);
+  crate::limits::die_at("arrive-standing");
   let based = ws.base;
   (ws.pushed, ws.seq, ws.base, ws.head) = (Some(tip), seq, Some(base), Some(head));
   placed.into_index(&mut index);

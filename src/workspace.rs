@@ -7868,6 +7868,12 @@ fn restore_before_sync_now(store: &mut Store, ws: &mut Workspace, author: &str, 
   if !undoing(ws).exists() {
     not_unheard(ws, "undoing the last sync")?;
   }
+  // A sync cut short is finished first, wherever it got to: killed after it kept where the
+  // workspace stood and before the workspace stood where it went, it is not undone already
+  // (seventy-first round: said to be).
+  if !undoing(ws).exists() && arriving(ws).exists() {
+    interrupted_writing(ws)?;
+  }
   let Some(was) = Standing::kept(ws) else {
     return Err(Standing::none_to_undo(ws));
   };

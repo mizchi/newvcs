@@ -8754,6 +8754,21 @@ fn taking_the_ref_s_removal_drops_the_commit_that_edited_the_file_and_keeps_the_
   assert_eq!(pending_said(&mut bob), vec![("Make util return 2".to_string(), vec!["pkg/util.py".to_string()])]);
 }
 
+/// A sync killed after it kept where the workspace stood before it, and before the workspace
+/// stood where it went, is a sync cut short, and `restore before-sync` says so. It said the last
+/// catching-up was undone already, which it was not (seventy-first round).
+#[test]
+fn before_sync_after_a_sync_killed_once_it_kept_where_it_stood_says_the_sync_was_cut_short() {
+  let (_, run) = two_writers("before-sync-killed-standing");
+  assert_eq!(run("w1", "echo o > other.txt && $NV commit . other >/dev/null && $NV push . >/dev/null").0, 0);
+  run("w2", "echo y >> b.txt && $NV commit . mine >/dev/null && (NV_DIE_AT=arrive-standing $NV sync . >/dev/null 2>&1; true)");
+  let (code, said) = run("w2", "$NV restore . before-sync");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("a sync was cut short"), "{said}");
+  let (code, said) = run("w2", "$NV sync . && cat other.txt");
+  assert_eq!(code, 0, "{said}");
+}
+
 /// mizchi/newvcs#93: a sync that takes edits to where the ref moved their file, killed at each
 /// point of its arrival, is finished by the next with the same result: the committed edit in its
 /// commit at the new name, the edit not committed on top of it, and nothing left at the old name.
