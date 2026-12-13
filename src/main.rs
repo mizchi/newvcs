@@ -3033,6 +3033,11 @@ fn main() -> ExitCode {
       eprintln!("{e}");
       ExitCode::from(1)
     }
+    // And a sync cut short as it wrote (seventy-first round).
+    Err(e) if args[0] == "sync" && e.contains(newvcs::remote::SYNC_CUT_SHORT) => {
+      eprintln!("{e}");
+      ExitCode::from(1)
+    }
     Err(e) => {
       eprintln!("{e}");
       ExitCode::from(if exit_as_git { 1 } else { 2 })

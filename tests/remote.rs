@@ -3347,6 +3347,27 @@ fn a_refused_push_does_not_open_a_way_back_past_a_sync() {
   }
 }
 
+/// A sync that fails once it has begun to write the ref's files (a full disk, here a file where a
+/// directory is to be made) did something: it says it was cut short and how it is finished, and
+/// exits 1, not the 2 of a refusal that did nothing (seventy-first round).
+#[test]
+fn a_sync_that_fails_after_writing_says_it_was_cut_short() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_, run) = two_writers("sync-fails-part-way");
+  let pushed = "perl -pi -e 's/^1$/B1/' a.txt && mkdir d && echo x > d/x.txt && $NV commit . 'B' >/dev/null && $NV push . >/dev/null";
+  assert_eq!(run("w2", pushed).0, 0);
+  assert_eq!(run("w1", "echo y > b.txt && $NV commit . 'A' >/dev/null").0, 0);
+  let (_, said) = run("w1", "(NV_PAUSE_AT=arrive-writing $NV sync . 2>&1; echo \"exit $?\") & sleep 1; echo in-the-way > d; wait");
+  assert!(said.contains("exit 1"), "{said}");
+  assert!(said.contains("cut short") && said.contains("nv sync"), "{said}");
+  let (code, said) = run("w1", "rm d && $NV sync . && cat a.txt d/x.txt b.txt");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("B1\n") && said.contains("x\ny\n"), "{said}");
+}
+
 /// As a refused push, so a sync that stops, and a sync undone: after a soft reset below what a
 /// sync brought, the place asked of the ref is the commit the reset went to. Kept as what the
 /// workspace last saw of the ref, it opened a way back past the sync, and the next push took the

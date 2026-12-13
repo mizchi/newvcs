@@ -2285,7 +2285,17 @@ fn log_landed(ws: &Workspace, landed: &[Id]) {
 pub fn sync(store: &mut Store, ws: &mut Workspace, author: &str) -> Result<Synced> {
   refuse_in_stopped_merge(ws, "sync")?;
   let mut finished = None;
-  let synced = sync_on(store, ws, author, &mut finished)?;
+  let synced = sync_on(store, ws, author, &mut finished).map_err(|why| {
+    // Failed once it had begun to write the ref's files (a full disk): it did something, and the
+    // next sync finishes it (seventy-first round: said as a refusal that had done nothing).
+    if workspace::arriving(ws).exists() && !why.contains(SYNC_CUT_SHORT) {
+      format!(
+        "{why}\n{SYNC_CUT_SHORT}: some may be the ref's and others as they were, and nothing is recorded until it is finished. Once what stopped it is put right, `nv sync <dir>` finishes it."
+      )
+    } else {
+      why
+    }
+  })?;
   // A clone this finished is not one cut short any more.
   if ws.base.is_some() {
     let _ = std::fs::remove_file(workspace::cloning(&ws.root));
@@ -2299,6 +2309,9 @@ pub fn sync(store: &mut Store, ws: &mut Workspace, author: &str) -> Result<Synce
   }
   Ok(synced.after(finished))
 }
+
+/// How a sync that failed once it had begun to write says so.
+pub const SYNC_CUT_SHORT: &str = "The sync was cut short while it was writing files here";
 
 /// A push not heard back from whose last commit is where the workspace now knows it stands on the
 /// ref, or below it: it landed. The workspace has pushed, so there is no sync left to undo: going
