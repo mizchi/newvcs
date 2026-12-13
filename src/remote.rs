@@ -4552,6 +4552,18 @@ fn arrive_from(
           Some(link) => link != was && link != target,
           None => dir && target.1.is_some() && !at(store, head_root, path)?.is_some_and(|e| e.is_dir()),
         };
+        // A link made where the ref removes the file, as where it makes the file's directory a
+        // file or a link, is the writer's change as an edit there is: worked out again with it,
+        // it stands in its directory and is named as removed on the ref (seventy-fourth round:
+        // said to stand, the ref's file was written over its directory all the same, "Is a
+        // directory", and every sync after it stopped there).
+        if stands
+          && target.1.is_none()
+          && let Some((mode, bytes)) = &disk
+        {
+          edited.push((path.clone(), Some(Entry { mode: *mode, id: store.put(Kind::Blob, bytes, on_disk.map(|e| e.id))? })));
+          continue;
+        }
         if stands && target != was && !done.stood_over.contains(&name(path)) {
           done.stood_over.push(name(path));
         }

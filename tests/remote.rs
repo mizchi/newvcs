@@ -6452,6 +6452,43 @@ fn a_stop_after_a_push_not_sent_is_settled_like_any() {
   assert!(!run("w1", "$NV git log --format=%s").1.lines().any(|s| s == "w1"), "the commit stopped at is the settled one");
 }
 
+/// Seventy-fourth round: the ref makes a directory a file (or a link), and a file in that
+/// directory is made a link while a sync is cut short. The sync that finished it said the link
+/// stood, and wrote the ref's file over its directory all the same: "Is a directory", every sync
+/// after it the same, with the link never named. An edit of the same file is the writer's change,
+/// on top of what arrives, and named; so is the link.
+#[test]
+fn a_link_made_where_the_ref_removes_a_file_while_a_sync_was_cut_short_is_named_and_stands() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  for (theirs, mine, at) in [
+    ("rm -r d/p && echo file > d/p", "rm d/p/c2 && ln -s c1 d/p/c2", "d/p/c2"),
+    ("rm -r d && ln -s e d", "rm d/p/c2 && ln -s c1 d/p/c2", "d/p/c2"),
+  ] {
+    let (_root, run) = two_writers(&format!("link-where-ref-removes-{}", theirs.len()));
+    assert_eq!(
+      run(
+        "w1",
+        "mkdir -p d/p e && echo c1 > d/p/c1 && echo c2 > d/p/c2 && echo q > e/q && $NV commit . dirs >/dev/null && $NV push . >/dev/null"
+      )
+      .0,
+      0
+    );
+    assert_eq!(run("w2", "$NV sync . >/dev/null && echo mine > c.txt && $NV commit . mine >/dev/null").0, 0);
+    assert_eq!(run("w1", &format!("{theirs} && echo A2 > a.txt && $NV commit . theirs >/dev/null && $NV push . >/dev/null")).0, 0);
+    run("w2", "NV_DIE_AT=arrive-noted $NV sync . >/dev/null 2>&1; true");
+    assert_eq!(run("w2", mine).0, 0);
+    let (code, said) = run("w2", "$NV sync . 2>&1");
+    assert_eq!(code, 0, "{theirs}: {said}");
+    assert!(said.contains(at), "{theirs}: the link is named: {said}");
+    assert_eq!(run("w2", "readlink d/p/c2 && cat a.txt").1, "c1\nA2\n", "{theirs}: {said}");
+    let (code, again) = run("w2", "$NV sync . 2>&1");
+    assert_eq!(code, 0, "{theirs}: {again}");
+  }
+}
+
 /// Seventy-fourth round: what a sync cut short finds changed here since, and names (a file the
 /// ref removed and the writer edited, left as the writer's; one the writer removed and the ref
 /// changed, put back as the ref has it), was named only by a finishing sync that was not itself
