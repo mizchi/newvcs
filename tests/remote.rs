@@ -6602,6 +6602,28 @@ fn a_push_not_sent_whose_commit_was_taken_back_does_not_publish_it() {
   }
 }
 
+/// Seventy-fourth round: a push put on a newer tip named every commit it landed after "yours",
+/// history sent ahead of them included (4,096 ids on one line, for one commit pushed). It names
+/// the writer's own, the newest few, and how many more.
+#[test]
+fn a_push_put_on_a_newer_tip_names_a_few_of_its_own_commits() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("yours-few");
+  assert_eq!(run("w1", "$NV sync . >/dev/null").0, 0);
+  assert_eq!(run("w2", "echo other > other.txt && $NV commit . other >/dev/null && $NV push . >/dev/null 2>&1").0, 0);
+  run("w1", "for i in $(seq 1 12); do echo $i > n$i.txt && $NV commit . c$i >/dev/null; done");
+  let (code, said) = run("w1", "$NV push . 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("12 put on a newer tip (yours: 4 more before, "), "{said}");
+  let listed = said.split("(yours: ").nth(1).and_then(|rest| rest.split(')').next()).unwrap_or_default();
+  assert_eq!(listed.split(", ").count(), 9, "{said}");
+  let (_, newest) = run("w1", "$NV git log -1 --format=%h");
+  assert!(listed.ends_with(newest.trim()), "the newest last: {said}");
+}
+
 /// Fifteenth round: a push killed before it was sent, and the ref removing the file the push
 /// changed. Push and sync advised setting the work aside, which was refused while the push was
 /// not heard back from, and that was refused for ever after. A push sends it again and hears.

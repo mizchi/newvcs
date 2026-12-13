@@ -2060,15 +2060,23 @@ fn run(args: &[String]) -> Result<()> {
           Err(_) => format!("{} (nv's id{why})", &hex(&id)[..12]),
         });
         // Where the server put them on a newer tip, they have ids of its making: named.
+        // The workspace's own, newest last, and a few of them: history sent ahead of them is not
+        // the writer's, and thousands of ids on one line are read by nobody (seventy-fourth round:
+        // 4,096 ids after "yours", for one commit pushed).
         let yours = if !done.landed.is_empty() && (done.rebased > 0 || done.found > 0) {
-          let ids: Vec<String> = done
-            .landed
+          let own = if landed > 0 { landed } else { done.found }.clamp(1, done.landed.len());
+          let own = &done.landed[done.landed.len() - own..];
+          const SHOWN: usize = 8;
+          let mut ids: Vec<String> = own[own.len().saturating_sub(SHOWN)..]
             .iter()
             .map(|id| match newvcs::git::git_id_of(&mut store, id) {
               Ok(oid) => hex(&oid)[..7].to_string(),
               Err(_) => hex(id)[..12].to_string(),
             })
             .collect();
+          if own.len() > SHOWN {
+            ids.insert(0, format!("{} more before", own.len() - SHOWN));
+          }
           format!(" (yours: {})", ids.join(", "))
         } else {
           String::new()
