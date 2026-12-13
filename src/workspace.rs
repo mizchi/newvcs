@@ -74,6 +74,38 @@ pub struct Workspace {
 /// in the same tick, which would leave size and time looking unchanged.
 const RACY_NANOS: u128 = 20_000_000;
 
+/// How long a time a file system keeps in whole seconds may stand for: the second it names, and on
+/// FAT, which keeps times to two seconds, the next one too.
+const COARSE_NANOS: u128 = 2_000_000_000;
+
+/// Whether a time is one a file system that keeps whole seconds would give: what it says is only
+/// that the moment was somewhere in the `COARSE_NANOS` from it (sixty-sixth round: on ext3 an edit
+/// of the same size in the second nv looked was taken as unchanged, and restored over). A time of
+/// a finer file system that falls on the second is taken as coarse too: it is only looked at
+/// again. Asked of the time a file last changed (`ctime`), which nobody sets: a modification time
+/// is set to the second by `touch` and `utime`, and Git judges it as it is.
+fn coarse(nanos: u128) -> bool {
+  nanos.is_multiple_of(1_000_000_000)
+}
+
+/// How long after `nanos` a change may still be given that time, by the file system's clock.
+fn tick(nanos: u128) -> u128 {
+  if coarse(nanos) { COARSE_NANOS } else { 0 }
+}
+
+/// Whether a file last changed at `changed` may change again, by now, with nothing to tell it by:
+/// `RACY_NANOS`, and the rest of the tick on a file system that keeps whole seconds (`coarse`,
+/// judged by the file's `ctime`).
+fn racy(changed: u128, now: u128, coarse: bool) -> bool {
+  now.saturating_sub(changed) < RACY_NANOS + if coarse { COARSE_NANOS } else { 0 }
+}
+
+/// Whether a change the file system dates `changed` was made by the moment `by`. On a file system
+/// that keeps whole seconds, only one dated a whole tick before is.
+fn changed_by(changed: u128, by: u128) -> bool {
+  changed + tick(changed) <= by
+}
+
 /// When a file's bytes or attributes last changed, as the file system keeps it and nobody can set it.
 fn ctime_of(meta: &std::fs::Metadata) -> u64 {
   use std::os::unix::fs::MetadataExt;
@@ -98,8 +130,7 @@ pub(crate) fn noted_as_read(path: &Path, entry: Entry, began: u128) -> Indexed {
   let ctime = u128::from(known.ctime);
   // Changed once the look began; or, on a file system that keeps whole seconds only, in the second
   // it began, which is all such a time can say. A file written just before is what was read.
-  let coarse = ctime % 1_000_000_000 == 0;
-  if ctime >= began || (coarse && ctime + 1_000_000_000 >= began) {
+  if ctime + tick(ctime) >= began {
     known.mtime = 0;
   }
   known
@@ -121,8 +152,8 @@ fn indexed(path: &Path, entry: Entry) -> Indexed {
 
 /// `indexed`, from what the file system said of the file at some moment.
 fn indexed_as(meta: &std::fs::Metadata, entry: Entry) -> Indexed {
-  let mtime = mtime_of(meta);
-  Indexed { entry, size: meta.len(), mtime: if now_nanos().saturating_sub(mtime) < RACY_NANOS { 0 } else { mtime }, ctime: ctime_of(meta) }
+  let (mtime, ctime) = (mtime_of(meta), ctime_of(meta));
+  Indexed { entry, size: meta.len(), mtime: if racy(mtime, now_nanos(), coarse(u128::from(ctime))) { 0 } else { mtime }, ctime }
 }
 
 /// `indexed`, for a file read at or after `began` (nanoseconds since 1970): one the file system says
@@ -131,7 +162,8 @@ fn indexed_as(meta: &std::fs::Metadata, entry: Entry) -> Indexed {
 /// time of the save and the bytes from before it, and taken as unchanged from then on).
 fn indexed_after(path: &Path, entry: Entry, began: u128) -> Indexed {
   let mut known = indexed(path, entry);
-  if u128::from(known.ctime) + RACY_NANOS >= began {
+  let ctime = u128::from(known.ctime);
+  if ctime + RACY_NANOS + tick(ctime) >= began {
     known.mtime = 0;
   }
   known
@@ -1035,7 +1067,7 @@ pub(crate) fn write_text(root: &Path, file: &Path, bytes: &[u8], bits: Option<u3
 
 /// Write one file. Touches the disk and nothing else, so many can run at once.
 /// Returns the size and modification time the file ended up with.
-fn place_one(files_dir: &Path, root: &Path, job: &Job) -> Result<(u64, u128)> {
+fn place_one(files_dir: &Path, root: &Path, job: &Job) -> Result<(u64, u128, u128)> {
   let dest = root.join(to_path(&job.path));
   let fail = |what: &str, at: &Path, e: std::io::Error| format!("cannot {what} {}: {e}", at.display());
   // A link standing at the path is removed, never written through: where it leads is not the
@@ -1056,7 +1088,7 @@ fn place_one(files_dir: &Path, root: &Path, job: &Job) -> Result<(u64, u128)> {
   }
   if job.entry.mode == MODE_GITLINK {
     std::fs::create_dir_all(&dest).map_err(|e| fail("create", &dest, e))?;
-    return Ok((0, 0));
+    return Ok((0, 0, 0));
   }
   // Swapped in, the file is looked at as it was written, before: the path, once it is in place,
   // may lead anywhere a writer has put a link since.
@@ -1132,11 +1164,13 @@ fn place_one(files_dir: &Path, root: &Path, job: &Job) -> Result<(u64, u128)> {
       return Err(fail("write", &dest, e));
     }
   }
+  // The file is in place: a change the file system dates after this is not nv's.
+  let at = now_nanos();
   let meta = match put_as {
     Some(meta) => meta,
     None => std::fs::symlink_metadata(&dest).map_err(|e| fail("look at", &dest, e))?,
   };
-  Ok((meta.len(), mtime_of(&meta)))
+  Ok((meta.len(), mtime_of(&meta), at))
 }
 
 thread_local! {
@@ -1808,11 +1842,15 @@ fn shared_dirs(files_dir: &Path) -> Result<()> {
   Ok(())
 }
 
-/// An index entry for a file placed with this size and time. A time too
-/// close to `now` is not trusted: see `RACY_NANOS`.
-fn vouch(entry: Entry, size: u64, mtime: u128, now: u128) -> Indexed {
-  // nv has just written the file: it has not changed after now. The moment itself is noted the first time it is looked at.
-  Indexed { entry, size, mtime: if now.saturating_sub(mtime) < RACY_NANOS { 0 } else { mtime }, ctime: NOT_AFTER | now as u64 }
+/// An index entry for a file placed with this size and time, nv having put it in place by `at`.
+/// A time too close to `now` is not trusted: see `RACY_NANOS`.
+fn vouch(entry: Entry, size: u64, mtime: u128, at: u128, now: u128) -> Indexed {
+  // nv had written the file by `at`: a change the file system dates later is somebody else's. The
+  // moment itself is noted the first time it is looked at. Not the end of the command: a file
+  // edited while the command went on writing others, its time put back, was taken as nv's own
+  // (sixty-sixth round: a restore wrote over the edit, a sync's commit left it out).
+  // nv wrote it: the kernel gave it its time, and that time says how fine the file system keeps one.
+  Indexed { entry, size, mtime: if racy(mtime, now, coarse(mtime)) { 0 } else { mtime }, ctime: NOT_AFTER | at as u64 }
 }
 
 /// The files one command wrote, and what the index should hold for each.
@@ -1829,7 +1867,9 @@ impl Placed {
   pub(crate) fn into_index(self, index: &mut Index) {
     let now = now_nanos();
     for (path, placed) in self.0 {
-      index.insert(path, vouch(placed.entry, placed.size, placed.mtime, now));
+      // When it was put in place, as `place` says; or, for one placed otherwise, the end.
+      let at = if placed.ctime == 0 { now } else { u128::from(placed.ctime) };
+      index.insert(path, vouch(placed.entry, placed.size, placed.mtime, at, now));
     }
   }
 }
@@ -1961,8 +2001,9 @@ fn place_as(
     // Whatever is there, a link included, makes way: the bytes go into a file of this name, put
     // in place by a rename, so that there is no moment with no file there for a writer to make
     // one that the rename then takes away (fifty-ninth round).
-    let (size, mtime) = place_one(&files_dir, root, &Job { path: path.to_vec(), entry, bytes: Some(bytes), direct: true, ready: None })?;
-    return Ok(Indexed { entry, size, mtime, ctime: 0 });
+    let (size, mtime, at) =
+      place_one(&files_dir, root, &Job { path: path.to_vec(), entry, bytes: Some(bytes), direct: true, ready: None })?;
+    return Ok(Indexed { entry, size, mtime, ctime: at as u64 });
   }
   // The store's ready copy of the file is a plain file on disk: before it is cloned it is read and
   // compared with its name, and one that is no longer the file is made again from the store.
@@ -1975,11 +2016,12 @@ fn place_as(
   // Where one call clones a file (macOS), that call is the copy; elsewhere the copy is made from
   // the file as it stands open.
   let ready = ready.filter(|_| cfg!(not(target_os = "macos")));
-  let (size, mtime) = place_one(&files_dir, root, &Job { path: path.to_vec(), entry, bytes, direct: false, ready })?;
+  let (size, mtime, at) = place_one(&files_dir, root, &Job { path: path.to_vec(), entry, bytes, direct: false, ready })?;
   if is_attributes(path) {
     eols.forget();
   }
-  Ok(Indexed { entry, size, mtime, ctime: 0 })
+  // In `ctime`, for `Placed` alone: when the file was in place.
+  Ok(Indexed { entry, size, mtime, ctime: at as u64 })
 }
 
 /// Remove a file from a workspace, and the directories that leaves empty.
@@ -2084,8 +2126,12 @@ fn place_all(files_dir: &Path, root: &Path, jobs: &[Job]) -> Result<Vec<(u64, u1
   let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(jobs.len().div_ceil(64)).max(1);
   let chunk = jobs.len().div_ceil(threads).max(1);
   let placed: Vec<Result<Vec<(u64, u128)>>> = std::thread::scope(|scope| {
-    let handles: Vec<_> =
-      jobs.chunks(chunk).map(|part| scope.spawn(move || part.iter().map(|job| place_one(files_dir, root, job)).collect())).collect();
+    let handles: Vec<_> = jobs
+      .chunks(chunk)
+      .map(|part| {
+        scope.spawn(move || part.iter().map(|job| place_one(files_dir, root, job).map(|(size, mtime, _)| (size, mtime))).collect())
+      })
+      .collect();
     handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("a checkout thread panicked".to_string()))).collect()
   });
   let mut out = Vec::with_capacity(jobs.len());
@@ -2508,7 +2554,7 @@ fn whole_tree(store: &mut Store, root: Id) -> Result<(PathBuf, PathBuf, usize)> 
             // so whether a time can be trusted is for each workspace to judge.
             let placed = place_with(store, &tree_tmp, path, *entry, &mut eols)?;
             let mtime = std::fs::symlink_metadata(tree_tmp.join(to_path(path))).map_or(0, |m| mtime_of(&m));
-            entries.insert(path.clone(), Indexed { mtime, ..placed });
+            entries.insert(path.clone(), Indexed { mtime, ctime: 0, ..placed });
             written += 1;
           }
           None => {
@@ -2789,7 +2835,7 @@ pub fn checkout(store: &mut Store, commit: Id, target: &Path, prefixes: Vec<Vec<
     // workspace too. Only the times of files written a moment ago are not
     // taken on trust, and those there are only in a tree just built.
     let now = now_nanos();
-    Index::create(&target.join(META), entries.into_iter().map(|(path, i)| (path, vouch(i.entry, i.size, i.mtime, now))).collect())?;
+    Index::create(&target.join(META), entries.into_iter().map(|(path, i)| (path, vouch(i.entry, i.size, i.mtime, now, now))).collect())?;
     note_here(target)?;
     let store_dir = std::fs::canonicalize(&store.dir).map_err(|e| e.to_string())?;
     let ws = Workspace {
@@ -2908,7 +2954,7 @@ pub fn checkout(store: &mut Store, commit: Id, target: &Path, prefixes: Vec<Vec<
         done.bytes += if entry.mode == MODE_LINK { 0 } else { size };
         were_there += 1;
       }
-      kept.push((path, vouch(entry, size, mtime, looked)));
+      kept.push((path, vouch(entry, size, mtime, looked, looked)));
       continue;
     }
     let regular = entry.mode != MODE_GITLINK && entry.mode != MODE_LINK;
@@ -2944,7 +2990,7 @@ pub fn checkout(store: &mut Store, commit: Id, target: &Path, prefixes: Vec<Vec<
   // fresh to trust is judged now, with the last file written, not as each one was: only the
   // files of the last moments are.
   let now = now_nanos();
-  let written = index.into_iter().map(|(path, entry, size, mtime)| (path, vouch(entry, size, mtime, now)));
+  let written = index.into_iter().map(|(path, entry, size, mtime)| (path, vouch(entry, size, mtime, now, now)));
   Index::create(&target.join(META), kept.into_iter().chain(written).collect())?;
   note_here(target)?;
   crate::limits::die_at("checkout-indexed");
@@ -3205,10 +3251,10 @@ fn unchanged(known: &Indexed, meta: &std::fs::Metadata, ctimes: Ctimes, modes: b
   let changed = ctime_of(meta);
   let as_noted = match ctimes {
     // The index's own note: the moment itself, or a moment nv had finished writing the file by.
-    Ctimes::Noted if known.ctime & NOT_AFTER != 0 => changed <= known.ctime & !NOT_AFTER,
+    Ctimes::Noted if known.ctime & NOT_AFTER != 0 => changed_by(u128::from(changed), u128::from(known.ctime & !NOT_AFTER)),
     Ctimes::Noted => known.ctime != 0 && known.ctime == changed,
     // A copy: every file was last changed when it was copied, and not since.
-    Ctimes::CopiedBy(when) => changed <= when,
+    Ctimes::CopiedBy(when) => changed_by(u128::from(changed), u128::from(when)),
   };
   known.mtime != 0
     && as_noted
@@ -6636,17 +6682,44 @@ fn restore_to_now(store: &mut Store, ws: &mut Workspace, target: Id, author: &st
         published.insert(id);
         at = Commit::parents_of(store, &id)?.first().copied();
       }
-      if let Some(stood_on) = passed.iter().find(|id| published.contains(*id) || committed.contains(hex(*id).as_str()))
+      if let Some(stood_on) = passed.iter().find(|id| published.contains(*id) || committed.contains(hex(*id).as_str())).copied() {
         // Only where what the workspace pushed is below it: one set aside by `restore pushed`, with
         // a commit pushed since, would take the workspace off that commit, and the sync after the
         // push it refuses would publish the commit's undoing (forty-first round). The workspace
         // stays on what it published, with the state's files on top of it.
-        && match ws.pushed {
-          Some(pushed) => crate::gitcli::reaches(store, *stood_on, pushed)?,
+        let pushed_below = match ws.pushed {
+          Some(pushed) => crate::gitcli::reaches(store, stood_on, pushed)?,
           None => true,
+        };
+        if pushed_below {
+          return restore_noted(store, ws, target, author, look, Going::State, Some(stood_on)).and_then(Restored::finished);
         }
-      {
-        return restore_noted(store, ws, target, author, look, Going::State, Some(*stood_on)).and_then(Restored::finished);
+        // Below what the workspace pushed, after a reset took it lower still: left on the reset's
+        // commit, the state's files would be the commits it stood on made again as this
+        // workspace's own, another writer's among them, and once that writer had taken a line of
+        // its own out, the next push put it back (sixty-sixth round, seed 9914). The workspace
+        // stands on what it pushed, as `pushed` puts it, with the state's files on top: what that
+        // undoes is the workspace's own commits above the state, and only those.
+        if let Some(pushed) = ws.pushed
+          && !stands_on.contains(&pushed)
+          && crate::gitcli::reaches(store, pushed, stood_on)?
+        {
+          let mut down = Some(pushed);
+          let mut all_own = true;
+          for _ in 0..65536 {
+            let Some(id) = down.filter(|id| *id != stood_on) else { break };
+            all_own &= committed.contains(hex(&id).as_str());
+            down = Commit::parents_of(store, &id)?.first().copied();
+          }
+          if !all_own {
+            return Err(format!(
+              "that state stands below commits of the ref's this workspace has since been reset away from: going back to its files here would undo them, in the next commit, as this workspace's own. Nothing was touched.\nTo stand on the ref as this workspace last saw it first: nv restore <dir> pushed\nTo see what that state had: nv since <dir> <state>\nTo have its files as they were, in a directory of their own: nv checkout {} {} <new-dir>",
+              store.dir.display(),
+              hex(&target)
+            ));
+          }
+          return restore_noted(store, ws, target, author, look, Going::State, Some(pushed)).and_then(Restored::finished);
+        }
       }
     }
   }
@@ -8971,8 +9044,27 @@ pub fn lost_to_a_crash(store: &mut Store, ws: &mut Workspace) -> Result<()> {
     return Ok(());
   }
   let lost = ws.head.or(ws.base);
+  // A commit is durable before anything names it: a machine that goes down loses snapshots, never
+  // the commit a workspace stands on. Gone, the store was put back from a copy or cut by hand.
+  let put_back = missing(store, ws.base);
   if gone {
-    let base = if missing(store, ws.base) { [ws.pushed, ws.start].into_iter().flatten().find(|id| store.contains(id)) } else { ws.base };
+    // The newest commit the workspace's log names that the store still has: a commit of its own,
+    // one a sync or a push stood it on. Then the ref as last seen, and where it was made (sixty-sixth
+    // round: a store cut back to before the second commit left the workspace at no commit, its
+    // first commit there all the same).
+    let logged = || {
+      ws.operations()
+        .into_iter()
+        .rev()
+        .filter(|(_, what, _)| matches!(what.as_str(), "commit" | "sync" | "landed" | "pushed"))
+        .filter_map(|(_, _, id)| unhex(&id).and_then(|bytes| Id::try_from(bytes).ok()))
+        .find(|id| store.contains(id))
+    };
+    let base = if missing(store, ws.base) {
+      logged().or_else(|| [ws.pushed, ws.start].into_iter().flatten().find(|id| store.contains(id)))
+    } else {
+      ws.base
+    };
     (ws.base, ws.head) = (base, base);
   }
   // The index was written for a head after the one the workspace is at now: what it says a file
@@ -9003,11 +9095,21 @@ pub fn lost_to_a_crash(store: &mut Store, ws: &mut Workspace) -> Result<()> {
   ws.fell_back = false;
   ws.save_durable()?;
   if gone {
+    let why = if put_back {
+      "the store was put back from a copy, or cut, under the workspace (a machine that goes down never loses a commit something names): what a sync wrote since is on disk as this workspace's own change, and a commit of it takes back what others did. Look at `nv status` before committing"
+    } else {
+      "the machine went down before what was recorded reached the disk"
+    };
     eprintln!(
-      "nv: this workspace stood at {}, which is not in the store: the machine went down before what was recorded reached the disk. It is at {} again, the last commit kept, and what is on disk is a change still to be recorded.",
+      "nv: this workspace stood at {}, which is not in the store: {why}. It is at {} again, the last commit kept, and what is on disk is a change still to be recorded.",
       lost.map_or("-".to_string(), |id| hex(&id)[..12].to_string()),
       ws.head.map_or("no commit".to_string(), |id| hex(&id)[..12].to_string())
     );
+    // Said before anything is done with it: what the command was to publish or write over may be
+    // what others did. Run again, it goes on from where the workspace now stands.
+    if put_back {
+      return Err("nothing was done: run the command again to go on from there".to_string());
+    }
   }
   Ok(())
 }
@@ -10696,6 +10798,11 @@ fn fork_into(from: &Path, opened: &Workspace, to: &Path, check: &dyn Fn(&Workspa
     if let Err(e) = cloned {
       return Err(format!("cannot copy {}: {e}", from.display()));
     }
+    // What was copied is of the workspace whose lock this is only while that workspace is still
+    // where it was: one put in its place while the copy was made gave its files and its `.nv`
+    // to a fork that said it was of the first (sixty-sixth round: the fork's push took the other
+    // workspace's work off the ref).
+    still_held(&from.join(META).join("lock"))?;
     // A file changed in the original after that look, while the copy was being made, by a writer
     // that does not wait for nv's lock, may have been given back its size and its time: in the
     // copy its new bytes would pass for what the index has (mizchi/newvcs#24). When it last
@@ -10742,6 +10849,28 @@ fn fork_into(from: &Path, opened: &Workspace, to: &Path, check: &dyn Fn(&Workspa
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  /// Sixty-sixth round: on a file system that keeps whole seconds (ext3, ext4 with small inodes,
+  /// HFS+, FAT), a time on the second says only that the change was in that tick. A change in
+  /// the same tick as a look, or as nv's own write, is not taken for one made before it.
+  #[test]
+  fn a_time_kept_in_whole_seconds_is_doubted_for_its_whole_tick() {
+    let second = 1_797_000_000u128 * 1_000_000_000;
+    // Fine times: only `RACY_NANOS`.
+    assert!(racy(second + 1, second + 1 + RACY_NANOS - 1, false));
+    assert!(!racy(second + 1, second + 1 + RACY_NANOS, false));
+    // Whole seconds: the tick too, two seconds for FAT.
+    assert!(racy(second, second + 900_000_000, true));
+    assert!(racy(second, second + COARSE_NANOS, true));
+    assert!(!racy(second, second + COARSE_NANOS + RACY_NANOS, true));
+    // A modification time set to the second on a fine file system is judged as Git judges it.
+    assert!(!racy(second, second + RACY_NANOS, false));
+    // Written by a moment: a fine time at or before it; a whole second only a tick before.
+    assert!(changed_by(second + 5, second + 5));
+    assert!(!changed_by(second + 6, second + 5));
+    assert!(!changed_by(second, second + 400_000_000));
+    assert!(changed_by(second, second + COARSE_NANOS));
+  }
 
   /// A review of the pull request: a note of a move written by a build that noted bytes to write
   /// without their mode (`b:<id>`) was read back with a plain file's mode, and the finishing of the

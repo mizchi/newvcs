@@ -37,6 +37,7 @@ A command refused is refused with exit 2, "is outside the safe range", and nothi
 | A clone or checkout of some directories of the tree (a view), and `commit`, `sync`, `push`, `publish`, `rebuild`, `restore` in a view made before | the forty-third and forty-fourth rounds lost work there: a line of `nv.links` dropped at a sync |
 | `nv link`, `nv unlink`, `nv links --update` | the same rounds: a directory left on the ref with its line gone, a link's commit forgotten |
 | `nv restore` (`before-sync` and `pushed` included) where line endings are converted, or were when something was recorded: `core.autocrlf` or `core.eol=crlf` set, or a `text`, `eol`, `crlf`, `working-tree-encoding`, `filter` or `ident` rule in any attributes file Git reads (the `.gitattributes` of any directory the index has, `.git/info/attributes`, the user's and the system's) | the forty-fourth to forty-sixth rounds found states that gave back other bytes than the disk had (CRLF made LF; a state recorded under a rule and restored after the rule was gone). Recording and committing there are in the range; going back is Git's (`git restore`, `git stash`). A workspace notes, in `.nv/converted-once`, that it recorded something while the configuration or a rule at the top converted (by any command that records a state: `snapshot`, `mark`, `commit`, the hook, the watcher, `checkpoint`, a restore's kept state, and `adopt`, whose first state is the files Git wrote); from then on its restores are refused |
+| A store put back from a copy, or cut, under workspaces that committed or synced since | not refused, since nothing tells it apart before the store is opened: the workspace falls back to the newest commit its log names that the store still has and stops the command once, saying so. What a sync wrote since is then on disk as the workspace's own change, and a commit of it takes back what others did (sixty-sixth round). A machine that goes down does not do this: a commit is durable before anything names it |
 | `nv fork` of a workspace with commits not pushed | the fork and its parent then share commits that either can make again (`rebuild`); a removal the other made on top of them was lost (forty-fourth round). Push first, then fork |
 
 What those rounds found is fixed, each with a test. The range stays where it is until the
@@ -180,7 +181,14 @@ The sixty-fifth lost work where the workspace moved under a command: Git, runnin
 workspace swapped with its own fork while a commit read its files had the commit recorded in the
 fork; and a link put where a directory was had a restore write through it. A blob replaced with `git replace`
 had nv publish the replacement under the commit's Git id. All are fixed (the first on Linux
-only), and the sixty-fifth is not counted as clean.
+only), and the sixty-fifth is not counted as clean. The sixty-sixth lost work five ways: beside
+Git, a file Git stopped tracking was published again where a `.gitignore` line negated a rule for
+it, or where Git had added and dropped it in commits nv had not followed one by one; among many
+writers, `restore` to a snapshot after a hard reset below what was pushed brought back another
+writer's removal, and a fork made while its workspace was swapped with another pushed the other's
+work away; and an edit was taken as unchanged on a file system that keeps whole seconds, or
+when made, its time put back, while a restore went on writing other files. All are fixed, and
+the sixty-sixth is not counted as clean.
 
 Inside the range, the last random testers ran, among others:
 

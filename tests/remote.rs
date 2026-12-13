@@ -11548,6 +11548,40 @@ fn a_state_from_before_the_last_sync_is_not_gone_to_after_a_reset_below_it() {
   }
 }
 
+/// Sixty-sixth round (seed 9914 of the sixty-fifth, reduced): after `nv git reset --hard` below a
+/// commit the workspace pushed, on top of another writer's, the snapshot taken as that commit was
+/// made was gone back to with the workspace left on the reset's commit: its files were the other
+/// writer's commit made again as this workspace's own, and once that writer had taken its line
+/// out, the next push put it back on the ref.
+#[test]
+fn a_snapshot_below_what_was_pushed_is_not_gone_to_as_ones_own_after_a_hard_reset() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  for to in ["~1", "snapshot"] {
+    let (_root, run) = two_writers(&format!("snapshot-below-pushed-{}", to.len()));
+    assert_eq!(run("w2", "echo LB >> b.txt && $NV commit . 'B adds LB' >/dev/null && $NV push . >/dev/null 2>&1").0, 0);
+    let (code, said) =
+      run("w1", "$NV sync . >/dev/null && echo LA >> a.txt && $NV commit . 'A adds LA' >/dev/null && $NV push . >/dev/null");
+    assert_eq!(code, 0, "{said}");
+    let snapshot = run("w1", "$NV log . | grep ' snapshot ' | tail -1 | awk '{print $3}'").1.trim().to_string();
+    let (code, said) = run("w1", "$NV git reset -q --hard $($NV git log --format=%H | tail -1)");
+    assert_eq!(code, 0, "{said}");
+    let state = if to == "~1" { "~1".to_string() } else { snapshot };
+    let (restored, said) = run("w1", &format!("$NV restore . {state}"));
+    assert_eq!(
+      run("w2", "$NV sync . >/dev/null && grep -v LB b.txt > t && mv t b.txt && $NV commit . 'B removes LB' >/dev/null && $NV push . >/dev/null 2>&1").0,
+      0
+    );
+    let (code, pushed) =
+      run("w1", "echo A2 >> a.txt && $NV commit . 'A more' >/dev/null && ($NV push . || ($NV sync . && $NV push .)) 2>&1");
+    assert_eq!(code, 0, "{to} (restore {restored}: {said}): {pushed}");
+    assert!(!run("w2", "$NV sync . >/dev/null && cat b.txt").1.contains("LB"), "{to} (restore {restored}: {said}): {pushed}");
+    assert!(run("w2", "cat a.txt").1.contains("LA\nA2"), "{to}");
+  }
+}
+
 /// Fifty-ninth round: a sync and a push went ahead in the middle of an `nv git merge` that
 /// stopped on a conflict, as `nv commit` and Git's own pull do not.
 #[test]

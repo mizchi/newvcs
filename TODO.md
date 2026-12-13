@@ -1,5 +1,22 @@
 # TODO
 
+## From the sixty-sixth round
+
+- [ ] Snapshots: `nv checkout <store> <id of a snapshot>` stands the checkout on the snapshot as
+  a commit, which `nv git log` shows and a push publishes. A snapshot is a commit object like any
+  other; telling one apart needs the workspaces' logs or a mark in the object.
+- [ ] Many writers: another workspace's store put at a checkout's store path is called a machine
+  that went down; the old path made again in the microseconds after a command noticed the
+  workspace had moved gets a file (`.nv/index` once in 2,087 moves); `nv team provenance` takes a
+  12-hex nv id for a Git id; mark and sync cut short by a move say only "No such file or
+  directory".
+- [ ] Snapshots and restores: a mark name over 64 characters is refused in words about
+  characters; `snapshot --recorded --recorded` says the two ways of looking clash; a restore
+  refused for a nested workspace lists its `.nv/*` files as not recorded; one file under `.NV`,
+  `.Git` or `sub/.nv` makes every snapshot record nothing while `status` shows it as added; a fork
+  killed at `fork-made` leaves its copy beside the target until a fork to the same name.
+- [ ] After `nv git reset --hard`, the next `status` reads every file the reset wrote once.
+
 ## From the sixty-fifth round
 
 - [ ] Beside Git: a file made a directory, staged whole (`git add -A`), is refused by
@@ -9,8 +26,7 @@
   catches up stops saying only "cannot write …/.nv/landed-apart" (the sync that finishes it
   loses nothing).
 - [ ] Many writers: a workspace moved after a sync placed its last file says only "No such file
-  or directory"; seed 9914 of the writers' tester (a squash after `nv git reset --hard` and a
-  restore brings back six lines another writer took out), not reduced.
+  or directory" (seed 9914 is fixed in the sixty-sixth round).
 - [ ] Snapshots and restores: `nv record W ../w/a`, a path inside the workspace named through
   its parent, is refused as not inside it; `restore --recorded`, after a directory a reported
   path was under was made a file, to a state that does not need the directory, leaves the file

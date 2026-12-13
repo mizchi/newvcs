@@ -144,6 +144,38 @@ the last commit kept, its files as they are, as changes not committed
 noted as not heard back from: the note is durable before the request is
 sent, and the server is durable when it answers.
 
+A store put back from a copy, or cut by hand, under a workspace that
+committed or synced since, looks the same from the workspace, but is not
+something a machine that goes down leaves: the commit the workspace stood
+on is gone. nv says so, goes back to the newest commit the workspace's log
+names that the store still has, and stops the command once before it does
+anything. What a sync wrote since is then on disk as a change of the
+workspace's own, and a commit of it takes back what others did: outside the
+safe range ([trial.md](trial.md)).
+
+## File systems that keep whole seconds
+
+Whether a file changed is taken from its size and two times (AGENTS.md). On
+ext3, ext4 made with 128-byte inodes, HFS+, FAT and network file systems
+over these, a time is kept to the second (to two seconds on FAT), and two
+writes in one tick leave it the same: the sixty-sixth round lost an edit of
+the same size made in the second nv looked at a file. A file whose change
+time (`ctime`, which nobody sets) falls on the second is taken to be on
+such a file system, and its times to stand for a whole tick, two seconds: a
+file written that close to a look is read again at the next one, and a file
+nv wrote is believed unchanged only once its change time is a tick before
+the moment nv had put it in place. A modification time set to the second
+(`touch`, `utime`) on a file system with fine times is judged as Git judges
+it; a change time on the second by chance costs a file read again, nothing
+more.
+
+A file nv writes in a restore, a sync or a reset is believed unchanged up to
+the moment it was put in place, not up to the end of the command: an edit
+made while the command goes on writing other files, its time put back, is
+somebody else's. The clock the kernel stamps changes by can lag the one nv
+reads by a few milliseconds, and an edit in that window, its time put back,
+is still taken for nv's own.
+
 Checked on this VM: the model with nv's design holds on `ordered` (26,282
 states) and `weak` (34,158) at three objects, one edit and two restores;
 the explorer found nothing in 1,568 distinct states of 3,064 it built

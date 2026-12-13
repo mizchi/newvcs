@@ -5098,3 +5098,74 @@ fn a_look_at_reported_paths_under_a_directory_made_a_file_sees_the_file() {
   ok(&dir, "rm -r d && echo NEWFILE > d && $NV record . d/h");
   assert_eq!(ok(&dir, "$NV since . base --recorded"), ok(&dir, "$NV since . base"));
 }
+
+/// Sixty-sixth round: a fork made while its workspace was swapped with another (each put at the
+/// other's path) copied the other's files under the lock of the first: the fork said "forked",
+/// had the other's `.nv` and a mix of both workspaces' files, and its first push took the other's
+/// pushed work off the ref. A fork is of the workspace whose lock it holds, or none.
+#[test]
+fn a_fork_of_a_workspace_swapped_with_another_while_it_copies_is_refused() {
+  let dir = fresh("fork-swapped");
+  ok(
+    &dir,
+    "$NV git init -q -b main p && echo p > p/a && $NV commit p pfirst >/dev/null && $NV git init -q -b main q && echo q > q/a && echo q > q/qonly && $NV commit q qfirst >/dev/null",
+  );
+  let (code, said) = code_of(
+    &dir,
+    "( NV_PAUSE_AT=fork-looked $NV fork p f > out 2>&1; echo \"rc $?\" >> out ) & sleep 1; mv p p.x && mv q p && mv p.x q; while ! grep -q '^rc ' out; do sleep 0.2; done; cat out",
+  );
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("was moved") && !said.contains("rc 0"), "{said}");
+  assert!(!dir.join("f").exists(), "{said}");
+  assert_eq!(ok(&dir.join("p"), "$NV status . && $NV git log --format=%s"), "qfirst");
+  assert_eq!(ok(&dir.join("q"), "$NV status . && $NV git log --format=%s"), "pfirst");
+}
+
+/// Sixty-sixth round: a file a restore, a sync or a reset had put in place was vouched for as
+/// unchanged up to the end of the command. An edit of the same size made while the command went
+/// on writing other files, its time put back (`touch -r`, `cp -p`, `rsync -t`), was taken for
+/// nv's own write: the next look found nothing, and the next restore wrote over it. A change the
+/// file system dates after the file was put in place is somebody else's.
+#[test]
+fn an_edit_made_while_a_restore_writes_other_files_is_seen_whatever_its_time() {
+  for (name, how) in [("restore", "$NV restore w $(cat first)"), ("reset", "cd w && $NV git reset -q --hard HEAD~1")] {
+    let dir = fresh(&format!("edit-in-window-{name}"));
+    ok(
+      &dir,
+      "$NV git init -q -b main w && echo one-1111 > w/a && echo b0 > w/b && $NV commit w first | head -c 64 > first && echo two-2222 > w/a && echo b1 > w/b && $NV commit w second >/dev/null && $NV mark w second",
+    );
+    let said = ok(
+      &dir,
+      &format!(
+        "( NV_NO_WATCH=1 NV_PAUSE_AT=place-put sh -c '{how}' > out 2>&1; echo \"rc $?\" >> out ) & sleep 3; cat w/a; touch -r w/a when && echo EDIT-999 > w/a && touch -r when w/a; while ! grep -q '^rc ' out; do sleep 0.2; done; cat out"
+      ),
+    );
+    assert!(said.starts_with("one-1111\n") && said.contains("rc 0"), "{name}: {said}");
+    assert_eq!(ok(&dir, "cat w/a"), "EDIT-999", "{name}");
+    // What a snapshot takes now is the edit: gone elsewhere and back, it is what comes back.
+    let back = ok(
+      &dir,
+      "$NV snapshot w | cut -d' ' -f1 > edited && $NV restore w second >/dev/null && $NV restore w $(cat edited) >/dev/null && cat w/a",
+    );
+    assert_eq!(back, "EDIT-999", "{name}: the edit is in no state");
+  }
+}
+
+/// Sixty-sixth round: a store cut back, or put back from a copy, under a workspace that had
+/// committed since was said to be a machine that went down. A commit is durable before anything
+/// names it: only a store put back loses one, and what is on disk since is then this workspace's
+/// change as far as nv can tell, which a commit would publish. That is said, not a crash.
+#[test]
+fn a_store_put_back_under_a_commit_is_not_called_a_crash() {
+  let dir = fresh("store-put-back");
+  ok(
+    &dir,
+    "$NV git init -q -b main w && echo one > w/a && $NV commit w first >/dev/null && for f in objects.seg roots.map git.map; do stat -c %s w/.nv/store/$f > $f.size 2>/dev/null || true; done && echo two > w/a && $NV commit w second >/dev/null && for f in objects.seg roots.map git.map; do [ -f $f.size ] && truncate -s $(cat $f.size) w/.nv/store/$f; done; true",
+  );
+  let (code, said) = code_of(&dir, "$NV commit w third");
+  assert!(code != 0 && said.contains("put back from a copy") && !said.contains("machine went down before"), "{said}");
+  // It stands on the commit the store still has, not on none, and goes on from there.
+  assert!(said.contains("It is at ") && !said.contains("no commit"), "{said}");
+  ok(&dir, "$NV commit w third && (cd w && $NV git log --format=%s) | tr '\\n' ' ' > log");
+  assert_eq!(ok(&dir, "cat log"), "third first");
+}

@@ -7300,3 +7300,70 @@ server, on a local server.
     written down in `limitations.md`.
   - `say/<label>` to a label no key has is taken; a key made `read` while its body came is
     refused in words that say it was taken back: written down in `TODO.md`.
+
+## The sixty-sixth round
+
+Kept to the safe range, on 28e4d37, with the same three random testers and an adversary of the
+server, on a local server.
+
+- **Beside Git**, against Git in a twin directory (169 seeds, about 17,700 steps, 958 kills,
+  807 commits paused while an editor or Git acted, and 192 earlier scripts again):
+  - **Work lost inside the range.** A file Git stopped tracking (`git rm --cached`) was
+    published again where a `.gitignore` line negated a rule for it (`!keep.log`): the note of
+    what Git stopped tracking was one rule among the others, and a later `!` undid it. The note
+    now outranks every rule
+    (`a_file_git_stopped_tracking_stays_out_whatever_the_rules_say_of_it`).
+  - **Work lost inside the range.** A file Git added and stopped tracking in commits nv had not
+    followed yet, one by one, was not known to be untracked: only the commit nv followed to was
+    looked at. The first-parent line from there back to where nv last agreed with Git is looked
+    at now, 256 commits at most
+    (`a_file_git_added_and_stopped_tracking_since_nv_last_followed_stays_out`).
+  - A path reported twice was kept aside twice, and the commit said two things of one path; a
+    look while a killed commit's step still ran said Git's lock was left behind; a workspace moved
+    while Git made the commit said Git had not made it. Fixed, each with a test.
+- **Many writers on a local server**, against a model of the lines each writer added (199 seeds,
+  1,526 writers, about 84,500 commands, 1,155 kills, 3,043 moves of workspaces, 624 forks), and a
+  new tester of going back after history was rewritten (127 seeds, about 36,000 commands):
+  - **Work lost inside the range.** After `nv git reset --hard` below what the workspace had
+    pushed, `restore` to a snapshot on top of the pushed commit stood on the commit as its own,
+    and a later commit brought back a line another writer had since taken out (seed 9914 of the
+    sixty-fifth round, reduced). The commits between where the workspace was reset to and the
+    pushed one must all be the workspace's own, or the restore is refused
+    (`a_snapshot_below_what_was_pushed_is_not_gone_to_as_ones_own_after_a_hard_reset`).
+  - **Work lost inside the range.** A fork made while its workspace was swapped with another
+    (each moved to the other's path) copied the other's files under the first one's lock, said
+    "forked", and its first push took the other workspace's work off the ref. A fork is refused
+    unless the workspace it holds is still where it was once the copy is made
+    (`a_fork_of_a_workspace_swapped_with_another_while_it_copies_is_refused`).
+  - A store cut back, or put back from a copy, under a workspace that had committed and synced
+    since: the files the sync wrote became the workspace's own change, and a commit took back
+    what another writer had done; a clone in the same case fell back to no commit at all. A
+    machine that goes down cannot do this (a commit is durable before anything names it), and nv
+    said it had. It now falls back to the newest commit its log names that the store has, says
+    the store was put back, and stops the command once before doing anything
+    (`a_store_put_back_under_a_commit_is_not_called_a_crash`). What a sync wrote is still taken
+    for the workspace's change: outside the safe range (`trial.md`).
+  - Another store put at a checkout's store path, a path made again after a command noticed the
+    workspace had moved, and two wordings: written down in `TODO.md`.
+- **Snapshots, restores, checkouts and forks**, against a model of states (1,381 seeds, about
+  1.05 million commands, 33,800 kills, 106,000 restores, 77,000 checkouts, 3,500 forks):
+  - **Work lost.** On a file system that keeps whole seconds (ext3, ext4 with 128-byte inodes,
+    HFS+, FAT, network file systems over these), an edit of the same size in the second nv looked
+    at a file, or wrote it, was taken as unchanged: the next snapshot said nothing changed, and a
+    restore wrote over the edit (5 of 5 with plain writes; Git saw it). A file whose change time
+    falls on the second is taken to be on such a file system, and its times to stand for a whole
+    tick, two seconds for FAT: such a file is read again until a look is that far past it (`a_time_kept_in_whole_seconds_is_doubted_for_its_whole_tick`, and the reviewer's
+    four scripts on an ext4 with 128-byte inodes, which lost the edit before and keep it now).
+  - **Work lost.** A restore, a sync or `nv git reset --hard` vouched for every file it wrote as
+    unchanged up to the end of the command: an edit made while it went on writing other files,
+    its time put back (`touch -r`, `cp -p`, `rsync -t`), was taken for nv's own and written over
+    next time. Each file is vouched for up to the moment it was put in place
+    (`an_edit_made_while_a_restore_writes_other_files_is_seen_whatever_its_time`).
+  - A checkout of a snapshot by its id makes it a commit there, which a push publishes; names of
+    marks over 64 characters, a doubled flag, a nested workspace's files listed as not recorded,
+    files under `.NV` and the like that stop every snapshot, and a killed fork's copy left
+    behind: written down in `TODO.md`.
+- **The server, given its address and nothing else**: no data lost and no key reaching what it
+  may not. An operation named past its first part (`fetch/objects/extra`) was taken as the
+  first; it is "unknown operation" now. What a candidate answers is bounded (the newest 1,024
+  checks, and how many there are).
