@@ -7546,8 +7546,10 @@ failures injected at every write of a command.
     have for one another runner held, and asked again every 50 ms until the command's limit. It
     is an error that names the directory
     (`a_wait_that_cannot_have_the_runners_lock_says_so`).
-  - A push that landed and then could not write `.nv/landed-apart` for room said only that:
-    written down in `TODO.md`.
+  - A push that landed and then could not write `.nv/landed-apart` for room said only that, and
+    `nv pending` listed the commit as not pushed. It says the push landed, as other failures
+    after landing do, and the next push asks the ref
+    (`a_push_that_landed_says_so_where_its_note_cannot_be_written`).
 - **Snapshots, restores, checkouts and forks**, against a model of states (247 seeds, 78,000
   commands, 1,421 kills, 4,026 restores, 5,574 checkouts, 749 forks, 5,779 disk fills; 33 sweeps
   that fail a command at each of its writes, 480 runs cut twice, 253 seeds of two writers on one

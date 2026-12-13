@@ -6,9 +6,6 @@
   files are written exits 2, which elsewhere means nothing was touched; `nv check` then advises
   `nv reconcile .`, which refuses while Git is busy; the `nv-kept-…` branches a sync leaves for
   Git pile up though the next push or sync catches up on its own.
-- [ ] Many writers: a push that landed and then could not write `.nv/landed-apart` for room
-  exits 2 with only the system's reason, where other failures after landing say "the push
-  landed"; `nv pending` lists the commit as not pushed until the next push.
 - [ ] States: a command that runs out of room after its work is done (snapshot, commit,
   `nv git commit`, a restore that recorded the disk) exits 2 or 128 with only the system's
   reason; a failed `nv git commit -a` leaves its files staged, where Git would not.

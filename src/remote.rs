@@ -1715,8 +1715,13 @@ fn push_on(
     if arrived.is_err() {
       // What landed is known as pushed, until a catching up takes it in: before the note of the
       // push goes, so that a kill between leaves the push to be asked about again.
+      // Not written, the push landed all the same, and is said to have (seventieth round: only
+      // the note was named, and the commit read as not pushed). The note of the push sent stays,
+      // and the next push asks the ref about it.
       if let Some(last) = ws.base {
-        workspace::note_landed_apart(ws, &last)?;
+        workspace::note_landed_apart(ws, &last).map_err(|why| {
+          format!("the push landed: its commits are on the ref. That it landed could not be noted ({why}); the next push or sync asks the ref and takes them in")
+        })?;
       }
       heard();
     }
@@ -1839,7 +1844,9 @@ fn ask_again(store: &mut Store, ws: &mut Workspace, url: &str, name: &str, known
         Some(own) if holds_commit(store, ws.base, ws.pushed, own)? => own,
         _ => last,
       };
-      workspace::note_landed_apart(ws, &own)?;
+      workspace::note_landed_apart(ws, &own).map_err(|why| {
+        format!("the push landed: its commits are on the ref. That it landed could not be noted ({why}); the next push or sync asks the ref and takes them in")
+      })?;
       let _ = std::fs::remove_file(workspace::unheard(ws));
     }
     _ => {}
@@ -5205,7 +5212,9 @@ fn landed_though_refused(ws: &Workspace, resuming: bool, own_landed: Option<(Id,
     && let Some((own, on_ref, count)) = own_landed
     && (count >= sent || own == last || on_ref == last)
   {
-    workspace::note_landed_apart(ws, &own)?;
+    workspace::note_landed_apart(ws, &own).map_err(|why| {
+      format!("the push landed: its commits are on the ref. That it landed could not be noted ({why}); the next push or sync asks the ref and takes them in")
+    })?;
     let _ = std::fs::remove_file(workspace::unheard(ws));
   }
   Ok(())

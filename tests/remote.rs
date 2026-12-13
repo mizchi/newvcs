@@ -3310,6 +3310,22 @@ fn two_writers(name: &str) -> (PathBuf, impl Fn(&str, &str) -> (i32, String) + u
   (root, run)
 }
 
+/// A push that landed and could not then write its note of having landed (a full disk, here a
+/// directory in its place) says the push landed, as every other failure after landing does. It
+/// said only that the note could not be written, and the commit read as not pushed (seventieth
+/// round).
+#[test]
+fn a_push_that_landed_says_so_where_its_note_cannot_be_written() {
+  let (_, run) = two_writers("landed-note-unwritten");
+  assert_eq!(run("w1", "echo c > c.txt && $NV commit . 'add c' >/dev/null && $NV push . >/dev/null").0, 0);
+  let (code, said) = run(
+    "w2",
+    "echo 7 >> a.txt && $NV commit . a7 >/dev/null && mkdir c.txt && echo z > c.txt/z && mkdir -p .nv/landed-apart/x && $NV push .",
+  );
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("the push landed"), "{said}");
+}
+
 /// A push refused after a soft reset below what a sync brought asks the ref where the workspace's
 /// commits stand, and finds the commit the reset went to. Kept as what the workspace last saw of
 /// the ref, it hid the sync behind it: a state from before the sync was gone back to, and the
