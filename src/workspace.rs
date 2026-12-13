@@ -7005,6 +7005,8 @@ fn restore_noted_as(
     None => ws.base,
   };
   let kept = went_from.or(ws.head).filter(|head| Some(*head) != stood_on && *head != target);
+  // What the index is of: the files the workspace stood on when the restore began.
+  let began_on = ws.head;
   let from = match went_from.or(ws.head) {
     Some(head) => root_of(store, &head)?,
     None => None,
@@ -7492,7 +7494,12 @@ fn restore_noted_as(
         {
           let id = object_id(Kind::Blob, &bytes);
           let known = index.get(&rel).map(|known| known.entry);
-          if known.is_none_or(|known| known.mode != mode || known.id != id) {
+          // Finishing one cut short, the link the state goes to has there is the one the run cut
+          // short wrote, not a writer's (seventy-fifth round: kept as a save, it was the state the
+          // next run went from, and that run had nothing to write there).
+          let written =
+            resuming && to.map_or(Ok(None), |to| crate::manifest::lookup(store, to, &rel))?.is_some_and(|e| e.mode == mode && e.id == id);
+          if !written && known.is_none_or(|known| known.mode != mode || known.id != id) {
             saved = Some((rel, Entry { mode, id: store.put(Kind::Blob, &bytes, known.map(|known| known.id))? }));
           }
         }
@@ -7757,6 +7764,32 @@ fn restore_noted_as(
   // state's files on disk, was a file gone to every later look, and the next snapshot dropped
   // the directory).
   if resuming {
+    // The index is of the files the restore began on, and a state kept by a run cut short stands
+    // between: what that state already had as the state gone to is in no change of this run, and
+    // the index still had it as it was before (seventy-fifth round: cut short twice, a directory
+    // made again where the state has a link was in the index as the files of the state the
+    // restore began on, nothing found it, and the next commit published the link). Each such path
+    // is indexed as the state has it, to be looked at, or not at all.
+    if let (Some(began), Some(went)) = (began_on, went_from)
+      && went != began
+    {
+      let began = root_of(store, &began)?;
+      let changing: std::collections::HashSet<&[u8]> = written.iter().map(Vec::as_slice).collect();
+      for (path, entry) in crate::manifest::diff(store, began, to)? {
+        if changing.contains(path.as_slice()) || !in_view(&ws.prefixes, &path, false) {
+          continue;
+        }
+        match entry.filter(|e| !e.is_dir()) {
+          Some(entry) => index.insert(path, Indexed { entry, size: 0, mtime: 0, ctime: 0 }),
+          None => {
+            index.remove(&path);
+            for below in index.paths_under(&path) {
+              index.remove(&below);
+            }
+          }
+        }
+      }
+    }
     // What is placed below goes into the index after this.
     for path in &written {
       for (at, _) in path.iter().enumerate().filter(|(_, b)| **b == b'/') {

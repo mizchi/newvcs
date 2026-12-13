@@ -5359,6 +5359,38 @@ fn a_look_given_recorded_while_a_restore_is_cut_short_looks_at_everything() {
   assert_eq!(ok(&dir, "$NV since . one --recorded 2>/dev/null"), "");
 }
 
+/// Seventy-fifth round: a restore to a state with a link where a directory stood, cut short twice
+/// once the link was written, and the directory made again by the writer. The second run took the
+/// link the first had written for a writer's save and kept it; the third went from that state,
+/// had nothing to write at the link, and left the directory "on top" while the index still had
+/// the files of the state the restore began on. `since` found nothing, and the next commit
+/// published the link while the disk had the directory. What is committed is what is on disk.
+#[test]
+fn a_restore_cut_short_twice_over_a_link_commits_what_is_on_disk() {
+  for made in ["MINE", "OTHER"] {
+    let dir = workspace(&format!("restore-cut-twice-link-{made}"));
+    ok(&dir, "mkdir q && echo s > q/s && ln -s s q/p && $NV mark . one >/dev/null");
+    ok(&dir, "rm q/p && ln -s ../a.txt q/p && echo a2 > a.txt && $NV mark . two >/dev/null");
+    ok(&dir, "rm q/p && mkdir q/p && echo MINE > q/p/c2 && $NV mark . m1 >/dev/null");
+    for _ in 0..2 {
+      code_of(&dir, "NV_DIE_AT=restore-written $NV restore . one");
+      assert_eq!(ok(&dir, "readlink q/p"), "s", "{made}: the cut restore wrote the link");
+    }
+    ok(&dir, &format!("rm -f q/p && mkdir q/p && echo {made} > q/p/c2 && $NV record . q/p q/p/c2"));
+    let (code, said) = code_of(&dir, "$NV restore . one");
+    assert_eq!(code, 0, "{made}: {said}");
+    let disk = ok(&dir, "if [ -L q/p ]; then echo 120000 q/p; else echo 100644 q/p/c2; fi");
+    ok(&dir, "$NV commit . after >/dev/null");
+    let tree = ok(&dir, "$NV git ls-tree -r HEAD q | grep q/p | awk '{print $1, $4}'");
+    assert_eq!(tree, disk, "{made}: what is committed is what is on disk: {said}");
+    // As a restore cut short once does: the state is written, and what the writer made is kept.
+    assert_eq!(disk, "120000 q/p", "{made}: {said}");
+    if made == "OTHER" {
+      assert!(said.contains("kept as"), "{made}: {said}");
+    }
+  }
+}
+
 /// Seventy-fourth round: a restore cut short twice, the file it was to remove taken away by the
 /// writer in between (its directory made a file) and then made again as it was before the
 /// restore. The restore that finished it took the file for one the index knew, left it, and said
