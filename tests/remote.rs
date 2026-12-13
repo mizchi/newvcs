@@ -6452,6 +6452,25 @@ fn a_stop_after_a_push_not_sent_is_settled_like_any() {
   assert!(!run("w1", "$NV git log --format=%s").1.lines().any(|s| s == "w1"), "the commit stopped at is the settled one");
 }
 
+/// Seventy-fourth round: a sync refused over a path both changed said to make those paths what
+/// the ref has, and left `origin/<ref>` where it was: `nv git show origin/main:<path>` gave the
+/// version before the ref's. It says how to see what the ref has: `nv fetch` first.
+#[test]
+fn a_sync_refused_over_a_path_says_how_to_see_what_the_ref_has() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("refused-says-fetch");
+  assert_eq!(run("w1", "rm b.txt && ln -s a.txt b.txt && $NV commit . theirs >/dev/null && $NV push . >/dev/null").0, 0);
+  let (code, said) = run("w2", "rm b.txt && ln -s nowhere b.txt && $NV sync . 2>&1");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("`nv fetch <dir>`") && said.contains("origin/main:<path>"), "{said}");
+  let (code, said) = run("w2", "$NV fetch . >/dev/null 2>&1 && $NV git ls-tree origin/main b.txt");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.starts_with("120000"), "{said}");
+}
+
 /// Seventy-fourth round: the ref makes a directory a file (or a link), and a file in that
 /// directory is made a link while a sync is cut short. The sync that finished it said the link
 /// stood, and wrote the ref's file over its directory all the same: "Is a directory", every sync

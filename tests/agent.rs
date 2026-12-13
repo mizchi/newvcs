@@ -5338,3 +5338,23 @@ fn a_look_given_recorded_while_a_restore_is_cut_short_looks_at_everything() {
   assert_eq!(ok(&dir, "$NV since . two 2>/dev/null"), "M a.txt\nM b.txt");
   assert_eq!(ok(&dir, "$NV since . one --recorded 2>/dev/null"), "");
 }
+
+/// Seventy-fourth round: a restore cut short twice, the file it was to remove taken away by the
+/// writer in between (its directory made a file) and then made again as it was before the
+/// restore. The restore that finished it took the file for one the index knew, left it, and said
+/// nothing: the files were not the state, unsaid. It is named and kept as any file made since is.
+#[test]
+fn a_file_made_again_after_a_restore_was_cut_short_twice_is_named() {
+  for target in ["s", "elsewhere"] {
+    let dir = workspace(&format!("made-again-after-two-kills-{target}"));
+    ok(&dir, "mkdir -p e && echo s > e/s && ln -s s e/p && $NV mark . one >/dev/null && rm e/p && $NV mark . two >/dev/null");
+    ok(&dir, "$NV restore . one >/dev/null");
+    code_of(&dir, "NV_DIE_AT=restore-written $NV restore . two");
+    code_of(&dir, "rm -r e && echo MINE > e && NV_DIE_AT=restore-written $NV restore . two");
+    ok(&dir, &format!("rm e && mkdir e && ln -s {target} e/p"));
+    let (code, said) = code_of(&dir, "$NV restore . two");
+    assert_eq!(code, 0, "{target}: {said}");
+    assert!(said.contains("e/p"), "{target}: the link left is named: {said}");
+    assert_eq!(ok(&dir, "readlink e/p && cat e/s"), format!("{target}\ns"), "{target}: {said}");
+  }
+}

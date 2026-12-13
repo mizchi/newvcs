@@ -7236,7 +7236,33 @@ fn restore_noted_as(
     // the edit was left on disk in no state, though the restore said what was on disk was kept).
     let changing: std::collections::HashSet<&[u8]> = changes.iter().map(|(changed, _)| changed.as_slice()).collect();
     let mut links: Vec<Vec<u8>> = Vec::new();
-    for (path, now, _) in status(ws, look)?.0 {
+    let found = status(ws, look)?.0;
+    // The index is as the run cut short found it, or older: a file it knows that is as it knows it
+    // is no change to a look, though what the restore went from has something else there (or
+    // nothing). Those are looked at too (seventy-fourth round: cut short twice, a link the second
+    // run found gone, made again as the index had it, was left on disk unsaid).
+    let listed: std::collections::HashSet<Vec<u8>> = found.iter().map(|(path, _, _)| path.clone()).collect();
+    let mut unlisted = Vec::new();
+    for (path, known) in index.entries() {
+      if listed.contains(&path) || changing.contains(path.as_slice()) || link_on_the_way(&ws.root, &path).is_some() {
+        continue;
+      }
+      let had = match from {
+        Some(root) => crate::manifest::lookup(store, root, &path)?,
+        None => None,
+      };
+      if had == Some(known.entry) {
+        continue;
+      }
+      let full = ws.root.join(to_path(&path));
+      let Ok(meta) = std::fs::symlink_metadata(&full) else { continue };
+      if !meta.is_file() && !meta.file_type().is_symlink() {
+        continue;
+      }
+      let Ok(content) = read_content(&full, &meta) else { continue };
+      unlisted.push((path, Some(content), had));
+    }
+    for (path, now, _) in found.into_iter().chain(unlisted) {
       if !in_view(&ws.prefixes, &path, false) || changing.contains(path.as_slice()) {
         continue;
       }

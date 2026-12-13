@@ -133,9 +133,10 @@
   Git is put back where the sync began (`git reset --soft HEAD@{1}` right after the amend).
 - A sync cut short before it wrote the ref's version of a file, and that file then removed, is
   finished with the ref's version put back and named. Made a directory or a link instead, the
-  writer's directory or link stands, on top of what arrived, and is shown as a change not
-  committed; the sync does not name it, and a commit of it takes the ref's change to the file
-  with the file.
+  writer's directory or link stands, on top of what arrived, is shown as a change not
+  committed, and is named by the sync that finishes ("changed here while the sync was cut
+  short"), even when that sync is itself killed and a later one finishes it; a commit of it
+  takes the ref's change to the file with the file.
 - A sync rebases a series of commits by what each changed, and the ref's change to a file
   meets the series' result for it. A commit that edited a file, followed by one that removed it,
   where the ref removed it too, gives no conflict: the edit is in no commit of the ref (it is in

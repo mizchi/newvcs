@@ -345,7 +345,7 @@ pub fn unmergeable(why: &str) -> Option<&str> {
   why.starts_with(CANNOT_MERGE).then(|| why.lines().next().unwrap_or(why))
 }
 
-fn cannot_merge(paths: &[String], gone: &[String], unheard: bool) -> String {
+fn cannot_merge(paths: &[String], gone: &[String], unheard: bool, name: &str) -> String {
   let gone = if gone.is_empty() {
     String::new()
   } else {
@@ -362,7 +362,7 @@ fn cannot_merge(paths: &[String], gone: &[String], unheard: bool) -> String {
     ""
   };
   format!(
-    "{CANNOT_MERGE}{}{gone}{first}\nNothing was touched. Either make those paths what the ref has and commit, or set this workspace's unpushed work aside with `nv restore <dir> pushed` (it says under which id the work is kept), sync, and make the change again on top.",
+    "{CANNOT_MERGE}{}{gone}{first}\nNothing was touched. Either make those paths what the ref has and commit (`nv fetch <dir>` brings what the ref has to `origin/{name}`, and `nv git show origin/{name}:<path> > <path>` writes it), or set this workspace's unpushed work aside with `nv restore <dir> pushed` (it says under which id the work is kept), sync, and make the change again on top.",
     paths.join(", ")
   )
 }
@@ -4481,7 +4481,8 @@ fn arrive_from(
       outside.extend(to.iter().filter(|to| !in_view(&ws.prefixes, to.as_bytes(), false)).cloned());
       gone.push(if to.is_empty() { path.clone() } else { format!("{path} (moved to {})", to.join(", ")) });
     }
-    let mut said = cannot_merge(&clash, &gone, workspace::unheard_push(ws).is_some());
+    let ref_name = remote_of(ws).map_or("<ref>".to_string(), |(_, name)| name.to_string());
+    let mut said = cannot_merge(&clash, &gone, workspace::unheard_push(ws).is_some(), &ref_name);
     // Where it went is outside the view, the edit cannot be made again here (thirty-eighth round:
     // told to, a view went on being refused): the way on a view has is said.
     if !outside.is_empty() {
