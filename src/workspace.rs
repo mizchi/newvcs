@@ -3804,8 +3804,14 @@ fn status_also(ws: &Workspace, look: Look, also: &[Vec<u8>]) -> Result<(Vec<Diff
       let reported = reported_or_staged(ws);
       // A change to the rules of what is left out changes which files there are to record, anywhere
       // below it: no list of reported paths says which, so every file is looked at.
+      // Nor does any list say what a restore or a sync cut short wrote before it was killed: until
+      // it is finished, every file is looked at (seventy-fourth round: `since --recorded` answered
+      // as if the restore had not begun).
       if reported.iter().any(|path| path.rsplit(|&b| b == b'/').next().is_some_and(|name| name == b".gitignore"))
         || rules_outside_changed(ws)
+        || restoring(ws).exists()
+        || undoing(ws).exists()
+        || arriving(ws).exists()
       {
         return status(ws, Look::Everywhere);
       }

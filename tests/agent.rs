@@ -5322,3 +5322,19 @@ fn a_store_put_back_under_a_commit_is_not_called_a_crash() {
   ok(&dir, "$NV commit w third && (cd w && $NV git log --format=%s) | tr '\\n' ' ' > log");
   assert_eq!(ok(&dir, "cat log"), "third first");
 }
+
+/// Seventy-fourth round: while a restore was cut short (killed once every file was written),
+/// `since --recorded` answered as if the restore had not begun: nothing differed from the state
+/// the files had left, and against the one they now are, every file differed. Nobody reported
+/// what the restore wrote; until it is finished, a look given `--recorded` looks at everything.
+#[test]
+fn a_look_given_recorded_while_a_restore_is_cut_short_looks_at_everything() {
+  let dir = workspace("recorded-while-restore-cut");
+  ok(&dir, "$NV mark . one >/dev/null && echo a2 > a.txt && echo b2 > b.txt && $NV mark . two >/dev/null");
+  let (code, said) = code_of(&dir, "NV_DIE_AT=restore-written $NV restore . one");
+  assert_ne!(code, 0, "{said}");
+  assert_eq!(ok(&dir, "cat a.txt b.txt"), "a1\nb1", "the restore wrote its files before it was killed");
+  assert_eq!(ok(&dir, "$NV since . two --recorded 2>/dev/null"), ok(&dir, "$NV since . two 2>/dev/null"));
+  assert_eq!(ok(&dir, "$NV since . two 2>/dev/null"), "M a.txt\nM b.txt");
+  assert_eq!(ok(&dir, "$NV since . one --recorded 2>/dev/null"), "");
+}
