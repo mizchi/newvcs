@@ -2997,6 +2997,14 @@ pub fn hidden_edits(root: &Path, paths: &[Vec<u8>]) -> Result<Vec<String>> {
   Ok(hidden)
 }
 
+/// What Git's index file is, as the file system says (its inode, the time it was written, its
+/// size): Git replaces it whole, so a change to it is a change to this.
+pub fn gits_index_stamp(root: &Path) -> Option<(u64, i64, i64, u64)> {
+  use std::os::unix::fs::MetadataExt;
+  let meta = std::fs::metadata(root.join(".git").join("index")).ok()?;
+  Some((meta.ino(), meta.mtime(), meta.mtime_nsec(), meta.size()))
+}
+
 /// Git's index, read as Git reads it, where nv can read all of it: Git's own format, with no part
 /// kept in a file of its own (`link`) and no directory standing for its files (a sparse index).
 /// `None` leaves the question to Git (mizchi/newvcs#56: each question was a Git started, and the
@@ -4486,13 +4494,18 @@ const WENT_BACK: &str = "git-went-back-over";
 /// writer wrote over since is told from one still as the restore wrote it (seventy-second round:
 /// kept while Git's merge stayed stopped, the note put back a writer's later edit).
 /// And, where Git had moved by the time the file was written, the commit Git was at then.
-pub(crate) fn note_restored_over(root: &Path, paths: &[(Vec<u8>, Option<Id>, Option<String>)], back: bool) -> Result<()> {
+/// And what Git's index had staged at the path just before it was written, where Git's index had
+/// changed since the restore began: a commit Git made of that index after the write took nothing
+/// of the file in from nv.
+pub(crate) fn note_restored_over(root: &Path, paths: &[(Vec<u8>, Option<Id>, GitBefore)], back: bool) -> Result<()> {
   let text: String = paths
     .iter()
-    .map(|(path, id, git)| {
+    .map(|(path, id, (git, staged))| {
       let id = id.as_ref().map_or("-".to_string(), |id| hex(id));
-      match git {
-        Some(git) => format!("{} {id} {git}\n", hex(path)),
+      let git = git.as_deref().unwrap_or("-");
+      match staged {
+        Some(entry) => format!("{} {id} {git} {:o}:{}\n", hex(path), entry.mode, hex(&entry.id)),
+        None if git != "-" => format!("{} {id} {git}\n", hex(path)),
         None => format!("{} {id}\n", hex(path)),
       }
     })
@@ -4523,17 +4536,27 @@ fn noted_writes(root: &Path, name: &str) -> Option<Noted> {
   )
 }
 
-/// Of what a note names, the commit of Git's each path was written after, where Git had moved by
-/// then: one that holds the path as it was written had it before nv wrote it, and took nothing in.
-fn noted_git_before(root: &Path, name: &str) -> std::collections::HashMap<Vec<u8>, crate::store::GitOid> {
+/// Where Git stood just before a restore wrote a path: the commit Git had moved to by then, and
+/// what Git's index had staged there, where its index had changed since the restore began.
+pub(crate) type GitBefore = (Option<String>, Option<Entry>);
+
+/// Of what a note names, where Git stood just before each path was written: a commit that holds
+/// the path as it was written, or an index that had it staged so, had it before nv wrote it, and a
+/// commit of Git's with it took nothing in.
+fn noted_git_before(root: &Path, name: &str) -> std::collections::HashMap<Vec<u8>, (Option<crate::store::GitOid>, Option<Entry>)> {
   let Ok(text) = std::fs::read_to_string(meta(root, name)) else { return Default::default() };
   text
     .lines()
     .filter_map(|line| {
       let mut fields = line.split(' ');
       let path = unhex(fields.next()?)?;
-      let oid = unhex(fields.nth(1)?).and_then(|bytes| crate::store::GitOid::try_from(bytes).ok())?;
-      Some((path, oid))
+      let _wrote = fields.next()?;
+      let oid = fields.next().and_then(unhex).and_then(|bytes| crate::store::GitOid::try_from(bytes).ok());
+      let staged = fields.next().and_then(|field| {
+        let (mode, id) = field.split_once(':')?;
+        Some(Entry { mode: u32::from_str_radix(mode, 8).ok()?, id: unhex(id).and_then(|bytes| Id::try_from(bytes).ok())? })
+      });
+      (oid.is_some() || staged.is_some()).then_some((path, (oid, staged)))
     })
     .collect()
 }
@@ -4566,11 +4589,15 @@ fn still_as_noted(root: &Path, name: &str) -> Option<std::collections::HashSet<V
 /// Whether the commit of Git's noted as where Git was before nv wrote `path` held it as nv wrote it.
 fn had_before(
   store: &mut Store,
-  before: &std::collections::HashMap<Vec<u8>, crate::store::GitOid>,
+  before: &std::collections::HashMap<Vec<u8>, (Option<crate::store::GitOid>, Option<Entry>)>,
   path: &[u8],
   wrote: Option<crate::manifest::Entry>,
 ) -> Result<bool> {
-  let Some(oid) = before.get(path) else { return Ok(false) };
+  let Some((oid, staged)) = before.get(path) else { return Ok(false) };
+  if staged.is_some() && *staged == wrote {
+    return Ok(true);
+  }
+  let Some(oid) = oid else { return Ok(false) };
   let Some(id) = store.of_git(oid) else { return Ok(false) };
   let at = crate::commit::root_of(store, &id)?;
   Ok(at.map_or(Ok(None), |at| crate::manifest::lookup(store, at, path))? == wrote)

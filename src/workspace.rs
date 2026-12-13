@@ -7408,7 +7408,13 @@ fn restore_noted_as(
   // `git revert HEAD` made in the window, before the restore wrote the file it reverted, was taken
   // for a commit that took the restore's file in, and the file was put back as the commit
   // reverted had it). Two small reads a file, and only beside Git.
-  let mut git_before: std::collections::HashMap<Vec<u8>, String> = std::collections::HashMap::new();
+  // And what Git's index had staged there, where the index had changed since the restore began:
+  // a commit Git makes of it after the file is written took nothing of it in from nv (seventy-fifth
+  // round: `git revert -n HEAD` before the write and `git commit` after it, or a revert whose
+  // `prepare-commit-msg` hook took its time, was taken for one that took the restore's file in).
+  // A question to Git a file, and only once Git's index has changed.
+  let mut git_before: std::collections::HashMap<Vec<u8>, crate::colocated::GitBefore> = std::collections::HashMap::new();
+  let index_was = if git_was.is_some() { crate::colocated::gits_index_stamp(&ws.root) } else { None };
   // Every look done, nothing written yet: where a writer's save before the first file is found.
   crate::limits::pause_at(if undo.is_some() { "undo-writing" } else { "restore-writing" });
   for (path, entry) in removals_first(changes) {
@@ -7560,11 +7566,16 @@ fn restore_noted_as(
     let looked = last_kept_entry.or(if resuming { resumed_look } else { index.get(&path).map(|known| known.entry) });
     // The last look at this file done, and nothing written over it yet.
     placing(&ws.root, "restore-placing")?;
-    if !resuming
-      && git_was.is_some()
-      && let Some((_, Some(oid))) = crate::colocated::where_git_is(&ws.root).filter(|now| Some(now) != git_was.as_ref())
-    {
-      git_before.insert(path.clone(), oid);
+    if !resuming && git_was.is_some() {
+      let moved_to = crate::colocated::where_git_is(&ws.root).filter(|now| Some(now) != git_was.as_ref()).and_then(|(_, oid)| oid);
+      let staged = if crate::colocated::gits_index_stamp(&ws.root) != index_was {
+        crate::colocated::staged_entries_in_git(store, &ws.root, std::slice::from_ref(&path))?.pop().and_then(|(_, entry)| entry)
+      } else {
+        None
+      };
+      if moved_to.is_some() || staged.is_some() {
+        git_before.insert(path.clone(), (moved_to, staged));
+      }
     }
     // Whether the file held open is still as it was looked at, all of it: then what the swap sets
     // aside, if it is that file and nothing more reached it, need not be read again.
@@ -7724,7 +7735,7 @@ fn restore_noted_as(
         Some(root) => crate::manifest::lookup(store, root, path)?.filter(|e| !e.is_dir()),
         None => None,
       };
-      wrote.push((path.clone(), entry.map(|e| e.id), git_before.remove(path)));
+      wrote.push((path.clone(), entry.map(|e| e.id), git_before.remove(path).unwrap_or_default()));
     }
     crate::colocated::note_restored_over(&ws.root, &wrote, !matches!(going, Going::State))?;
   }
