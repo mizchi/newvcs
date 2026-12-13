@@ -3612,6 +3612,42 @@ fn arrive_from(
       }
     }
   }
+  // A commit of this workspace's own that is a commit of someone else's on the ref made again (Git's
+  // rebase of a line that had the ref's commits in it, onto a branch of its own): the same author,
+  // message and changes. What it changed is what the ref's commit left, and is merged from there,
+  // as `git pull --rebase` drops such a commit by what it changes (seventy-second round: merged on
+  // the old common point, the copy was taken for this workspace's own change, and the push took
+  // back another writer's revert of the ref's commit).
+  let copied: Vec<Change> = {
+    let made_here = ws.pushed_from_here();
+    let said = |rest: &[u8]| {
+      let text = String::from_utf8_lossy(rest).into_owned();
+      let (head, message) = text.split_once("\n\n").unwrap_or((text.as_str(), ""));
+      (head.lines().find(|l| l.starts_with("author ")).unwrap_or_default().to_string(), message.to_string())
+    };
+    let mut theirs_by: Vec<(Vec<Change>, (String, String))> = Vec::new();
+    for id in refs.iter().filter(|id| !made_here.contains(&hex(id.as_slice()))) {
+      let commit = Commit::load(store, id)?;
+      if !commit.changes.is_empty() && commit.changes.iter().all(|(_, e)| e.is_none_or(|e| !e.is_dir())) {
+        theirs_by.push((commit.changes, said(&commit.rest)));
+      }
+    }
+    let mut copied: Vec<Change> = Vec::new();
+    if !theirs_by.is_empty() {
+      for own in &mine_since[own_landed.map_or(0, |(_, _, count)| count)..] {
+        let commit = Commit::load(store, own)?;
+        let key = said(&commit.rest);
+        if let Some((changes, _)) = theirs_by.iter().find(|(changes, by)| *changes == commit.changes && *by == key) {
+          for change in changes {
+            if !copied.iter().any(|(path, _)| *path == change.0) {
+              copied.push(change.clone());
+            }
+          }
+        }
+      }
+    }
+    copied
+  };
   let mine_since = mine_since.len();
   // What this workspace has to put on the tip starts after the last of those; and what they
   // changed, the ref has from this workspace, not from anyone else.
@@ -3663,6 +3699,9 @@ fn arrive_from(
     }
   }
   done.taken_back = taken_back.iter().map(|path| String::from_utf8_lossy(path).into_owned()).collect();
+  if !copied.is_empty() {
+    published_from = Some(crate::manifest::apply(store, published_from.unwrap_or(from), &copied)?);
+  }
   let merge_base = published_from.unwrap_or(from);
   // And what the ref did is taken from there too: the changes of the landed commits are not
   // theirs, and what the ref did to a file those commits added is (twenty-fifth round: `d/z.txt`,

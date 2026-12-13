@@ -6914,6 +6914,27 @@ fn beside_git_a_series_stopped_during_a_sync_keeps_its_change_on_disk() {
   }
 }
 
+/// Seventy-second round: B synced A's commit under its own, pushed, and then rebased its line onto
+/// a branch of its own (`git rebase side`), which made A's commit again as one of B's. A reverted
+/// its change and pushed. B's sync merged on the old common point, took the copy of A's commit for
+/// B's own change, and the push took A's revert back. `git pull --rebase` drops the copy by what it
+/// changes; so does nv.
+#[test]
+fn beside_git_a_copy_of_the_ref_s_commit_made_by_a_rebase_does_not_take_back_its_revert() {
+  for (n, how) in ["sync", "push"].iter().enumerate() {
+    let Some((root, url)) = shared_file(&format!("rebase-copy-{n}")) else { return };
+    let (code, said) = script(
+      &root,
+      &format!(
+        "git clone -q repo c && cd c && printf '1\\n2\\n3\\n' > m.txt && git add -A && git commit -qm base && $NV adopt . >/dev/null && $NV remote . {url} main >/dev/null && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main >/dev/null && $NV sync . >/dev/null && git switch -qc side && echo s > s.txt && git add s.txt && git commit -qm side-s && git switch -q main && cd ../c && printf 'A1\\n2\\n3\\n' > m.txt && $NV commit . a1 >/dev/null && $NV push . >/dev/null && cd ../d && echo nB > n.txt && git add n.txt && git commit -qm b1 && $NV sync . >/dev/null && $NV push . >/dev/null && git rebase -q side && cd ../c && $NV sync . >/dev/null && printf '1\\n2\\n3\\n' > m.txt && $NV commit . a-revert >/dev/null && $NV push . >/dev/null && cd ../d && ($NV {how} . >/dev/null 2>&1; true) && ($NV push . >/dev/null 2>&1 || ($NV sync . >/dev/null 2>&1; $NV push . 2>&1)) && cd ../c && $NV sync . >/dev/null 2>&1; echo M=$(cat m.txt); ls"
+      ),
+    );
+    assert_eq!(code, 0, "{how}: {said}");
+    assert!(said.contains("M=1 2 3\n"), "{how}: A's revert was taken back: {said}");
+    assert!(said.contains("n.txt") && said.contains("s.txt"), "{how}: {said}");
+  }
+}
+
 /// Sixty-eighth round: `git reset --hard` made while a sync wrote the ref's files took back an
 /// uncommitted edit the sync had looked at. Nothing was lost, but `nv status` went on listing the
 /// file as changed (`M u`) though it was as the commit had it and `git status` was clean.
