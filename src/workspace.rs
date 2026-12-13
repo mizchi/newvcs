@@ -1715,7 +1715,9 @@ fn writing_name_as(root: &Path, dest: &Path, prefix: &str) -> PathBuf {
           dir = writing.join(format!("{pid}-{}-{n}", THREAD.with(|t| *t)));
         }
       }
-      let _ = std::fs::create_dir_all(&dir);
+      if std::fs::create_dir_all(&dir).is_ok() {
+        MADE_HERE.lock().unwrap_or_else(|e| e.into_inner()).push(dir.clone());
+      }
       Some(dir)
     } else {
       None
@@ -1732,6 +1734,18 @@ fn writing_name_as(root: &Path, dest: &Path, prefix: &str) -> PathBuf {
     if std::fs::symlink_metadata(&name).is_err() {
       return name;
     }
+  }
+}
+
+/// The directories of `.nv/writing` this process made (`writing_name_as`).
+static MADE_HERE: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Remove the directories of `.nv/writing` this process made and left empty, as it ends: what is
+/// in one is kept for the next command to deal with (seventy-second round: every command that
+/// wrote a file left its empty directory there until the next one that wrote).
+pub fn writing_finished() {
+  for dir in MADE_HERE.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+    let _ = std::fs::remove_dir(dir);
   }
 }
 

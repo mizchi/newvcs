@@ -3022,6 +3022,10 @@ fn folded_rest(
 /// recorded when that arrival began is what it brings along.
 fn resume(store: &mut Store, ws: &mut Workspace, url: &str, author: &str) -> Result<Option<Synced>> {
   let Ok(text) = std::fs::read_to_string(arriving(ws)) else { return Ok(None) };
+  // What the one cut short took out of paths and did not keep is kept first, however far it got
+  // (seventy-second round: killed once the workspace stood where it went, what it had taken out
+  // of a path stayed in `.nv/writing` through the commands after it).
+  crate::workspace::sweep_writing(&ws.root);
   let mut fields = text.split_whitespace();
   let tip = fields.next().and_then(unhex).and_then(|bytes| Id::try_from(bytes).ok());
   let seq = fields.next().and_then(|seq| seq.parse().ok());
@@ -3040,7 +3044,8 @@ fn resume(store: &mut Store, ws: &mut Workspace, url: &str, author: &str) -> Res
         write_again_what_arrived(store, ws, author)?;
       }
       index_what_arrived(store, ws)?;
-      arrival_done(ws).map(|_| None)
+      // Finished, and said as finished (seventy-second round: "nothing else came from the ref").
+      arrival_done(ws).map(|_| Some(Synced::default()))
     }
     (Some(id), Some(seq)) if store.get(&id)?.is_some() => {
       // Where the workspace stands on the ref is learnt again first, as the arrival that was cut

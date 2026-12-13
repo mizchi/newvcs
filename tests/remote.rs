@@ -4045,6 +4045,32 @@ fn nothing_is_staged_while_an_arrival_is_cut_short() {
   assert!(!root.join("w2/.nv/arriving").exists());
 }
 
+/// A sync killed once its files are written, or as it noted itself, is finished by the next, which
+/// says so and leaves nothing of either in `.nv/writing` (seventy-second round: killed at the
+/// head, what it took out of a path stayed there through a finishing sync, a commit, a push and a
+/// status, and the finishing sync said only that nothing came; killed at its note, the finishing
+/// sync's own directory stayed).
+#[test]
+fn a_sync_killed_late_is_finished_with_nothing_left_in_writing() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  for point in ["arrive-head", "arrive-noted"] {
+    let (root, run) = two_writers(&format!("killed-late-writing-{point}"));
+    assert_eq!(run("w1", "echo B >> b.txt && $NV commit . B >/dev/null && $NV push . >/dev/null").0, 0);
+    assert_eq!(run("w2", "echo A >> a.txt && $NV commit . A >/dev/null").0, 0);
+    run("w2", &format!("NV_DIE_AT={point} $NV sync . >/dev/null 2>&1; true"));
+    assert!(root.join("w2/.nv/arriving").exists(), "{point}: the kill came before the note was removed");
+    let (code, said) = run("w2", "$NV sync .");
+    assert_eq!(code, 0, "{point}: {said}");
+    assert!(said.contains("finished the sync that was cut short"), "{point}: {said}");
+    let left: Vec<_> = std::fs::read_dir(root.join("w2/.nv/writing")).into_iter().flatten().flatten().map(|e| e.file_name()).collect();
+    assert!(left.is_empty(), "{point}: left in .nv/writing: {left:?}");
+    assert_eq!(run("w2", "cat b.txt a.txt | grep -c '^[AB]$'").1, "2\n", "{point}");
+  }
+}
+
 /// Found by the oracle of `formal/stop`: a sync that merged an edit not committed with the ref's
 /// change to the same line left both versions in the file, and `git commit -a` published them.
 /// `nv commit` refuses there; so does `nv git commit`, with or without `-a`, staging nothing.

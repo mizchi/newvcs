@@ -2801,6 +2801,12 @@ fn shaped(args: &[String]) -> std::result::Result<Option<Vec<String>>, String> {
 static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
 fn main() -> ExitCode {
+  let code = command();
+  workspace::writing_finished();
+  code
+}
+
+fn command() -> ExitCode {
   STARTED.get_or_init(Instant::now);
   // Output cut short by `| head` is the reader's choice, not a failure to report.
   // SAFETY: called once, before any thread or output exists.
