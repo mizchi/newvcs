@@ -5209,10 +5209,15 @@ fn made_elsewhere(repo: &mut Repo, tip: Id) -> Res<Vec<String>> {
   let forked_at = operations.iter().rposition(|(_, what, _)| what == "fork").map_or(0, |at| at + 1);
   let made: std::collections::HashSet<String> =
     operations[forked_at..].iter().filter(|(_, what, _)| what == "commit").map(|(_, _, id)| id.clone()).collect();
+  // Nor are those the workspace stands on now as its own, not yet pushed: the move makes them
+  // nothing they were not (seventy-fifth round: on a ref not there yet, going back to its own
+  // commit was refused for the commit the clone began at).
+  let already: std::collections::HashSet<Id> =
+    workspace::pending_of(&mut repo.store, repo.ws.base, repo.ws.pushed, repo.ws.start)?.into_iter().map(|(id, _)| id).collect();
   Ok(
     workspace::pending_of(&mut repo.store, Some(tip), repo.ws.pushed, repo.ws.start)?
       .into_iter()
-      .filter(|(id, _)| !made.contains(&hex(id)))
+      .filter(|(id, _)| !made.contains(&hex(id)) && !already.contains(id))
       .map(|(id, _)| hex(&id)[..12].to_string())
       .collect(),
   )

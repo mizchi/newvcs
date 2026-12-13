@@ -6696,6 +6696,17 @@ fn pending_says_which_commits_a_push_not_heard_back_from_sent() {
   let line = |subject: &str| listed.lines().find(|l| l.contains(&format!("  {subject}  "))).unwrap_or_default().to_string();
   assert!(line("sent").contains("sent by a push not heard back from"), "{listed}");
   assert!(!line("later").contains("sent by a push"), "{listed}");
+  // Gone back below the last commit it sent, the commits under it were sent all the same
+  // (seventy-fifth round: none of them was said to be).
+  run(
+    "w1",
+    "echo t > top.txt && $NV commit . top >/dev/null && NV_DIE_AT=push-unheard $NV push . >/dev/null 2>&1; $NV git reset -q --hard HEAD~1",
+  );
+  let (code, listed) = run("w1", "$NV pending .");
+  assert_eq!(code, 0, "{listed}");
+  let line = |subject: &str| listed.lines().find(|l| l.contains(&format!("  {subject}  "))).unwrap_or_default().to_string();
+  assert!(line("later").contains("sent by a push not heard back from"), "{listed}");
+  assert!(!line("top").contains("  top  "), "{listed}");
 }
 
 /// Fifteenth round: a push killed before it was sent, and the ref removing the file the push
@@ -12735,4 +12746,62 @@ fn a_push_not_heard_back_from_keeps_its_workspace_on_its_ref_but_not_a_fork() {
   assert!(said.contains("fork=0"), "{said}");
   let words: Vec<&str> = said.lines().rev().take(2).map(str::trim).collect();
   assert_eq!(words, ["6", "5"], "the parent's note names its sending, the fork's does not: {said}");
+}
+
+/// A workspace that went back below a commit it pushed, and made nothing since, is not told it
+/// made the commit again, nor that a sync takes back what was taken back: the sync brings the
+/// commit back, as the ref only goes forward (seventy-fifth round: the refusal said "made again
+/// (an amend, or a reset and a commit)" and that `nv sync` takes back what they took back).
+#[test]
+fn a_push_after_a_reset_below_a_pushed_commit_says_the_sync_brings_it_back() {
+  let Some((root, url)) = shared_file("reset-below-pushed") else { return };
+  let (code, said) = script(
+    &root,
+    &format!(
+      "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && $NV clone {url} main p >/dev/null 2>&1 && cd p && echo A1 >> a.txt && $NV commit . A1 >/dev/null && echo A2 >> a.txt && $NV commit . A2 >/dev/null && $NV push . >/dev/null 2>&1 && $NV git reset -q --hard HEAD~1 && $NV push . 2>&1; echo push=$?; $NV sync . >/dev/null 2>&1; grep -c A2 a.txt"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  assert!(!said.contains("push=0"), "{said}");
+  assert!(!said.contains("made again") && said.contains("gone back below") && said.contains("brings it back"), "{said}");
+  assert!(said.trim_end().ends_with('1'), "the sync brought it back, as said: {said}");
+}
+
+/// A push not sent whose commit a sync then put on a newer tip is withdrawn, and the commit as the
+/// sync made it is pushed; nothing was taken back, and that is not what is said (seventy-fifth
+/// round: "what it sent was taken back here since", after a sync and nothing else).
+#[test]
+fn a_push_not_sent_whose_commit_a_sync_put_on_a_newer_tip_does_not_say_it_was_taken_back() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("unsent-synced");
+  assert_eq!(run("w1", "$NV sync . >/dev/null").0, 0);
+  run("w1", "echo AA > aa.txt && $NV commit . aa >/dev/null && NV_DIE_AT=push-noted $NV push . >/dev/null 2>&1; true");
+  assert_eq!(run("w2", "$NV sync . >/dev/null 2>&1; echo BB > bb.txt && $NV commit . bb >/dev/null && $NV push . >/dev/null 2>&1").0, 0);
+  assert_eq!(run("w1", "$NV sync . >/dev/null 2>&1").0, 0);
+  let (code, said) = run("w1", "$NV push . 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("withdrawn") && !said.contains("taken back here"), "{said}");
+  assert!(said.contains("put on a newer tip by a sync"), "{said}");
+  let (_, ref_has) = run("w2", "$NV sync . >/dev/null 2>&1; $NV git log --format=%s");
+  assert_eq!(ref_has.lines().filter(|l| *l == "aa").count(), 1, "{ref_has}");
+}
+
+/// A workspace made to follow a ref not there yet goes back to a commit of its own: the history
+/// under it is the workspace's already, unpushed as it is, and the move makes nothing its own that
+/// was not (seventy-fifth round: `reset --hard HEAD~1` to its own commit was refused, naming the
+/// commit the clone began at as made elsewhere).
+#[test]
+fn a_workspace_on_a_new_ref_goes_back_to_its_own_commit() {
+  let Some((root, url)) = shared_file("new-ref-reset") else { return };
+  let (code, said) = script(
+    &root,
+    &format!(
+      "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && $NV clone {url} main p >/dev/null 2>&1 && $NV remote p {url} feat >/dev/null && cd p && echo F1 > f1.txt && $NV commit . F1 >/dev/null && echo F2 > f2.txt && $NV commit . F2 >/dev/null && $NV git reset -q --hard HEAD~1 2>&1; echo reset=$?; $NV git log --format=%s | head -1"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("reset=0") && said.trim_end().ends_with("F1"), "{said}");
 }

@@ -4950,7 +4950,11 @@ pub fn unheard_history(ws: &Workspace) -> usize {
 /// sending and no other. Notes from before it was noted have none.
 pub fn unheard_sending(ws: &Workspace) -> Option<String> {
   let text = std::fs::read_to_string(unheard(ws)).ok()?;
-  text.split_whitespace().nth(5).filter(|said| said.len() == 32 && said.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())).map(str::to_string)
+  text
+    .split_whitespace()
+    .nth(5)
+    .filter(|said| said.len() == 32 && said.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+    .map(str::to_string)
 }
 
 /// The workspace's own last commit a push not heard back from carried: the one it sent, unless a

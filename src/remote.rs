@@ -1128,17 +1128,25 @@ fn remade_here(store: &mut Store, ws: &Workspace, id: &Id) -> bool {
   false
 }
 
-/// What a refused push says of a commit this workspace pushed and has since made again.
-fn made_again_said(store: &mut Store, pushed: &Id) -> String {
+/// What a refused push says of a commit this workspace pushed and has since made again, or gone
+/// back below with nothing made since: then the sync brings it back, as the ref only goes forward
+/// (seventy-fifth round: a reset alone was said to be a commit made again, and the sync to take
+/// back what was taken back).
+fn made_again_said(store: &mut Store, ws: &Workspace, pushed: &Id) -> String {
   let subject = Commit::load(store, pushed).ok().map(|c| {
     let said = String::from_utf8_lossy(&c.rest).into_owned();
     said.split_once("\n\n").and_then(|(_, m)| m.lines().next()).unwrap_or_default().to_string()
   });
+  // Beside Git, by the id Git has for it.
+  let named = crate::git::git_id_of(store, pushed).map_or_else(|_| hex(pushed)[..12].to_string(), |oid| hex(&oid)[..7].to_string());
+  let subject = subject.unwrap_or_default();
+  if ws.base.is_none_or(|base| stands_on(store, Some(*pushed), &base)) {
+    return format!(
+      "\nThe ref has {named} ({subject}), which this workspace pushed and has since gone back below (a reset), with nothing committed since. A ref only goes forward: `nv sync` brings it back; to take back what it did, `nv git revert {named}` after the sync makes a commit that does."
+    );
+  }
   format!(
-    "\nThe ref has {} ({}), which this workspace pushed and has since made again (an amend, or a reset and a commit). A ref only goes forward: `nv sync` takes the ref's back and puts on it what the commits made again change of what was pushed (each file is merged on what was pushed, so its newer version stands, and what they took back is taken back, and named), and drops what of yours it already has; a change to a commit that was pushed is a commit on top of it.",
-    // Beside Git, by the id Git has for it.
-    crate::git::git_id_of(store, pushed).map_or_else(|_| hex(pushed)[..12].to_string(), |oid| hex(&oid)[..7].to_string()),
-    subject.unwrap_or_default()
+    "\nThe ref has {named} ({subject}), which this workspace pushed and has since made again (an amend, or a reset and a commit). A ref only goes forward: `nv sync` takes the ref's back and puts on it what the commits made again change of what was pushed (each file is merged on what was pushed, so its newer version stands, and what they took back is taken back, and named), and drops what of yours it already has; a change to a commit that was pushed is a commit on top of it."
   )
 }
 
@@ -1276,7 +1284,7 @@ fn push_on(
   if unheard.is_none()
     && let Some(pushed) = made_again_of_pushed(store, ws, heard_at)
   {
-    return Err(format!("the push was refused: nothing was sent.{}", made_again_said(store, &pushed)));
+    return Err(format!("the push was refused: nothing was sent.{}", made_again_said(store, ws, &pushed)));
   }
   if unheard.is_some() {
     (ws.pushed, ws.seq) = (None, 0);
@@ -1324,8 +1332,15 @@ fn push_on(
     && withdrawn(&url, &name, &last, &sending)?
   {
     let _ = std::fs::remove_file(workspace::unheard(ws));
+    // Said as it is: a sync that put the commit on a newer tip took nothing back (seventy-fifth
+    // round).
+    let how = if remade_here(store, ws, &last) {
+      "what it sent was put on a newer tip by a sync since"
+    } else {
+      "what it sent was taken back here since"
+    };
     eprintln!(
-      "nv: the last push from here, not heard back from, did not land, and what it sent was taken back here since: it is withdrawn, and never lands; the push goes on with what this workspace has now"
+      "nv: the last push from here, not heard back from, did not land, and {how}: it is withdrawn, and never lands; the push goes on with what this workspace has now"
     );
   }
   if known && workspace::unheard_push(ws).is_some() {
@@ -1373,7 +1388,7 @@ fn push_on(
     // is: catching up here would put the commit made again on the ref in its place, and take back
     // what it carried, unsaid (fifty-seventh round). The sync takes it back, and names it.
     if !stands_on(store, ws.base, &landed) && !remade_here(store, ws, &landed) {
-      return Err(format!("the push was refused: nothing was sent.{}", made_again_said(store, &landed)));
+      return Err(format!("the push was refused: nothing was sent.{}", made_again_said(store, ws, &landed)));
     }
     // Sent again by this command and landed, that is what is said (seventy-third round: a push
     // cut short before it was sent was sent by the next push, which said an earlier one had landed).
@@ -1659,7 +1674,7 @@ fn push_on(
       let paths: Vec<&str> = answer["paths"].as_array().into_iter().flatten().filter_map(|p| p.as_str()).collect();
       // The ref's tip as last seen is not under what was sent: a commit this workspace pushed was
       // made again here (an amend, a reset and a commit), and what the ref took is its own.
-      let remade = made_again_of_pushed(store, ws, heard_at).map(|pushed| made_again_said(store, &pushed));
+      let remade = made_again_of_pushed(store, ws, heard_at).map(|pushed| made_again_said(store, ws, &pushed));
       // What the ref took is not what it took since this workspace last saw it, where that was
       // this workspace's own commit.
       let behind = answer["behind"]

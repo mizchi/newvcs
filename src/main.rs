@@ -1534,9 +1534,20 @@ fn run(args: &[String]) -> Result<()> {
       // Those a push not heard back from sent: on the ref already, it may be (seventy-fourth
       // round: listed as any other, though they had landed).
       let sent = workspace::unheard_push(&ws)
-        .and_then(|(_, last)| {
+        .and_then(|(count, last)| {
           let own = workspace::unheard_own(&ws);
-          chain.iter().position(|(id, _)| *id == last || Some(*id) == own)
+          chain.iter().position(|(id, _)| *id == last || Some(*id) == own).or_else(|| {
+            // Gone back below the last commit it sent, those under it were sent all the same
+            // (seventy-fifth round: none of them was said to be).
+            let mut under = std::collections::HashSet::new();
+            let mut at = own.or(Some(last));
+            for _ in 0..count.min(100_000) {
+              let Some(id) = at else { break };
+              under.insert(id);
+              at = newvcs::commit::Commit::load(&mut store, &id).ok().and_then(|c| c.parents.first().copied());
+            }
+            chain.iter().rposition(|(id, _)| under.contains(id))
+          })
         })
         .map_or(0, |at| at + 1);
       for (n, (id, commit)) in chain.iter().enumerate() {
