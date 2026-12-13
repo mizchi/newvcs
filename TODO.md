@@ -9,8 +9,6 @@
   conflicts.
 - [ ] States: a sync or a push whose writes fail for a full disk part way exits 2 with only the
   system's reason ("landed ... could not be noted" after files were written), not what to run.
-- [ ] States: a `restore pushed` cut short by a full disk advises `nv restore <dir> <id>`, which
-  refuses.
 - [ ] States: a commit given no message after a conflicted sync cut short says only "a commit
   needs a message".
 - [ ] Server: an adoption's list of missing files leaves out files below a directory the

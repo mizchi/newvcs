@@ -4560,6 +4560,31 @@ fn a_finishing_sync_names_a_directory_in_the_way_before_it_writes() {
   }
 }
 
+/// Seventy-second round: a `nv restore <dir> pushed` that ran out of room once it had begun to
+/// write said that `nv restore <dir> <id>` finishes it; run as told, that was refused, as a
+/// restore to another state while one set aside by `restore pushed` is cut short. It says the
+/// words that finish it.
+#[test]
+fn a_restore_pushed_cut_short_by_a_full_disk_names_what_finishes_it() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("restore-pushed-out-of-room");
+  // Files small enough to be written, and an index of them too large to be.
+  assert_eq!(
+    run("w2", "mkdir many && for i in $(seq 1 3000); do echo $i > many/file-with-a-long-name-$i; done && $NV commit . many >/dev/null && $NV push . >/dev/null").0,
+    0
+  );
+  assert_eq!(run("w2", "rm -r many && echo mine > a.txt && $NV commit . mine >/dev/null").0, 0);
+  let (code, said) = run("w2", "trap '' XFSZ; ulimit -f 100; $NV restore . pushed");
+  assert_eq!(code, 1, "{said}");
+  assert!(said.contains("`nv restore <dir> pushed` finishes it"), "{said}");
+  let (code, said) = run("w2", "$NV restore . pushed && ls many | wc -l");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.ends_with("3000\n"), "{said}");
+}
+
 /// Found by the oracle of `formal/stop`: an edit not committed that meets the ref's change, a
 /// sync killed after its note (before it wrote a file), and another line edited by hand. The sync
 /// finished from its note took the file for one it had left with both versions and the writer

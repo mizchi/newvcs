@@ -6919,6 +6919,10 @@ fn restore_noted(
       fields.get(2).filter(|id| id.len() == 64).map(|id| format!(" What was on disk before it is kept as {id}.")).unwrap_or_default();
     let finish = if undoing_sync {
       "`nv restore <dir> before-sync` finishes it".to_string()
+    } else if cut_short(ws).is_some_and(|cut| cut.aside) {
+      // Set aside by `restore pushed`, it is finished by the same words: a restore to the
+      // state's id is refused while it is cut short (seventy-second round).
+      "`nv restore <dir> pushed` finishes it".to_string()
     } else {
       format!("`nv restore <dir> {}` finishes it", &hex(&target)[..12])
     };

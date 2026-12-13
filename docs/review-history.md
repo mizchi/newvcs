@@ -7683,8 +7683,10 @@ server, on a local server, part of it with write failures injected at every writ
     (or made again, under a directory the ref makes a file of, what the cut sync had removed)
     wrote other files and then stopped on "Is a directory". It refuses first, naming the path,
     as a sync not cut short does (`a_finishing_sync_names_a_directory_in_the_way_before_it_writes`).
-  - Smaller findings (exit codes and advice after a full disk, a cut `restore pushed`) are written
-    down in `TODO.md`.
+  - A `restore pushed` cut short by a full disk advised `nv restore <dir> <id>`, which refuses; it
+    names `nv restore <dir> pushed` now
+    (`a_restore_pushed_cut_short_by_a_full_disk_names_what_finishes_it`).
+  - Smaller findings (exit codes and advice after a full disk) are written down in `TODO.md`.
 - **The server, given its address and nothing else**: no data lost and no key reaching what it
   may not. An adoption's list of missing files leaves out files below a directory the repository
   already knows: written down in `TODO.md`.
