@@ -532,7 +532,7 @@ fn mirror(store: &mut Store, ws: &Workspace, was: Option<Id>) -> Result<Vec<Stri
   // unsettled (seventy-fifth round: a `merge --squash` stopped in a restore's window had its
   // conflicts reset away, and the commit that ended it did not have what it brought).
   if let Some(what) = bringing_in(&ws.root) {
-    return Err(format!("Git is in the middle of {what}: finish or abort it with Git, and Git will be brought along then"));
+    return Err(format!("Git is in the middle of {what}: {}, and Git will be brought along then", how_to_end(what)));
   }
   // What came from the ref belongs on the branch the workspace publishes from: Git switched to
   // another while a sync wrote is not moved there (sixty-first round: `side`, made during the

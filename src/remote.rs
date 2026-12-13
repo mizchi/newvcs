@@ -161,6 +161,14 @@ fn send_untimed((method, url): (&str, &str), payload: Option<&[u8]>) -> Result<(
   Ok((status, answer))
 }
 
+/// Whether an error is `send`'s for a 401 or a 403: the server refused the request before it read
+/// what came with it.
+fn refused_unread(why: &str) -> bool {
+  why.starts_with("the server refused it: ")
+    || why.starts_with("the server refused the key sent to ")
+    || why.contains(" takes requests only with a key, ")
+}
+
 /// A repository's address, as the commands about keys take it.
 pub(crate) fn repository(url: &str) -> Result<String> {
   let at = crate::keys::address(url)?;
@@ -1647,6 +1655,8 @@ fn push_on(
   // And the name it gives this sending, which nobody else knows: withdrawn, it is that sending that
   // never lands, not its commit, which may be pushed again (seventy-fifth round).
   let sending = sending_name();
+  // Whether an earlier sending is still not heard back from: refused now, it may have landed then.
+  let earlier = workspace::unheard_push(ws).is_some();
   crate::write_durable(&workspace::unheard(ws), format!("{} {} {} {own} {given} {sending}\n", chain.len(), hex(&last), ws.seq))?;
   crate::limits::die_at("push-noted");
   let stated_flag = if stated { "&stated=1" } else { "" };
@@ -1655,7 +1665,15 @@ fn push_on(
   let (status, answer) = send(
     ("POST", &format!("{url}/push/{name}?after={}&commits={}{stated_flag}&z=1{inline}&sending={sending}", ws.seq, chain.len())),
     Some(&body),
-  )?;
+  )
+  .inspect_err(|why| {
+    // Refused for who asked, or for the ref's rule, before its body was read: nothing of this
+    // sending lands, and it is heard back from (seventy-seventh round: the note stayed, and the
+    // workspace could not be pointed at another ref, as the refusal advised, nor restored).
+    if !earlier && refused_unread(why) {
+      let _ = std::fs::remove_file(workspace::unheard(ws));
+    }
+  })?;
   crate::limits::die_at("push-unheard");
   // An answer that is no answer (a busy server's 503, a proxy's 502): not heard. The push may have
   // landed or not; the next push asks which (twenty-second round: "the answer is not JSON").
@@ -4579,9 +4597,30 @@ fn arrive_from(
   let standing_files: Vec<Vec<u8>> =
     outcome.iter().filter(|(_, o)| matches!(o, Outcome::Pending(Some(e)) if !e.is_dir())).map(|(path, _)| path.clone()).collect();
   for path in &standing_files {
-    for (other, _) in &theirs_files {
+    let mut kept_out = Vec::new();
+    for (other, entry) in &theirs_files {
       if other != path && paths_conflict(path, other) && !outcome.contains_key(other) {
         outcome.insert(other.clone(), Outcome::Pending(None));
+        if entry.is_some() {
+          kept_out.push(name(other));
+        }
+      }
+    }
+    // What the ref has there and is not written is named, with the way to take it once the
+    // writer's file is out of its way (seventy-seventh round: told only to remove the file to take
+    // the ref's removal, the writer did, and the next push took the ref's file above it off the
+    // ref: it was on no disk, and nothing said it was not written).
+    if !kept_out.is_empty() {
+      let mine = name(path);
+      let note = format!(
+        " (the ref's {} is not written while it stands: once it is gone, `nv git restore {}` writes it)",
+        kept_out.join(", "),
+        kept_out.join(" ")
+      );
+      for said in done.stood_over_removed.iter_mut().chain(done.stood_over.iter_mut()) {
+        if *said == mine || said.starts_with(&format!("{mine} (moved to ")) {
+          said.push_str(&note);
+        }
       }
     }
   }
@@ -4726,6 +4765,26 @@ fn arrive_from(
         // A directory the workspace had there is not one made since: what is in it is looked at
         // path by path, as what the ref removes (seventy-third round, B: an untouched directory
         // the ref made a file was named as changed here, and the ref's file was written all the same).
+        // A link put back as the workspace last committed it is no change of the writer's, whatever
+        // the head a sync cut short since had carried there: recorded so, the arrival takes the
+        // ref's (seventy-seventh round: made a file and put back between two cuts, the old link
+        // stood as the writer's change, and the next push took the ref's change back).
+        let committed = at(store, base_root, path)?.filter(|e| !e.is_dir()).map(|e| (e.mode, Some(e.id)));
+        if let (Some(link), Some((mode, bytes))) = (link, &disk)
+          && link != was
+          && committed == Some(link)
+        {
+          edited.push((path.clone(), Some(Entry { mode: *mode, id: store.put(Kind::Blob, bytes, on_disk.map(|e| e.id))? })));
+          continue;
+        }
+        // A file of the writer's that a sync cut short carried into the head, as the arrival
+        // still means to leave it, and removed since: the writer's removal, as one made before
+        // the first cut would be (seventy-seventh round: taken for the file still standing, it
+        // kept the ref's file from being written above it, and the next push took that off the ref).
+        if disk.is_none() && !dir && on_disk.is_some() && target == was {
+          edited.push((path.clone(), None));
+          continue;
+        }
         let stands = match link {
           Some(link) => link != was && link != target,
           None => dir && target.1.is_some() && !at(store, head_root, path)?.is_some_and(|e| e.is_dir()),
@@ -4805,6 +4864,11 @@ fn arrive_from(
     if !edited.is_empty() {
       let id = workspace::carry(store, head, edited, author)?;
       store.durable()?;
+      // A state of the writer's files, named as a snapshot is, before anything stands on it: a run
+      // killed after it, and the next, finding nothing new against the head, left the edit in no
+      // state `nv log` names (seventy-seventh round).
+      ws.log("snapshot", &id)?;
+      ws.sync_log()?;
       // What `before-sync` goes back to is what the workspace had with them, where it is this
       // arrival's: first, so that a kill before the head is saved leaves it the one with them, and
       // the next run, finding them again, records the same files.

@@ -343,11 +343,25 @@ fn view_of(given: &[String]) -> Result<Vec<Vec<u8>>> {
 }
 
 fn opened(dir: &str) -> Result<(Workspace, Store)> {
+  opened_as(dir, true)
+}
+
+/// As `opened`, for a command that records or looks and does not build on where the workspace
+/// stands: it takes in what Git did, and never moves Git, whose HEAD moving would move under a
+/// `git commit` waiting in its editor (seventy-seventh round: `nv since` did, and Git's commit
+/// failed). The next command that builds on it brings Git along.
+fn opened_looking(dir: &str) -> Result<(Workspace, Store)> {
+  opened_as(dir, false)
+}
+
+fn opened_as(dir: &str, move_git: bool) -> Result<(Workspace, Store)> {
   let mut ws = Workspace::open(Path::new(dir))?;
   let mut store = Store::open(&ws.store)?;
   // Snapshots a look in Git's terms set aside are this workspace's again.
   workspace::unfold(&mut store, &mut ws)?;
-  if let Some(done) = newvcs::colocated::follow(&mut store, &mut ws)? {
+  let followed =
+    if move_git { newvcs::colocated::follow(&mut store, &mut ws)? } else { newvcs::colocated::follow_gits_moves(&mut store, &mut ws)? };
+  if let Some(done) = followed {
     eprintln!("nv: {done}");
   }
   Ok((ws, store))
@@ -1020,7 +1034,7 @@ fn run(args: &[String]) -> Result<()> {
       ws.record_all(&paths.iter().map(|path| path.as_os_str().as_encoded_bytes()).collect::<Vec<_>>())?;
     }
     "snapshot" => {
-      let (mut ws, mut store) = opened(arg(1)?)?;
+      let (mut ws, mut store) = opened_looking(arg(1)?)?;
       let look = look(2);
       newvcs::colocated::tracked_as_git_tracks(&ws, look)?;
       match workspace::snapshot(&mut store, &mut ws, AUTHOR, look)? {
@@ -1819,7 +1833,7 @@ fn run(args: &[String]) -> Result<()> {
       }
     }
     "mark" => {
-      let (mut ws, mut store) = opened(arg(1)?)?;
+      let (mut ws, mut store) = opened_looking(arg(1)?)?;
       let was = workspace::state_named(&mut store, &ws, arg(2)?).ok();
       // A name that cannot be one is refused before Git's staged paths are noted to be looked at.
       workspace::mark_name(arg(2)?)?;
@@ -1831,7 +1845,7 @@ fn run(args: &[String]) -> Result<()> {
       }
     }
     "since" => {
-      let (ws, mut store) = opened(arg(1)?)?;
+      let (ws, mut store) = opened_looking(arg(1)?)?;
       let state = workspace::state_named(&mut store, &ws, arg(2)?)?;
       let differs = workspace::since(&mut store, &ws, state, look(3))?;
       for (path, what) in &differs {
@@ -1862,6 +1876,16 @@ fn run(args: &[String]) -> Result<()> {
       let said = format!("`{}` follows `{name}` on {url}: `nv sync` catches up with it, `nv push` publishes to it", arg(1)?);
       let mut ws = Workspace::open(Path::new(arg(1)?))?;
       let again = ws.remote.as_deref() == Some(url) && ws.remote_ref.as_deref() == Some(name);
+      // Not while it is in the middle of arriving at the ref it follows: the next command would
+      // finish that arrival onto the other ref (seventy-seventh round: every sync was then refused
+      // by the server, and every push given its raw refusal).
+      if !again && workspace::arriving(&ws).exists() {
+        return Err(format!(
+          "a sync of `{}` was cut short while it was writing files here, and the workspace was not pointed elsewhere: `nv sync {}` finishes it, then `nv remote` again",
+          ws.remote_ref.as_deref().unwrap_or_default(),
+          arg(1)?
+        ));
+      }
       ws.set_remote(url, name)?;
       // The same ref given again keeps where the workspace stands on it, unless the ref says it
       // does not hold that: then the workspace asks anew, as the refusal of a false place says.
@@ -2386,7 +2410,7 @@ fn run(args: &[String]) -> Result<()> {
       println!("{} is no longer linked: its files stay, as files of this repository", arg(2)?);
     }
     "links" => {
-      let (mut ws, mut store) = opened(arg(1)?)?;
+      let (mut ws, mut store) = opened_looking(arg(1)?)?;
       if args.get(2).is_some_and(|a| a == "--update") {
         newvcs::colocated::refuse_standing(&ws, "`nv links --update`")?;
         for (path, paths) in newvcs::links::update(&mut store, &mut ws, AUTHOR)? {

@@ -68,6 +68,11 @@ async function team() {
   const base = commit(null, [["a", a]], "base");
   assert.equal((await ask("/o/r/push/main?after=0", { method: "POST", body: frame(base, a), key: worker })).status, 200);
   assert.equal((await ask(`/o/r/rule/main?rule=promoted`, { method: "POST" })).status, 200);
+  // A withdrawal from the ref is refused for its rule, and says so as a push's refusal does
+  // (seventy-seventh round: the client took it for a refused key).
+  const withdrawn = await ask(`/o/r/withdraw/main?sent=${hex(idOf(base))}&sending=${"ab".repeat(16)}`, { method: "POST", key: worker });
+  assert.equal(withdrawn.status, 403);
+  assert.equal((await body(withdrawn)).rule, "promoted");
   assert.equal((await ask(`/o/r/policy/${POLICY}`, { method: "POST" })).status, 200);
   // `dev` starts on `main`'s commit.
   let parent = idOf(base);

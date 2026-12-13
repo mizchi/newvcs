@@ -1,5 +1,19 @@
 # TODO
 
+## From the seventy-seventh round
+
+- The ref's path a file of the writer's kept from being written by a sync that finished one cut
+  short is named, with `nv git restore` as the way to take it: write it with the next sync once
+  nothing is in its way, so that removing the writer's file is enough.
+- `nv check` says "in step" and exits 0 while it reports an index lock a killed `nv commit` left.
+- An `nv commit` killed at the write of the store's ref leaves the store's `main` on the commit
+  before, until the next `nv git log`; killed later, an empty `main~<pid>` stays.
+- `docs/server.md`: any key that may write and knows a sending's name may withdraw it.
+- A restore that takes the workspace off commits names them as ones "it made", and that list
+  can hold the history a ref begun here was given (a clone of `main` pointed at a new ref, a push
+  not heard back from, a reset, a restore of a mark): `init` was named, which the workspace did not
+  make. Name only the commits made here.
+
 ## From the seventy-sixth round
 
 - A sync that finishes one cut short and puts back a file the writer removed says "0 files

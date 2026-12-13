@@ -367,3 +367,27 @@ test("a ref is started on a line of refs started on refs no deeper than a clone 
   await refused(repo, deeper, [commit(tip, [["g", "g\n"]])], ["g\n"], new RegExp(`${STARTS_MAX} refs`), "a ref started deeper than a clone follows");
   assert.equal((await call(`${repo}/refs/${deeper}`)).status, 404);
 });
+
+// Seventy-seventh round: a commit with no parent, pushed to a ref started on another ref's commit,
+// was checked against the ref's own commits only, and landed over a file the history below the
+// start had changed (on the ref it was started from, it was refused as a conflict). Its base is
+// below the start, which the ref's history does not reach: refused as a push on a parent below the
+// start is. And put on the tip of a ref that began with no parent, it was said to have been signed.
+test("a commit with no parent does not land on a ref started on another's commit", async () => {
+  const repo = fresh();
+  const c0 = await landed(repo, "main", [commit(null, [["a.txt", "a\n"]])], ["a\n"]);
+  const c1 = await landed(repo, "main", [commit(c0, [["a.txt", "edited\n"]])], ["edited\n"]);
+  await landed(repo, "feat", [commit(c1, [["e", "e\n"]])], ["e\n"]);
+  for (const changes of [[["a.txt", "Z\n"]], [["a.txt", null]], [["new", "n\n"]]] as [string, string | null][][]) {
+    const pushed = await push(repo, "feat", [commit(null, changes)], changes.flatMap(([, b]) => (b === null ? [] : [b])));
+    assert.equal(pushed.status, 409, JSON.stringify([changes, pushed.answer]));
+    assert.equal(pushed.answer.status, "unknown-base", JSON.stringify(pushed.answer));
+  }
+  const since = await (await call(`${repo}/since/feat?after=0&inline=1048576`)).text();
+  assert.ok(!since.includes("Z\n"), since);
+  // On a ref whose whole history is here, it is put on the tip, and nothing was signed.
+  const orphan = await push(repo, "main", [commit(null, [["orphan", "o\n"]])], ["o\n"]);
+  assert.equal(orphan.answer.status, "rebased", JSON.stringify(orphan.answer));
+  const told = (await (await call(`${repo}/provenance/${orphan.answer.commit}`)).json()) as { signed?: boolean };
+  assert.equal(told.signed, false, JSON.stringify(told));
+});

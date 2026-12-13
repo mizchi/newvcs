@@ -7947,3 +7947,51 @@ server, on a local server.
     writer, is put back unsaid; that is written down in `docs/limitations.md`.
 
 Work was lost three times, and the seventy-sixth is not counted as clean.
+
+## The seventy-seventh round
+
+Kept to the safe range, on 87aa195, with the same three random testers and an adversary of the
+server, on a local server.
+
+- **The server, given its address and nothing else**:
+  - **Work lost.** A commit with no parent, pushed to a ref started on another ref's commit, was
+    checked against the ref's own commits alone and landed over a file the history below the
+    start had changed (on the ref it was started from, the same push was a conflict). It is
+    refused as a push on a parent below the start is ("a commit with no parent does not land on
+    a ref started on another's commit").
+  - A commit with no parent put on a tip was said to have been signed, and its bytes kept.
+  - A withdrawal refused for the ref's rule was reported as a refusal of the key; it carries the
+    rule, as a push's refusal does.
+- **Beside Git**, against Git in a twin directory:
+  - **Work lost.** A sync that finished one cut short, killed once it had made a state of an edit
+    and stood the workspace on it, left the edit in a state nothing named
+    (`an_edit_carried_by_a_killed_sync_is_in_a_state_the_log_names`).
+  - After a sync cut short before Git was brought along, `nv since`, `nv snapshot` and `nv mark`
+    moved Git's branch under a `git commit` waiting in its editor, which then failed; they take
+    in Git's moves and never move Git (`beside_git_a_look_or_a_record_does_not_move_gits_branch`).
+  - `nv remote` to another ref was taken while a sync was cut short, and every sync and push
+    after it failed; it is refused until the sync is finished
+    (`a_workspace_is_not_pointed_at_another_ref_while_a_sync_is_cut_short`).
+  - A push paused while Git began a squash merge or a `cherry-pick -n` told to abort it; it says
+    what Git has.
+  - A wrong commit published once in about thirty runs under heavy load, after `nv restore .
+    pushed` and a `git revert -n` concluded in its window, is the case of the seventy-fifth
+    round, still open.
+- **Many writers**, against a model of the ref:
+  - A push refused before the server read it (a ref under promotion, a key that may only read)
+    left the note of a push not heard back from, and the workspace could not be pointed at
+    another ref, as the refusal advised, nor restored
+    (`a_push_refused_before_it_was_read_is_heard_back_from`).
+- **Snapshots, restores and kills**, against a model of what each state should hold:
+  - **Work lost inside the range, three times.** A sync cut short before it wrote, the ref having
+    made a directory a file or a link, or changed a link, and the writer's change made in the
+    window (and, twice, undone or taken away as the finishing sync advised): the ref's path was
+    left unwritten, or the writer's old version stood as a change, and a commit and push took
+    the other writer's change off the ref. A file the sync carried into the head and the writer
+    removed since is the writer's removal
+    (`a_carried_file_removed_after_a_second_cut_is_the_writers_removal`); a link put back as
+    last committed is no change (`a_link_put_back_between_two_cut_syncs_is_no_change`); the
+    ref's path a file of the writer's keeps from being written is named with the way to take it
+    (`a_file_of_the_refs_kept_out_by_a_writers_file_is_named_with_the_way_to_take_it`).
+
+Work was lost five times, and the seventy-seventh is not counted as clean.

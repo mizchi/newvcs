@@ -1462,7 +1462,9 @@ export default {
         const length = request.headers.get("content-length");
         if (request.body !== null && length !== "0") return json({ error: "a withdrawal has no body" }, 400);
         const answer = await repo.withdraw(who.admin ? null : who.hash, arg, unhex(sent), sending);
-        return "error" in answer ? json({ error: answer.error }, answer.status) : json(answer);
+        // Refused for the ref's rule, it says so, as a push's refusal does: it is not the key's.
+        if ("error" in answer) return json(answer.rule ? { error: answer.error, rule: answer.rule } : { error: answer.error }, answer.status);
+        return json(answer);
       }
       if (what === "scope") {
         if (!refOk(arg)) return json({ error: "that is not a name for a ref" }, 400);

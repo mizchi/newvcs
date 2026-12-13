@@ -137,6 +137,12 @@
   committed, and is named by the sync that finishes ("changed here while the sync was cut
   short"), even when that sync is itself killed and a later one finishes it; a commit of it
   takes the ref's change to the file with the file.
+- Where the ref made a directory a file or a link and the writer edited a file in it while a
+  sync was cut short before it wrote, the sync that finishes leaves the writer's file standing
+  and the ref's file unwritten, and names both: "the ref's d is not written while it stands:
+  once it is gone, `nv git restore d` writes it". Removing the writer's file alone leaves the
+  ref's file shown as removed here, and a commit would take it off the ref; nothing writes it on
+  its own (seventy-seventh round).
 - A sync killed in the instant after it put a file the ref added in place, and before it noted
   that it had, leaves no word that it wrote it. A writer who removes that file before the sync
   is finished gets it back as the ref has it, and the sync that finishes does not name it

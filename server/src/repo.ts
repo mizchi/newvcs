@@ -116,6 +116,8 @@ export const PROMOTED_ONLY = "moves only by promotion: push to another ref, and 
 const farther = (ref: string, commits: number, what = `${PUSH_COMMITS_MAX.toLocaleString("en-US")} commits`) =>
   `a promotion takes what a push may, at most ${what}, and this candidate is ${commits.toLocaleString("en-US")} commits past \`${ref}\`'s tip: pin one nearer first`;
 export const promotedOnly = (ref: string) => `\`${ref}\` ${PROMOTED_ONLY}`;
+/// How many parents an encoded commit names: its first four bytes.
+const parentsOf = (bytes: Uint8Array) => new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(0, true);
 const unhexId = (h: string) => Uint8Array.from(h.match(/../g)!.map((b) => parseInt(b, 16)));
 /// The most bytes of what a supervisor says to a worker.
 export const SAY_MAX = 4096;
@@ -413,13 +415,18 @@ export class Repo extends DurableObject<Env> {
   /// by the workspace or by any other, is another (seventy-fifth round: withdrawn by its commit,
   /// it was refused for ever, to everyone, and a key that writes could withdraw a push of
   /// somebody else's whose id it had seen; a sending's name is the pusher's to know).
-  withdraw(asker: string | null, ref: string, sent: Uint8Array, sending: Uint8Array): { landed: true } | { withdrawn: true } | { error: string; status: number } {
+  withdraw(
+    asker: string | null,
+    ref: string,
+    sent: Uint8Array,
+    sending: Uint8Array,
+  ): { landed: true } | { withdrawn: true } | { error: string; status: number; rule?: string } {
     this.schema();
     return this.ctx.storage.transactionSync(() => {
       this.hold(asker, "write");
       const sql = this.ctx.storage.sql;
       // A ref a push is refused for is no ref to withdraw a push from (seventy-fifth round).
-      if (this.rule(ref) === PROMOTED) return { error: promotedOnly(ref), status: 403 };
+      if (this.rule(ref) === PROMOTED) return { error: promotedOnly(ref), status: 403, rule: PROMOTED };
       if (sql.exec("SELECT 1 FROM refs WHERE name = ?", ref).toArray().length === 0) {
         for (const { name: other } of sql.exec<{ name: string }>("SELECT name FROM refs").toArray()) {
           const why = refBeside(ref, other);
@@ -776,6 +783,11 @@ export class Repo extends DurableObject<Env> {
 
       // The ref has moved on. Where was it when this chain was started?
       let base = 0;
+      // With no parent, it stands before everything: on a ref started on another's commit, that is
+      // below the start, where this ref's history does not reach (seventy-seventh round: checked
+      // against the ref's own commits alone, it landed over a file the history below the start
+      // had changed). Refused as a push on a parent below the start is.
+      if (!parent && this.startedFrom(ref)) return { status: "unknown-base", tip: hex(tip) };
       if (parent) {
         const known = sql.exec<{ seq: number }>("SELECT seq FROM history WHERE ref = ? AND id = ?", ref, parent).toArray()[0];
         if (!known) return { status: "unknown-base", tip: hex(tip) };
@@ -895,7 +907,8 @@ export class Repo extends DurableObject<Env> {
             seq,
             sender(),
             Date.now(),
-            submitted.length !== encoded.length ? submitted : null,
+            // As long as it was sent, a parent added aside (one put on a tip with none had none).
+            submitted.length + 32 * (parentsOf(encoded) - parentsOf(submitted)) !== encoded.length ? submitted : null,
           );
         }
       }
@@ -973,6 +986,11 @@ export class Repo extends DurableObject<Env> {
   /// Where a commit is that a new ref starts on: a ref that holds it after its start, and at which
   /// position. Of several, one whose every path is spelled, and then the one that has gone least
   /// far past it since, as what it changed since is what is taken back (`startOn`).
+  /// Whether `ref` was started on a commit of another ref's.
+  private startedFrom(ref: string): boolean {
+    return this.ctx.storage.sql.exec("SELECT 1 FROM ref_origin WHERE ref = ?", ref).toArray().length > 0;
+  }
+
   private originOf(id: Uint8Array): { ref: string; seq: number } | null {
     const rows = this.ctx.storage.sql
       .exec<{ ref: string; seq: number; tip: number; held: number }>(
