@@ -6452,6 +6452,36 @@ fn a_stop_after_a_push_not_sent_is_settled_like_any() {
   assert!(!run("w1", "$NV git log --format=%s").1.lines().any(|s| s == "w1"), "the commit stopped at is the settled one");
 }
 
+/// Seventy-fourth round: what a sync cut short finds changed here since, and names (a file the
+/// ref removed and the writer edited, left as the writer's; one the writer removed and the ref
+/// changed, put back as the ref has it), was named only by a finishing sync that was not itself
+/// killed. Killed again once it had moved the workspace, the next said it "had brought
+/// everything", and the next commit and push took the other writer's change off the ref unsaid.
+#[test]
+fn what_a_finishing_sync_names_is_named_after_it_is_killed_again() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  for (theirs, after) in [("rm b.txt", "echo MINE >> b.txt"), ("echo THEIRS > b.txt", "rm b.txt")] {
+    for second in ["arrive-written", "arrive-standing", "arrive-head"] {
+      let (_root, run) = two_writers(&format!("named-after-second-kill-{}-{second}", theirs.len()));
+      assert_eq!(run("w1", &format!("{theirs} && $NV commit . theirs >/dev/null && $NV push . >/dev/null")).0, 0);
+      assert_eq!(run("w2", "echo mine > c.txt && $NV commit . mine >/dev/null").0, 0);
+      run("w2", "NV_DIE_AT=arrive-noted $NV sync . >/dev/null 2>&1; true");
+      assert_eq!(run("w2", after).0, 0);
+      run("w2", &format!("NV_DIE_AT={second} $NV sync . >/dev/null 2>&1; true"));
+      let (code, said) = run("w2", "$NV sync . 2>&1");
+      assert_eq!(code, 0, "{theirs}, {second}: {said}");
+      assert!(said.contains("b.txt"), "{theirs}, {second}: what the finishing sync found is named: {said}");
+      // And said once: the sync after it has nothing more to say of it.
+      let (code, said) = run("w2", "$NV sync . 2>&1");
+      assert_eq!(code, 0, "{theirs}, {second}: {said}");
+      assert!(!said.contains("b.txt"), "{theirs}, {second}: {said}");
+    }
+  }
+}
+
 /// Seventy-fourth round: a file made, and one edited, while a sync was cut short; the sync
 /// finished; then both taken back. The finishing sync recorded them in the head and not in the
 /// index, so no look saw them taken back: `nv status` went on listing them, and the next commit

@@ -2964,10 +2964,78 @@ fn arrived_markers(ws: &Workspace) -> std::collections::HashMap<Vec<u8>, usize> 
   out
 }
 
+/// What an arrival found to say of files changed here (`stood_over`, `stood_over_removed`,
+/// `put_back`, `saved_while_writing`), a line for each, kept until it is done: an arrival killed
+/// once it had moved the workspace is finished by one that finds nothing left to say, and says
+/// it from here (seventy-fourth round: killed again, the sync that finished it said it "had
+/// brought everything", and the next push took another writer's change off the ref unsaid).
+fn said_files(ws: &Workspace) -> std::path::PathBuf {
+  arriving(ws).with_file_name("arriving-said")
+}
+
+const SAID_KINDS: [&str; 4] = ["over", "over-removed", "put-back", "saved"];
+
+fn said_lists(done: &mut Synced) -> [&mut Vec<String>; 4] {
+  [&mut done.stood_over, &mut done.stood_over_removed, &mut done.put_back, &mut done.saved_while_writing]
+}
+
+/// What an earlier try at this arrival noted it had to say.
+fn noted_said(ws: &Workspace) -> Vec<(usize, String)> {
+  let text = std::fs::read_to_string(said_files(ws)).unwrap_or_default();
+  text
+    .lines()
+    .filter_map(|line| {
+      let (kind, said) = line.split_once(' ')?;
+      let kind = SAID_KINDS.iter().position(|k| *k == kind)?;
+      Some((kind, String::from_utf8(unhex(said)?).ok()?))
+    })
+    .collect()
+}
+
+/// Into `done`, what an earlier try noted, where `done` does not say it already.
+fn take_said(done: &mut Synced, noted: &[(usize, String)]) {
+  let lists = said_lists(done);
+  for (kind, said) in noted {
+    if !lists[*kind].contains(said) {
+      lists[*kind].push(said.clone());
+    }
+  }
+}
+
+/// Note what `done` has to say so far, with what an earlier try noted, on the disk before the
+/// files it is about are written.
+fn note_said(ws: &Workspace, done: &Synced) -> Result<()> {
+  let mut all = Synced::default();
+  take_said(&mut all, &noted_said(ws));
+  let before = said_lists(&mut all).iter().map(|list| list.len()).sum::<usize>();
+  let mut ours = Synced {
+    stood_over: done.stood_over.clone(),
+    stood_over_removed: done.stood_over_removed.clone(),
+    put_back: done.put_back.clone(),
+    saved_while_writing: done.saved_while_writing.clone(),
+    ..Synced::default()
+  };
+  let now: Vec<(usize, String)> =
+    said_lists(&mut ours).iter().enumerate().flat_map(|(kind, list)| list.iter().map(move |said| (kind, said.clone()))).collect();
+  take_said(&mut all, &now);
+  let lists = said_lists(&mut all);
+  if lists.iter().map(|list| list.len()).sum::<usize>() == before {
+    return Ok(());
+  }
+  let mut text = String::new();
+  for (kind, list) in lists.iter().enumerate() {
+    for said in list.iter() {
+      text.push_str(&format!("{} {}\n", SAID_KINDS[kind], hex(said.as_bytes())));
+    }
+  }
+  crate::write_durable(&said_files(ws), text)
+}
+
 /// An arrival's note and what it wrote, gone together when it is done.
 fn arrival_done(ws: &Workspace) -> Result<()> {
   std::fs::remove_file(arriving(ws)).map_err(|e| e.to_string())?;
   let _ = std::fs::remove_file(arrived_files(ws));
+  let _ = std::fs::remove_file(said_files(ws));
   Ok(())
 }
 
@@ -3046,6 +3114,7 @@ fn folded_rest(
 /// recorded when that arrival began is what it brings along.
 fn resume(store: &mut Store, ws: &mut Workspace, url: &str, author: &str) -> Result<Option<Synced>> {
   let Ok(text) = std::fs::read_to_string(arriving(ws)) else { return Ok(None) };
+  let said = noted_said(ws);
   // What the one cut short took out of paths and did not keep is kept first, however far it got
   // (seventy-second round: killed once the workspace stood where it went, what it had taken out
   // of a path stayed in `.nv/writing` through the commands after it).
@@ -3068,8 +3137,11 @@ fn resume(store: &mut Store, ws: &mut Workspace, url: &str, author: &str) -> Res
         write_again_what_arrived(store, ws, author)?;
       }
       index_what_arrived(store, ws)?;
-      // Finished, and said as finished (seventy-second round: "nothing else came from the ref").
-      arrival_done(ws).map(|_| Some(Synced::default()))
+      // Finished, and said as finished (seventy-second round: "nothing else came from the ref"),
+      // with what it had found to say.
+      let mut done = Synced::default();
+      take_said(&mut done, &said);
+      arrival_done(ws).map(|_| Some(done))
     }
     (Some(id), Some(seq)) if store.get(&id)?.is_some() => {
       // Where the workspace stands on the ref is learnt again first, as the arrival that was cut
@@ -3111,6 +3183,7 @@ Here a sync was cut short, and Git has since gone to commits the ref does not ha
       let resuming = if went_down { Resuming::AfterACrash } else { Resuming::AfterAKill };
       let mut done = arrive_from(store, ws, url, Tip { id, seq }, author, resuming, Staging::Unstage)?;
       done.commits = commits;
+      take_said(&mut done, &said);
       Ok(Some(done))
     }
     _ => arrival_done(ws).map(|_| None),
@@ -4588,6 +4661,7 @@ fn arrive_from(
   if !resuming {
     standing.keep(ws)?;
     let _ = std::fs::remove_file(arrived_files(ws));
+    let _ = std::fs::remove_file(said_files(ws));
   }
   // An `nv.toml` written by the arrival is another writer's, and runs nothing here until this
   // one has read it (round 18): held before it is written.
@@ -4601,6 +4675,7 @@ fn arrive_from(
     }
   }
   let boot = crate::boot_id().map_or(String::new(), |boot| format!(" {boot}"));
+  note_said(ws, &done)?;
   crate::write_durable(&arriving(ws), format!("{} {seq}{boot}\n", hex(&tip)))?;
   crate::limits::die_at("arrive-noted");
   crate::limits::pause_at("arrive-writing");
@@ -4712,6 +4787,7 @@ fn arrive_from(
           let list = if resuming { &mut done.stood_over } else { &mut done.saved_while_writing };
           if !list.contains(&said) {
             list.push(said);
+            note_said(ws, &done)?;
           }
         }
         continue;
@@ -4814,6 +4890,7 @@ fn arrive_from(
                 pending.push((path.clone(), ours));
               }
               done.saved_while_writing.push(name(&path));
+              note_said(ws, &done)?;
               continue;
             }
             Some(Outcome::Both(..)) => {
@@ -4910,12 +4987,13 @@ fn arrive_from(
                   .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
             {
               let entry = wanted.expect("some");
+              done.put_back.push(name(&path));
+              note_said(ws, &done)?;
               placed.add(path.clone(), workspace::place(store, &ws.root, &path, entry)?);
               note_arrived(ws, &path, Some((entry.mode, entry.id)))?;
               if Some(entry) != new {
                 pending.push((path.clone(), Some(entry)));
               }
-              done.put_back.push(name(&path));
             }
             // Removed on one side and written on the other, or not text: the file as the writer
             // left it, a change of the workspace's own on top of what arrives.
@@ -4924,6 +5002,7 @@ fn arrive_from(
                 pending.push((path.clone(), ours));
                 if saved_since {
                   done.saved_while_writing.push(name(&path));
+                  note_said(ws, &done)?;
                 }
               }
             }
@@ -5224,6 +5303,7 @@ compared
   if done.merged > 0 || !done.conflicts.is_empty() {
     done.before = before;
   }
+  note_said(ws, &done)?;
   crate::limits::die_at("arrive-written");
   done.conflicts.sort();
   // A file left with both versions is a write of the sync's own that nobody reported: noted, for

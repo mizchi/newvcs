@@ -2440,7 +2440,9 @@ fn describe(s: &remote::Synced, root: &Path) -> String {
     && s.stood_over.is_empty()
     && s.stood_over_removed.is_empty()
     && s.saved_while_writing.is_empty()
-    && s.written_late.is_empty();
+    && s.written_late.is_empty()
+    && s.put_back.is_empty()
+    && s.taken_back.is_empty();
   if nothing && s.conflicts.is_empty() && s.cancelled == 0 && s.superseded == 0 && s.folded <= 1 && s.before.is_none() {
     return if s.finished {
       "finished the sync that was cut short: it had brought everything, and nothing else came from the ref".to_string()
