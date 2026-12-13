@@ -1333,6 +1333,73 @@ fn a_restore_that_ran_out_of_room_leaves_no_copy_of_its_own_behind() {
   assert_eq!(ok(&dir, "wc -c < big").trim(), "300000");
 }
 
+/// A look in Git's terms sets the snapshots aside: the index is moved to the commit's entries
+/// first, then the workspace. Killed between the two (or out of room for the workspace's file),
+/// the workspace still stood on the snapshot and the index no longer knew the files only the
+/// snapshot had: their going was never seen, and the next `nv commit` published a tree nobody had,
+/// with a file that was gone and without one that was there (seventieth round).
+#[test]
+fn a_look_in_gits_terms_cut_short_leaves_the_next_commit_what_is_on_disk() {
+  let dir = workspace("fold-cut-short");
+  ok(&dir, "echo d > dfile && mkdir e && echo y > e/y && $NV git add -A && $NV git commit -q -m second");
+  ok(&dir, "rm -r e && rm dfile && mkdir dfile && echo in > dfile/in && ln -s a.txt ln && $NV mark . m1 >/dev/null");
+  ok(&dir, "rm -r dfile && echo d2 > dfile && mkdir e && echo y > e/y && rm ln");
+  let _ = code_of(&dir, "NV_DIE_AT=move-head-index-saved $NV git status");
+  let said = ok(&dir, "$NV commit . after 2>&1; $NV git show --stat --format=%s HEAD");
+  assert!(!said.contains("ln") && !said.contains("e/y"), "the commit is not what is on disk: {said}");
+  assert!(said.contains("dfile"), "{said}");
+  assert_eq!(ok(&dir, "$NV status . 2>/dev/null"), "", "the files are not what was committed");
+}
+
+/// An append that runs out of room cuts what it wrote, while it still holds the segment. Not the
+/// records it wrote whole: a workspace that opened the store meanwhile took them in, holds its
+/// own objects as already there, and appends after where it thinks the end is (seventieth round:
+/// two workspaces on one store and a disk filling left runs of zeros inside the segment, and a
+/// snapshot naming an object that was gone).
+#[test]
+fn a_failed_append_does_not_cut_what_another_workspace_took_in() {
+  let dir = workspace("append-cut-taken-in");
+  let b = fresh("append-cut-taken-in-b");
+  std::fs::remove_dir(&b).unwrap();
+  let bs = b.display().to_string();
+  ok(&dir, &format!("$NV checkout .nv/store main {bs} >/dev/null"));
+  // A file whose record (a 42-byte head and its bytes, stored as they are) ends the segment on a
+  // block, where the file size limit stops it: the record of the snapshot after it is cut short.
+  let size: u64 = ok(&dir, "wc -c < .nv/store/objects.seg").trim().parse().unwrap();
+  let blocks = (size + 42 + 4000).div_ceil(1024);
+  ok(&dir, &format!("head -c {} /dev/urandom > {bs}.shared", blocks * 1024 - size - 42));
+  // `ulimit -f` of bash, in blocks of 1024 bytes.
+  ok(
+    &dir,
+    &format!(
+      "cp {bs}.shared shared && ( (bash -c \"trap '' XFSZ; ulimit -f {blocks}; NV_PAUSE_AT=segment-write-failed $NV snapshot .\" > {bs}.a 2>&1; echo end >> {bs}.a) </dev/null >/dev/null 2>&1 & ) && sleep 1 && cp {bs}.shared {bs}/shared"
+    ),
+  );
+  let (_, taken) = code_of(&b, "$NV snapshot . 2>&1");
+  let said = ok(&dir, &format!("while ! grep -q '^end$' {bs}.a; do sleep 1; done; cat {bs}.a"));
+  assert!(said.contains("cannot write the segment"), "the append did not run out of room: {said}");
+  let (code, verified) = code_of(&dir, "$NV verify .nv/store");
+  assert_eq!(code, 0, "{said}\n{taken}\n{verified}");
+  let state = id_of(&taken);
+  let (code, restored) = code_of(&b, &format!("rm shared && $NV restore . {state} 2>&1 && cmp shared {bs}.shared"));
+  assert_eq!(code, 0, "what the snapshot names is not in the store: {restored}");
+}
+
+/// A wait for the conditions to settle that cannot have the runners' lock at all (a full disk,
+/// a file where its directory goes) says so at once. It took that for a runner at work and
+/// asked again every 50 ms until the command's limit, saying nothing (seventieth round).
+#[test]
+fn a_wait_that_cannot_have_the_runners_lock_says_so() {
+  let dir = workspace("runner-lock-unmade");
+  ok(&dir, "printf '[checks.unit]\\nrun = \"true\"\\n' > nv.toml && $NV git add nv.toml && $NV git commit -qm checks");
+  ok(&dir, "rm -rf .nv/checks && echo not-a-directory > .nv/checks && echo more >> a.txt");
+  let started = std::time::Instant::now();
+  let (code, said) = code_of(&dir, "NV_TIMEOUT=60 $NV publish . --message pub 2>&1");
+  assert_ne!(code, 0, "{said}");
+  assert!(started.elapsed() < std::time::Duration::from_secs(20), "the wait went on: {said}");
+  assert!(said.contains(".nv/checks"), "{said}");
+}
+
 /// What a command found and could not write is not an answer given. A write that failed was
 /// not looked at once what is said went through one place: a listing sent to a disk that was
 /// full ended as if it had been written, where it had ended in a panic before (a reviewer of

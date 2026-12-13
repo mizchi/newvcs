@@ -811,7 +811,18 @@ impl Store {
   /// last looked. Workspaces share a store, and each of them appends.
   fn catch_up(&mut self) -> Result<()> {
     let len = self.segment.metadata().map_err(|e| e.to_string())?.len();
-    if len <= self.flushed {
+    // Shorter than records this process read from it: cut by something that is not an append of
+    // nv's, which cuts only bytes after the last whole record. Written to now, the records this
+    // process holds as there would be zeros, or another's (seventieth round).
+    if len < self.flushed {
+      return Err(format!(
+        "the store {} has a segment of {len} bytes, and {} bytes of whole records were read from it: it was cut short since, and nothing is written to it. `nv verify {}` says what is there",
+        self.dir.display(),
+        self.flushed,
+        self.dir.display()
+      ));
+    }
+    if len == self.flushed {
       return Ok(());
     }
     // What is waiting here to be written comes after those records, wherever it was thought to go.
@@ -911,10 +922,24 @@ impl Store {
           self.unread = 0;
         }
         if let Err(e) = self.segment.write_all(&self.pending) {
+          crate::limits::pause_at("segment-write-failed");
           // Part of a record written (a full disk): cut back to the last whole one while the
           // segment is still held, or every look until the next append calls the store damaged
-          // (sixty-ninth round). What failed is said either way.
-          let cut = self.segment.set_len(self.flushed).map_err(|e| format!(" (and its torn end could not be cut: {e})")).err();
+          // (sixty-ninth round). Not the records written whole: a process that opened the store
+          // meanwhile took them in, holds its own of those objects as already there, and appends
+          // after where it takes the end to be (seventieth round: two workspaces on one store and
+          // a disk filling left zeros inside the segment, and a snapshot naming an object that
+          // was gone). They stay, as the next append takes them in. What failed is said either way.
+          let cut = self
+            .segment
+            .metadata()
+            .map_err(|e| e.to_string())
+            .and_then(|meta| {
+              let whole = scan(&self.segment, self.flushed, meta.len(), &mut IdMap::default(), None, &mut Stats::default())?;
+              self.segment.set_len(self.flushed + whole).map_err(|e| e.to_string())
+            })
+            .map_err(|e| format!(" (and its torn end could not be cut: {e})"))
+            .err();
           return Err(format!("cannot write the segment: {e}{}", cut.unwrap_or_default()));
         }
         self.flushed += self.pending.len() as u64;

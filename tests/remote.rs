@@ -3310,6 +3310,27 @@ fn two_writers(name: &str) -> (PathBuf, impl Fn(&str, &str) -> (i32, String) + u
   (root, run)
 }
 
+/// A push refused after a soft reset below what a sync brought asks the ref where the workspace's
+/// commits stand, and finds the commit the reset went to. Kept as what the workspace last saw of
+/// the ref, it hid the sync behind it: a state from before the sync was gone back to, and the
+/// next push took the other writer's work off the ref (seventieth round).
+#[test]
+fn a_refused_push_does_not_open_a_way_back_past_a_sync() {
+  for target in ["m0", "~1"] {
+    let (_, run) = two_writers(&format!("refused-push-floor-{}", target.len()));
+    assert_eq!(
+      run("w1", "echo LA >> a.txt && $NV commit . 'A adds LA' >/dev/null && $NV push . >/dev/null && $NV mark . m0 >/dev/null").0,
+      0
+    );
+    assert_eq!(run("w2", "echo LB >> b.txt && echo nb > nb.txt && $NV commit . 'B adds' >/dev/null && $NV push . >/dev/null").0, 0);
+    let (code, said) = run("w1", "$NV sync . >/dev/null && $NV git reset -q --soft HEAD~1 && $NV git commit -qam squash && $NV push .");
+    assert_ne!(code, 0, "{said}");
+    let (code, said) = run("w1", &format!("$NV restore . {target}"));
+    assert_ne!(code, 0, "{target}: a state from before the sync was gone back to: {said}");
+    assert_eq!(run("w1", "cat nb.txt").1, "nb\n", "{target}: {said}");
+  }
+}
+
 /// A commit not pushed in two workspaces (a copy, or a fork): one settles it against the ref and
 /// pushes it, the other syncs and settles the same file for a commit of its own after it. The
 /// copy's commit, its version of the file being what the ref has now, holds nothing: it goes, as
@@ -6812,6 +6833,34 @@ fn beside_git_a_git_move_during_before_sync_over_the_workspaces_own_commit_keeps
     );
     assert_eq!(code, 0, "{op}: {said}");
     assert_eq!(said.lines().next(), Some("theirs"), "{op}: A's work was taken off the ref: {said}");
+  }
+}
+
+/// Seventieth round: the same, where what Git does in the restore's window stops without moving
+/// HEAD (a cherry-pick that conflicts, a `merge --no-commit`). The restore wrote its files and
+/// could not bring Git along, and noted nothing: once Git's operation was concluded, the next
+/// commit took the files the restore wrote for the workspace's own edit, a revert of A's work.
+#[test]
+fn beside_git_a_git_operation_stopped_during_before_sync_keeps_the_refs_work() {
+  let ops = [
+    ("git merge -q --no-ff --no-commit side >/dev/null 2>&1", "echo xR > x.txt && git add x.txt && git commit -q --no-edit"),
+    ("git cherry-pick side >/dev/null 2>&1", "echo xR > x.txt && git add x.txt && GIT_EDITOR=true git cherry-pick --continue >/dev/null"),
+  ];
+  for (n, (op, end)) in ops.iter().enumerate() {
+    let Some((root, url)) = shared_file(&format!("git-stop-before-sync-{n}")) else { return };
+    let (code, said) = script(
+      &root,
+      &format!(
+        "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && git switch -q -c side && echo s > s.txt && echo xS > x.txt && git add s.txt x.txt && git commit -q -m side && git switch -q - && cd ../c && echo theirs > a.txt && $NV commit . theirs >/dev/null && $NV push . >/dev/null && cd ../d && echo xB > x.txt && git add x.txt && git commit -q -m b-local && $NV sync . >/dev/null 2>&1 && ( (NV_NO_WATCH=1 NV_PAUSE_AT=restore-placing $NV restore . before-sync > ../restore.out 2>&1; echo end >> ../restore.out) & ) && sleep 1 && {{ {op}; true; }} && while ! grep -q '^end$' ../restore.out; do sleep 1; done && cat ../restore.out && {end} && echo a=$(cat a.txt)"
+      ),
+    );
+    assert_eq!(code, 0, "{op}: {said}");
+    let (code, said) = script(
+      &root,
+      "cd d && $NV commit . after 2>&1; $NV push . --flatten >/dev/null 2>&1 || ($NV sync . >/dev/null 2>&1; $NV commit . after2 >/dev/null 2>&1; $NV push . --flatten >/dev/null 2>&1); cd ../c && $NV sync . >/dev/null 2>&1; echo a=$(cat a.txt)",
+    );
+    assert_eq!(code, 0, "{op}: {said}");
+    assert!(said.contains("a=theirs"), "{op}: A's work was taken off the ref: {said}");
   }
 }
 

@@ -7510,3 +7510,69 @@ disks filled while nv wrote.
   request: written down in `limitations.md`.
 
 Beside Git lost work, and the sixty-ninth is not counted as clean.
+
+## The seventieth round
+
+Kept to the safe range, on 5556399, with the same three random testers and an adversary of the
+server, on a local server, part of it on small disks filled while nv wrote and part with write
+failures injected at every write of a command.
+
+- **Beside Git**, against Git in a twin directory and scenarios around each window in which Git
+  acted while nv wrote (about 200 scenario runs, 5,000 commands, 45 kills, 500 comparisons; the
+  229 regressions of earlier rounds held):
+  - **Work lost inside the range.** A Git operation started while `nv restore before-sync` went
+    back over the workspace's own commits, and stopped without moving HEAD (a cherry-pick that
+    conflicts or comes out empty, a `merge --no-commit`), was concluded with Git; the next
+    `nv commit` took Git's commit in with the restore's files as the workspace's own change, and
+    its push reverted another writer's work. The note of what the restore wrote over is now
+    written where Git is in the middle of something too, not only where HEAD moved
+    (`beside_git_a_git_operation_stopped_during_before_sync_keeps_the_refs_work`).
+  - A sync or a restore that finds Git in the middle of an operation once its files are written
+    exits 2, which elsewhere says nothing was touched; `nv check` then advises `nv reconcile .`,
+    which refuses while Git is busy, and the branches nv keeps for Git pile up: written down in
+    `TODO.md`.
+- **Many writers on a local server**, against a model of the lines each writer added (114 seeds,
+  700 writers, 47,618 commands, 502 kills, 2,202 pushes of which 2,045 landed, 1,262 syncs,
+  1,434 restores, 191 forks, 508 disk fills, and about 811 scenarios on a disk with 0 to 3.4 MB
+  free):
+  - **Work lost inside the range.** After a sync, a `nv git reset --soft` below the synced commit,
+    a commit and a push the server refused, `nv restore ~1` (or a mark, or a snapshot from before
+    the sync) went ahead, and the commit after it took the other writer's work off the ref. The
+    refused push had saved where the workspace stood as the place it last heard the ref, below
+    the sync; a place below the one heard is not saved
+    (`a_refused_push_does_not_open_a_way_back_past_a_sync`).
+  - `nv publish` waited without end, and said nothing, where `.nv/checks` could not be made (a
+    full disk, or a file under that name): the wait for the conditions took a lock it could not
+    have for one another runner held, and asked again every 50 ms until the command's limit. It
+    is an error that names the directory
+    (`a_wait_that_cannot_have_the_runners_lock_says_so`).
+  - A push that landed and then could not write `.nv/landed-apart` for room said only that:
+    written down in `TODO.md`.
+- **Snapshots, restores, checkouts and forks**, against a model of states (247 seeds, 78,000
+  commands, 1,421 kills, 4,026 restores, 5,574 checkouts, 749 forks, 5,779 disk fills; 33 sweeps
+  that fail a command at each of its writes, 480 runs cut twice, 253 seeds of two writers on one
+  store with failures injected):
+  - **Work lost inside the range, twice.** An `nv git` command (a look among them: `status`,
+    `diff`, `log -1`) that set snapshots aside to show them as Git would, and was killed or ran
+    out of room before the workspace file was replaced, left an index of the commit with a
+    workspace of the snapshot; the next `nv commit` published a tree nobody had (a file of the
+    snapshot's gone, a link of an older one back). Before the index is saved, what it held is
+    noted ahead (`.nv/index-ahead`), as a move of the head does elsewhere
+    (`a_look_in_gits_terms_cut_short_leaves_the_next_commit_what_is_on_disk`).
+    And two workspaces on one store, with the disk filling now and then, left runs of zeros
+    inside the segment and a snapshot naming an object that was gone: an append that failed cut
+    the segment back to where it had begun, taking records another workspace had appended
+    whole and taken in meanwhile. It cuts only the torn end past the last whole record, and a
+    store whose segment is found shorter than what was read from it is written to no more
+    (`a_failed_append_does_not_cut_what_another_workspace_took_in`).
+  - A command that ran out of room after its work was done (a snapshot, a commit, `nv git
+    commit`, a restore) exits 2 with the system's reason; a failed `nv git commit -a` leaves its
+    files staged; a checkout that ran out of room leaves its copy of the tree in the store's
+    cache until the next checkout; a mark leaves an empty `.nv/marks/.<name>.tmp<pid>`: written
+    down in `TODO.md`.
+- **The server, given its address and nothing else**: no data lost and no key reaching what it
+  may not (about 51,000 requests to some 170 repositories; 177 promotions raced by up to twelve
+  threads). A `merge=union` path is not merged where its `.gitattributes` is over 256 KiB, and
+  the 409 does not say why: written down in `server.md`.
+
+Work was lost four times, and the seventieth is not counted as clean.

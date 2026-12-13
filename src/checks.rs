@@ -1009,13 +1009,17 @@ fn run_hook(root: &Path, hook: &Hook, name: &str, input: &[u8], env: &[(&str, &s
 }
 
 /// The lock the one runner of a workspace holds while it lives.
-fn runner_lock(root: &Path) -> Option<std::fs::File> {
+/// `Ok(None)` where another holds it; an error where it cannot be had at all (a full disk, a file
+/// where its directory goes), which is not a runner at work (seventieth round: a wait for one to
+/// finish asked again every 50 ms until the command's limit, and said nothing).
+fn runner_lock(root: &Path) -> Result<Option<std::fs::File>> {
   use std::os::fd::AsRawFd;
   let dir = runs_dir(root);
-  std::fs::create_dir_all(&dir).ok()?;
-  let file = std::fs::File::options().create(true).append(true).open(dir.join("runner.lock")).ok()?;
+  std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+  let path = dir.join("runner.lock");
+  let file = std::fs::File::options().create(true).append(true).open(&path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
   // SAFETY: the descriptor is open for as long as `file` is.
-  (unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0).then_some(file)
+  Ok((unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0).then_some(file))
 }
 
 /// Run the conditions once, as a command asks (`nv checkpoint`, `nv commit`): after a runner
@@ -1047,7 +1051,7 @@ pub fn run_alone(root: &Path, config: &Config, author: &str) -> Result<Run> {
 /// message where they all pass. One runner to a workspace: a second returns at once, and the
 /// one running takes in what was written meanwhile on its next round.
 pub fn run_until_still(root: &Path, config: &Config, author: &str) -> Result<Option<Run>> {
-  let Some(mut held) = runner_lock(root) else { return Ok(None) };
+  let Some(mut held) = runner_lock(root)? else { return Ok(None) };
   let mut last: Option<Run> = None;
   const ROUNDS: usize = 20;
   loop {
@@ -1086,7 +1090,7 @@ pub fn run_until_still(root: &Path, config: &Config, author: &str) -> Result<Opt
     if !recorded_since(root, &run.state)? {
       break;
     }
-    match runner_lock(root) {
+    match runner_lock(root)? {
       Some(again) => held = again,
       None => break,
     }
@@ -1159,7 +1163,7 @@ pub fn wait_settled(root: &Path) -> Result<String> {
     }
     // Nobody reports what is written here: what is on disk is looked at once it is settled.
     let unwatched = caught == crate::watch::Caught::Unwatched;
-    let idle = runner_lock(root);
+    let idle = runner_lock(root)?;
     let (head, base, tree) = {
       // Held for the look only: snapshots `nv git` set aside are taken up again first.
       let _held = workspace::lock(root)?;
@@ -1300,7 +1304,7 @@ pub fn start_behind(root: &Path) {
     return;
   }
   // A runner alive already will see this write on its next round.
-  if runner_lock(root).is_none() {
+  if !matches!(runner_lock(root), Ok(Some(_))) {
     return;
   }
   let Ok(exe) = std::env::current_exe() else { return };

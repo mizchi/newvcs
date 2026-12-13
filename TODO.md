@@ -1,5 +1,22 @@
 # TODO
 
+## From the seventieth round
+
+- [ ] Beside Git: a sync or a before-sync that finds Git in the middle of an operation once its
+  files are written exits 2, which elsewhere means nothing was touched; `nv check` then advises
+  `nv reconcile .`, which refuses while Git is busy; the `nv-kept-…` branches a sync leaves for
+  Git pile up though the next push or sync catches up on its own.
+- [ ] Many writers: a push that landed and then could not write `.nv/landed-apart` for room
+  exits 2 with only the system's reason, where other failures after landing say "the push
+  landed"; `nv pending` lists the commit as not pushed until the next push.
+- [ ] States: a command that runs out of room after its work is done (snapshot, commit,
+  `nv git commit`, a restore that recorded the disk) exits 2 or 128 with only the system's
+  reason; a failed `nv git commit -a` leaves its files staged, where Git would not.
+- [ ] States: a checkout that runs out of room leaves `.nv/store/trees/<id>.tmp<pid>/` until the
+  next checkout or fork; a mark whose file could not be written leaves an empty
+  `.nv/marks/.<name>.tmp<pid>`; `nv verify` run while others append can report damage that is
+  gone on the next run.
+
 ## From the sixty-ninth round
 
 - [ ] States: a restore killed at `restore-done` leaves the files it wrote over in

@@ -202,6 +202,10 @@ The sixty-ninth lost work twice, beside Git: an amend or a reset back made while
 the ref's change as the workspace's own, and a Git move made while `restore before-sync` went back
 over the workspace's own commit published a revert of another writer's work. Both are fixed, and
 the sixty-ninth is not counted as clean.
+The seventieth lost work four times: a Git operation stopped during `restore before-sync` and
+concluded later, a restore past a sync opened by a refused push, an `nv git` look cut short
+between the index and the workspace file, and an append on a full disk that cut what another
+workspace on the store had written. All are fixed, and the seventieth is not counted as clean.
 
 Inside the range, the last random testers ran, among others:
 

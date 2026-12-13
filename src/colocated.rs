@@ -1506,6 +1506,10 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
     }
     Drift::NvMoved if !move_git => Ok(None),
     Drift::NvMoved => mirror(store, ws, was).map(|put_back| {
+      // Git is where nv is: what a restore noted for a move of Git's is done with (Git's operation
+      // that was under way was given up).
+      let _ = std::fs::remove_file(meta(&root, RESTORED));
+      let _ = std::fs::remove_file(meta(&root, WENT_BACK));
       Some(if put_back.is_empty() {
         "Git brought along to where nv is".to_string()
       } else {

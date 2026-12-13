@@ -254,7 +254,9 @@ before:
   the server indexed every change to every path (one row per path a commit
   changes, beside the row it had). A merged push writes the bucket twice:
   the contents it brought, then the merged ones. A file over 256 KiB is
-  not merged here, nor a push whose paths come to more than 32,768 lines
+  not merged here, nor one whose rules are read from a `.gitattributes`
+  over 256 KiB (Git reads one up to 100 MB; seventieth round: the 409
+  names the path and not why), nor a push whose paths come to more than 32,768 lines
   or more than 1 MiB (each path's largest side, once for each commit that
   changes it; fifty-eighth round: four paths of 240 KB merged and five were
   refused, as were 1,000 paths of 9 KB): the

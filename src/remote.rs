@@ -675,6 +675,19 @@ fn forward(store: &mut Store, seen: Option<Id>, tip: &Id) -> Result<()> {
   ))
 }
 
+/// Whether `below` is `above` or one of the first parents under it, as far as 65,536 down.
+fn first_parent_below(store: &mut Store, below: Option<Id>, above: Option<Id>) -> Result<bool> {
+  let (Some(below), mut at) = (below, above) else { return Ok(false) };
+  for _ in 0..65536 {
+    let Some(id) = at else { break };
+    if id == below {
+      return Ok(true);
+    }
+    at = Commit::parents_of(store, &id)?.first().copied();
+  }
+  Ok(false)
+}
+
 /// A workspace that has never looked at the ref asks where it stands: it
 /// names its newest commits, and the server answers with the first one the
 /// ref's history holds. `Ok(false)` when the ref does not exist yet.
@@ -1274,8 +1287,12 @@ fn push_on(
     landed_unheard(store, ws)?;
   }
   // Where it was found to stand is kept at once, as a sync keeps it: a push the server refuses
-  // still learnt it.
-  if known && unheard.is_none() && ws.pushed != heard_at {
+  // still learnt it. Not a place below where the workspace last saw the ref (its commits stand on
+  // an older one, after a reset below what a sync brought): what it saw is what a restore must
+  // not go back past, and kept in its place, a push the server refused hid the sync behind it
+  // (seventieth round: a state from before the sync was gone back to, and the next push took the
+  // other writer's work off the ref). The push sends from there all the same.
+  if known && unheard.is_none() && ws.pushed != heard_at && !first_parent_below(store, ws.pushed, heard_at)? {
     ws.save()?;
   }
   // The published commits the ref has not seen, oldest first. A ref that does

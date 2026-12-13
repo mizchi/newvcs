@@ -7614,8 +7614,12 @@ fn restore_noted_as(
   // written is noted for the follow that takes the move in, before anything says the restore is
   // done, and it puts back as Git's commit has them those Git's move changed (sixty-eighth round).
   // Going back over commits (`before-sync`, `pushed`), what it wrote is noted as that: the follow
-  // puts it all back as Git's commit has it (sixty-ninth round).
-  if !resuming && crate::colocated::where_git_is(&ws.root) != git_was {
+  // puts it all back as Git's commit has it (sixty-ninth round). So too where Git started something
+  // in the window that stopped without moving HEAD (a cherry-pick that conflicts, a
+  // `merge --no-commit`): Git is not brought along while it is in the middle of it, and the commit
+  // that concludes it is the move (seventieth round: the files written were taken for the
+  // workspace's own edit on Git's commit, a revert of what the ref brought).
+  if !resuming && (crate::colocated::where_git_is(&ws.root) != git_was || crate::colocated::bringing_in(&ws.root).is_some()) {
     crate::colocated::note_restored_over(&ws.root, &written, !matches!(going, Going::State))?;
   }
   ws.log("restore", &target)?;
@@ -10690,10 +10694,31 @@ pub(crate) fn move_head_trusting(
       None => index.remove(&path),
     }
   }
-  (ws.base, ws.head) = (target, target);
   // The files did not move with the head, so here the index goes first: see `Workspace::save`.
+  // Killed after it, the workspace is still on its head, and the index would no longer know a
+  // file only that head has: its going would never be seen, and the next commit would publish
+  // it (seventieth round: a look in Git's terms, cut short as it set the snapshots aside, and
+  // the next `nv commit` published a file that was gone). What the index says while the head
+  // has not moved is noted first, as a commit notes it (`load_index`): the head's entries.
+  let ahead = ws.root.join(META).join(INDEX_AHEAD);
+  let noted = match ws.head {
+    Some(was) if ws.head != target => {
+      let carried = carried_ahead(ws);
+      let held: Vec<(Vec<u8>, Option<Entry>)> =
+        crate::manifest::diff(store, to, from)?.into_iter().filter(|(path, _)| in_view(&ws.prefixes, path, false)).collect();
+      let lines = format!("{carried}{}", index_ahead_entries(&held));
+      crate::write_whole(&ahead, format!("- {} {}\n{lines}", hex(&was), lines.lines().count()))?;
+      true
+    }
+    _ => false,
+  };
+  (ws.base, ws.head) = (target, target);
   index.save()?;
+  crate::limits::die_at("move-head-index-saved");
   ws.save()?;
+  if noted {
+    let _ = std::fs::remove_file(&ahead);
+  }
   Ok(same)
 }
 
