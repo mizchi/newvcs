@@ -1659,7 +1659,7 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
           (Some(theirs), Some(was)) => set_since(store, theirs, was)?,
           _ => std::collections::HashMap::new(),
         };
-        for (path, _) in &lately {
+        for path in lately.keys() {
           let now = to.map_or(Ok(None), |at| crate::manifest::lookup(store, at, path))?;
           let then = agreed.map_or(Ok(None), |at| crate::manifest::lookup(store, at, path))?;
           if now.is_none() && then.is_none() {
