@@ -1592,6 +1592,27 @@ fn a_command_given_wrongly_says_what_was_wrong_and_does_nothing() {
   assert_eq!(ok(&dir, "$NV git log -1 --format=%s"), "-x");
 }
 
+/// Seventy-fourth round: `nv publish <dir> extra` printed the whole usage without naming what
+/// was wrong, and `nv publish <dir> --message` with no line made `.nv/checks` and its runner's
+/// lock first. A command given wrongly says which, and creates nothing.
+#[test]
+fn a_publish_given_wrongly_names_what_and_creates_nothing() {
+  let dir = workspace("publish-usage");
+  ok(&dir, "echo a2 > a.txt");
+  let listed = |dir: &std::path::Path| ok(dir, "find .nv | sort");
+  let before = listed(&dir);
+  for (command, complaint) in [
+    ("$NV publish . extra", "`extra` is an argument too many"),
+    ("$NV publish . --message", "takes the line to give the last commit"),
+  ] {
+    let out = sh_with(&dir, command, "");
+    assert_eq!(out.status.code(), Some(2), "`{command}`: {}", text(&out));
+    assert!(text(&out).contains(complaint), "`{command}`: {}", text(&out));
+    assert!(text(&out).lines().count() < 8, "`{command}` printed the whole usage: {}", text(&out));
+    assert_eq!(listed(&dir), before, "`{command}` created something");
+  }
+}
+
 #[test]
 fn a_name_that_differs_only_in_case_or_in_how_its_letters_are_built_is_the_same_file() {
   let dir = workspace("names");

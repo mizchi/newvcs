@@ -2795,6 +2795,19 @@ fn shaped(args: &[String]) -> std::result::Result<Option<Vec<String>>, String> {
     let wanted = if count < *least { "too few arguments" } else { "too many arguments" };
     return Err(format!("nv {command}: {wanted}\n{}", usage_of(command)));
   }
+  // `nv publish <dir> [--message <line>]`: a second argument is the line, and only with
+  // `--message`; asked here, before anything is opened or waited for (seventy-fourth round: the
+  // whole usage, unnamed, after `.nv/checks` and its runner's lock were made).
+  if command == "publish" {
+    let message = given.iter().any(|option| option == "--message");
+    match (plain.get(2), message) {
+      (Some(extra), false) => {
+        return Err(format!("nv publish: `{extra}` is an argument too many (a line for the last commit goes after --message; `nv help publish` says more)"));
+      }
+      (None, true) => return Err("`nv publish --message` takes the line to give the last commit".to_string()),
+      _ => {}
+    }
+  }
   if given.iter().filter(|option| *option == "--recorded" || *option == "--tracked").count() > 1 {
     return Err(format!("nv {command}: --recorded and --tracked are two ways of looking; give one\n{}", usage_of(command)));
   }
