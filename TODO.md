@@ -1,5 +1,16 @@
 # TODO
 
+## From the seventy-first round
+
+- [ ] Beside Git: a `git merge --squash` made in a push's catch-up window is unstaged and kept as a
+  state, as said, but `.git/SQUASH_MSG` stays, and `git commit` then answers "no changes added".
+- [ ] Beside Git: after a `restore before-sync` cut short and a Git commit, `nv check` advises
+  `nv restore <dir> before-sync`, which refuses; only the refusal names the way on
+  (`git reset --soft <id>`).
+- [ ] Server: a push that landed, sent again after its ref was put under the `promoted` rule, is
+  answered 403 ("moves only by promotion") instead of the answer it got; with the rule off the
+  repeat gets the first answer (`repro-45.py`).
+
 ## From the seventieth round
 
 - [ ] Beside Git: a sync or a before-sync that finds Git in the middle of an operation once its

@@ -1500,8 +1500,14 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
       // What a publishing or a follow noted is done with once the two agree, wherever they agree.
       let _ = std::fs::remove_file(meta(&root, PUBLISHED));
       let _ = std::fs::remove_file(meta(&root, FOLLOWING));
-      let _ = std::fs::remove_file(meta(&root, RESTORED));
-      let _ = std::fs::remove_file(meta(&root, WENT_BACK));
+      // Not what a restore noted while Git is in the middle of something that has not moved HEAD
+      // yet (a `merge --no-commit`): the commit that concludes it is the move the note is for
+      // (seventy-first round: the note went at the next look, and the commit after the merge
+      // published the restore's file over the branch's change).
+      if bringing_in(&root).is_none() {
+        let _ = std::fs::remove_file(meta(&root, RESTORED));
+        let _ = std::fs::remove_file(meta(&root, WENT_BACK));
+      }
       Ok(None)
     }
     Drift::NvMoved if !move_git => Ok(None),
