@@ -1320,7 +1320,8 @@ fn push_on(
   if let Some((_, last)) = workspace::unheard_push(ws)
     && !line_holds(store, ws.base, ws.pushed, last)?
     && workspace::unheard_own(ws).map_or(Ok(true), |own| line_holds(store, ws.base, ws.pushed, own).map(|held| !held))?
-    && withdrawn(&url, &name, &last)?
+    && let Some(sending) = workspace::unheard_sending(ws)
+    && withdrawn(&url, &name, &last, &sending)?
   {
     let _ = std::fs::remove_file(workspace::unheard(ws));
     eprintln!(
@@ -1611,13 +1612,18 @@ fn push_on(
   // it aside, was taken back so). A line lost to a kill leaves them taken for someone else's.
   let sent: Vec<Id> = chain[given.min(chain.len())..].iter().map(|commit| object_id(Kind::Commit, &commit.encode())).collect();
   ws.log_all("pushed", &sent)?;
-  crate::write_durable(&workspace::unheard(ws), format!("{} {} {} {own} {given}\n", chain.len(), hex(&last), ws.seq))?;
+  // And the name it gives this sending, which nobody else knows: withdrawn, it is that sending that
+  // never lands, not its commit, which may be pushed again (seventy-fifth round).
+  let sending = sending_name();
+  crate::write_durable(&workspace::unheard(ws), format!("{} {} {} {own} {given} {sending}\n", chain.len(), hex(&last), ws.seq))?;
   crate::limits::die_at("push-noted");
   let stated_flag = if stated { "&stated=1" } else { "" };
   // What the others changed comes with the answer, where the push lands on a newer tip.
   let inline = inline_asked(&ws.prefixes);
-  let (status, answer) =
-    send(("POST", &format!("{url}/push/{name}?after={}&commits={}{stated_flag}&z=1{inline}", ws.seq, chain.len())), Some(&body))?;
+  let (status, answer) = send(
+    ("POST", &format!("{url}/push/{name}?after={}&commits={}{stated_flag}&z=1{inline}&sending={sending}", ws.seq, chain.len())),
+    Some(&body),
+  )?;
   crate::limits::die_at("push-unheard");
   // An answer that is no answer (a busy server's 503, a proxy's 502): not heard. The push may have
   // landed or not; the next push asks which (twenty-second round: "the answer is not JSON").
@@ -1825,7 +1831,9 @@ fn ask_again(store: &mut Store, ws: &mut Workspace, url: &str, name: &str, known
   let mut sending = Pushed::default();
   let (body, stated) = push_body(store, ws, url, &chain, &mut sending)?;
   let stated_flag = if stated { "&stated=1" } else { "" };
-  let (status, answer) = send(("POST", &format!("{url}/push/{name}?after={after}&commits={sent}{stated_flag}&z=1")), Some(&body))?;
+  // The same sending, as it was named: withdrawn, it is refused; landed, it gets its answer.
+  let named = workspace::unheard_sending(ws).map_or(String::new(), |sending| format!("&sending={sending}"));
+  let (status, answer) = send(("POST", &format!("{url}/push/{name}?after={after}&commits={sent}{stated_flag}&z=1{named}")), Some(&body))?;
   if status >= 500 {
     return Err(unheard_push_said(status, &answer));
   }
@@ -2038,6 +2046,21 @@ fn holds_commit(store: &mut Store, from: Option<Id>, until: Option<Id>, wanted: 
   Ok(false)
 }
 
+/// A name for a sending of a push: 16 bytes nobody else could have chosen, in hex.
+fn sending_name() -> String {
+  use std::io::Read;
+  let mut bytes = [0u8; 16];
+  let read = std::fs::File::open("/dev/urandom").and_then(|mut random| random.read_exact(&mut bytes));
+  if read.is_err() {
+    // Where there is no such device: the moment, the process and where its stack is, hashed.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let here = &bytes as *const _ as usize;
+    let mixed = blake3::hash(format!("{now} {} {here}", std::process::id()).as_bytes());
+    bytes.copy_from_slice(&mixed.as_bytes()[..16]);
+  }
+  bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// Whether `wanted` is on the workspace's line, from `from` down its first parents to `until`. A
 /// line too long to walk is taken as holding it: what may still be the writer's is not withdrawn.
 fn line_holds(store: &mut Store, from: Option<Id>, until: Option<Id>, wanted: Id) -> Result<bool> {
@@ -2053,11 +2076,11 @@ fn line_holds(store: &mut Store, from: Option<Id>, until: Option<Id>, wanted: Id
   Ok(until == Some(wanted))
 }
 
-/// Asks the server to withdraw a push not heard back from, by the last commit it sent: `true`
-/// where it did not land and now never will, `false` where it landed. A server that does not know
-/// the question is answered as before: the push is sent again.
-fn withdrawn(url: &str, name: &str, last: &Id) -> Result<bool> {
-  let (status, answer) = send(("POST", &format!("{url}/withdraw/{name}?sent={}", hex(last))), None)?;
+/// Asks the server to withdraw a push not heard back from, by the last commit it sent and the name
+/// it gave the sending: `true` where it did not land and now never will, `false` where it landed. A
+/// server that does not know the question is answered as before: the push is sent again.
+fn withdrawn(url: &str, name: &str, last: &Id, sending: &str) -> Result<bool> {
+  let (status, answer) = send(("POST", &format!("{url}/withdraw/{name}?sent={}&sending={sending}", hex(last))), None)?;
   if status == 404 || status == 405 {
     return Ok(false);
   }

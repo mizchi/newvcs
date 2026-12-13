@@ -207,6 +207,13 @@ test("a statement of union paths is what nv writes, keys and all, or it is refus
     ["another key", text(`${said.slice(0, -1)},"merged":[]}`), 400],
     ["another key in a path's statement", text(said.replace('"path":"f"', '"path":"f","why":1')), 400],
     ["another key in an entry", text(said.replace('"mode":33188,', '"mode":33188,"kind":"blob",')), 400],
+    // Seventy-fifth round: spellings nv never writes were taken, and a path stated twice was
+    // answered 409 and kept aside, as a clash on a path the server would merge.
+    ["a key twice", text(`{"union":[],${said.slice(1)}`), 400],
+    ["a mode as 33188.0", text(said.replaceAll('"mode":33188', '"mode":33188.0')), 400],
+    ["a space nv does not write", text(said.replace('"union":', '"union": ')), 400],
+    ["a path stated twice", text(JSON.stringify({ ...stated, union: [...stated.union, ...stated.union] })), 400],
+    ["a rule stated twice", text(JSON.stringify({ ...stated, attributes: [...stated.attributes, ...stated.attributes] })), 400],
     ["as nv writes it", text(said), 200],
   ];
   for (const [why, statement, status] of cases) {

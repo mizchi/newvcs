@@ -7,7 +7,7 @@ import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import { zstdCompressSync } from "node:zlib";
 import { blake3 } from "@noble/hashes/blake3.js";
-import { blobIdOf, encode, hex, idOf, type Commit } from "../src/commit.ts";
+import { blobIdOf, encode, hex, idOf, type Commit, unhex } from "../src/commit.ts";
 import { bucket, crossing, registerWorkerd, storage, stub } from "./durable.ts";
 
 registerWorkerd();
@@ -880,35 +880,53 @@ test("a push not heard back from is withdrawn: landed, it says so, and not lande
   // since (a reset past it), was sent again as it was noted: the commit taken back landed on the
   // ref. The workspace asks instead whether it landed, and where it did not, that it never does,
   // the first sending still on its way included.
+  // Seventy-fifth round: by the sending, not by the commit alone. Withdrawn by its commit, the
+  // same commit pushed again, by the workspace or by another of the store's, or by anybody with a
+  // key that writes, was refused for ever; a key that writes could withdraw a push of somebody
+  // else's it had seen the id of; and what a withdrawn sending carried was put in the repository.
   const { ask, calls, watch, object } = server();
   const rules = text("list merge=union\n");
   const [start, a, m] = [text("start\n"), text("start\na\n"), text("start\nm\n")];
   const base = commit(null, [[".gitattributes", rules], ["list", start]]);
   assert.equal((await ask("/o/r/push/main", { method: "POST", body: frame(base, rules, start) })).status, 200);
-  const withdraw = async (id: Uint8Array, key?: string) => {
-    const answer = await ask(`/o/r/withdraw/main?sent=${hex(id)}`, { method: "POST", ...(key ? { key } : {}) });
+  const sending = (n: number) => n.toString(16).padStart(32, "0");
+  const withdraw = async (id: Uint8Array, by: string, key?: string, more = "") => {
+    const answer = await ask(`/o/r/withdraw/main?sent=${hex(id)}&sending=${by}${more}`, { method: "POST", ...(key ? { key } : {}) });
     return { status: answer.status, body: (await answer.json()) as { landed?: boolean; withdrawn?: boolean; error?: string } };
   };
   // Landed: it says so, and the push sent again gets the answer it got.
   const landed = commit(idOf(base), [["list", a]], "landed");
-  const first = await ask("/o/r/push/main?after=1", { method: "POST", body: frame(landed, a) });
+  const first = await ask(`/o/r/push/main?after=1&sending=${sending(1)}`, { method: "POST", body: frame(landed, a) });
   assert.equal(first.status, 200);
   const firstSaid = (await first.json()) as { commit: string; seq: number };
-  assert.deepEqual(await withdraw(idOf(landed)), { status: 200, body: { landed: true } });
-  const again = await ask("/o/r/push/main?after=1", { method: "POST", body: frame(landed, a) });
+  assert.deepEqual(await withdraw(idOf(landed), sending(1)), { status: 200, body: { landed: true } });
+  const again = await ask(`/o/r/push/main?after=1&sending=${sending(1)}`, { method: "POST", body: frame(landed, a) });
   assert.equal(again.status, 200);
   const againSaid = (await again.json()) as { commit: string; seq: number };
   assert.deepEqual([againSaid.commit, againSaid.seq], [firstSaid.commit, firstSaid.seq]);
-  // Not landed: withdrawn, and the push, sent after, is refused, and the ref is as it was.
+  // Not landed: withdrawn, and the sending, arriving after, is refused, and the ref is as it was;
+  // nor is what it carried the repository's to read.
   const tip = async () => ((await (await ask("/o/r/refs/main")).json()) as { tip: string }).tip;
   const before = await tip();
-  const never = commit(idOf(landed), [["other", m]], "never");
-  assert.deepEqual(await withdraw(idOf(never)), { status: 200, body: { withdrawn: true } });
-  assert.deepEqual(await withdraw(idOf(never)), { status: 200, body: { withdrawn: true } }, "asked twice, the same answer");
-  const late = await ask("/o/r/push/main?after=2", { method: "POST", body: frame(never, m) });
+  const secret = text("never\n");
+  const never = commit(idOf(landed), [["other", secret]], "never");
+  assert.deepEqual(await withdraw(idOf(never), sending(2)), { status: 200, body: { withdrawn: true } });
+  assert.deepEqual(await withdraw(idOf(never), sending(2)), { status: 200, body: { withdrawn: true } }, "asked twice, the same answer");
+  const late = await ask(`/o/r/push/main?after=2&sending=${sending(2)}`, { method: "POST", body: frame(never, secret) });
   assert.equal(late.status, 409);
   assert.equal(((await late.json()) as { status: string }).status, "withdrawn");
   assert.equal(await tip(), before);
+  assert.equal((await ask(`/o/r/objects/${hex(blobIdOf(secret))}`)).status, 404, "what a withdrawn sending carried is not the repository's");
+  // Another sending of the same commit is not that sending: it lands.
+  const other = await ask(`/o/r/push/main?after=2&sending=${sending(3)}`, { method: "POST", body: frame(never, secret) });
+  assert.equal(other.status, 200, await other.clone().text());
+  // Asked of a commit the ref has that no push ended with: landed, not withdrawn.
+  const [x1, x2] = [text("x1\n"), text("x2\n")];
+  const mid = commit(idOf(never), [["x", x1]], "mid");
+  const end = commit(idOf(mid), [["x", x2]], "end");
+  assert.equal((await ask(`/o/r/push/main?after=3&commits=2&sending=${sending(4)}`, { method: "POST", body: frame(mid, end, x1, x2) })).status, 200);
+  assert.deepEqual(await withdraw(idOf(mid), sending(5)), { status: 200, body: { landed: true } });
+  const now = await tip();
   // Withdrawn while the server merges it by union: not landed either, and not kept aside.
   const stated = {
     attributes: [{ path: ".gitattributes", entry: { mode: 0o100644, id: hex(blobIdOf(rules)) } }],
@@ -919,20 +937,26 @@ test("a push not heard back from is withdrawn: landed, it says so, and not lande
   watch.crossing = () => {
     if (withdrawn || calls.get("landMerged") !== 1) return;
     withdrawn = true;
-    void object("o/r").withdraw(null, "main", idOf(merging));
+    void object("o/r").withdraw(null, "main", idOf(merging), unhex(sending(6)));
   };
-  const merged = await ask("/o/r/push/main?after=1&stated=1", { method: "POST", body: frame(merging, text(JSON.stringify(stated)), m) });
+  const merged = await ask(`/o/r/push/main?after=1&stated=1&sending=${sending(6)}`, { method: "POST", body: frame(merging, text(JSON.stringify(stated)), m) });
   watch.crossing = null;
   assert.ok(withdrawn);
   assert.equal(merged.status, 409, await merged.clone().text());
   assert.equal(((await merged.json()) as { status: string }).status, "withdrawn");
-  assert.equal(await tip(), before);
+  assert.equal(await tip(), now);
   assert.deepEqual(await (await ask("/o/r/divergent/main")).json(), []);
-  // Only a key that may push may withdraw a push, and the id is a commit's.
+  // Only a key that may push may withdraw a push, and the id is a commit's, the sending 16 bytes.
   const { key } = (await (await ask("/o/r/keys/r?may=read", { method: "POST" })).json()) as { key: string };
-  assert.equal((await withdraw(idOf(commit(idOf(base), [["x", m]], "x")), key)).status, 403);
-  assert.equal((await ask("/o/r/withdraw/main?sent=zz", { method: "POST" })).status, 400);
-  assert.equal((await ask(`/o/r/withdraw/main?sent=${hex(idOf(never))}`)).status, 405);
+  const x = idOf(commit(idOf(base), [["x", m]], "x"));
+  assert.equal((await withdraw(x, sending(7), key)).status, 403);
+  assert.equal((await ask("/o/r/withdraw/main?sent=zz&sending=" + sending(7), { method: "POST" })).status, 400);
+  assert.equal((await ask(`/o/r/withdraw/main?sent=${hex(x)}`, { method: "POST" })).status, 400, "no sending");
+  assert.equal((await ask(`/o/r/withdraw/main?sent=${hex(x)}&sending=zz`, { method: "POST" })).status, 400);
+  assert.equal((await withdraw(x, sending(7), undefined, "&other=1")).status, 400, "a parameter it does not take");
+  assert.equal((await ask(`/o/r/withdraw/main?sent=${hex(x)}&sending=${sending(7)}`, { method: "POST", body: "x" })).status, 400, "a body");
+  assert.equal((await ask(`/o/r/withdraw/MAIN?sent=${hex(x)}&sending=${sending(7)}`, { method: "POST" })).status, 400, "a ref no push may begin");
+  assert.equal((await ask(`/o/r/withdraw/main?sent=${hex(x)}&sending=${sending(7)}`)).status, 405);
 });
 
 test("an answer to since with contents inline lets other requests go between its commits", async () => {

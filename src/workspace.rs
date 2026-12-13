@@ -550,6 +550,12 @@ impl Workspace {
 
   pub fn set_remote(&mut self, url: &str, name: &str) -> Result<()> {
     let elsewhere = self.remote.as_deref() != Some(url) || self.remote_ref.as_deref() != Some(name);
+    // A push not heard back from is asked after, and withdrawn, where it was sent: followed
+    // elsewhere first, the question went to the new ref, and the sending held on its way landed
+    // on the old one, though its commit had been taken back (seventy-fifth round).
+    if elsewhere && unheard_sending(self).is_some() {
+      not_unheard(self, "following another ref")?;
+    }
     // What a push landed on the ref this workspace followed is nothing of another's: taken for the
     // new ref's, it would hide the commit from `pending` and stand for where the workspace is
     // there (a review of the pull request). The note names the ref it is of, and is read only
@@ -4938,6 +4944,13 @@ pub fn unheard_sent(ws: &Workspace) -> Option<(usize, Id, Option<u64>)> {
 pub fn unheard_history(ws: &Workspace) -> usize {
   let text = std::fs::read_to_string(unheard(ws)).ok();
   text.and_then(|text| text.split_whitespace().nth(4).and_then(|n| n.parse().ok())).unwrap_or(0)
+}
+
+/// The name the push not heard back from gave its sending, 32 hex digits: what withdraws that
+/// sending and no other. Notes from before it was noted have none.
+pub fn unheard_sending(ws: &Workspace) -> Option<String> {
+  let text = std::fs::read_to_string(unheard(ws)).ok()?;
+  text.split_whitespace().nth(5).filter(|said| said.len() == 32 && said.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())).map(str::to_string)
 }
 
 /// The workspace's own last commit a push not heard back from carried: the one it sent, unless a
@@ -11229,6 +11242,16 @@ fn fork_into(from: &Path, opened: &Workspace, to: &Path, check: &dyn Fn(&Workspa
       }
     }
     index.save()?;
+  }
+  // A push of the parent's not heard back from is the parent's to withdraw: the fork's copy of
+  // the note does not name the sending, so the fork sends it again, or finds it landed, and never
+  // takes back what the parent sent (seventy-fifth round).
+  let pushing = to.join(META).join("pushing");
+  if let Ok(text) = std::fs::read_to_string(&pushing) {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.len() > 5 {
+      crate::write_whole(&pushing, words[..5].join(" "))?;
+    }
   }
   // Where the fork's own log begins: what the parent pushed before it is not the fork's.
   log_at(to, "fork", &[head.unwrap_or([0; 32])])?;

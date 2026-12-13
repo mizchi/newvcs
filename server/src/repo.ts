@@ -297,7 +297,7 @@ export class Repo extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS trees_whole (id BLOB PRIMARY KEY) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS landed_merged (ref TEXT NOT NULL, sent BLOB NOT NULL, paths TEXT NOT NULL, PRIMARY KEY (ref, sent)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS landed_scoped (ref TEXT NOT NULL, sent BLOB NOT NULL, said TEXT NOT NULL, PRIMARY KEY (ref, sent)) WITHOUT ROWID;
-      CREATE TABLE IF NOT EXISTS withdrawn (ref TEXT NOT NULL, sent BLOB NOT NULL, PRIMARY KEY (ref, sent)) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS withdrawn_sendings (ref TEXT NOT NULL, sent BLOB NOT NULL, sending BLOB NOT NULL, PRIMARY KEY (ref, sent, sending)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS framed (id BLOB PRIMARY KEY, raw INTEGER NOT NULL) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS aside (ref TEXT NOT NULL, sent BLOB NOT NULL, id BLOB NOT NULL, PRIMARY KEY (ref, sent, id)) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS aside_by_id ON aside (id);
@@ -404,23 +404,42 @@ export class Repo extends DurableObject<Env> {
     if (asker !== null && !enough(this.may(asker), needs)) throw new Error(TAKEN_BACK);
   }
 
-  /// A push its workspace did not hear back from, asked after by the last commit it sent: whether
-  /// it landed, and where it did not, that it never will, whenever it comes (seventy-fourth round:
-  /// sent again as it was noted, a commit taken back since landed on the ref). In one step with
-  /// every landing, so that a sending still on its way either landed before or is refused after.
-  withdraw(asker: string | null, ref: string, sent: Uint8Array): { landed: true } | { withdrawn: true } {
+  /// A push its workspace did not hear back from, asked after by the last commit it sent and the
+  /// sending it named: whether it landed, and where it did not, that that sending never will,
+  /// whenever it comes (seventy-fourth round: sent again as it was noted, a commit taken back
+  /// since landed on the ref). In one step with every landing, so that a sending still on its way
+  /// either landed before or is refused after. Only that sending: the same commit pushed again,
+  /// by the workspace or by any other, is another (seventy-fifth round: withdrawn by its commit,
+  /// it was refused for ever, to everyone, and a key that writes could withdraw a push of
+  /// somebody else's whose id it had seen; a sending's name is the pusher's to know).
+  withdraw(asker: string | null, ref: string, sent: Uint8Array, sending: Uint8Array): { landed: true } | { withdrawn: true } | { error: string; status: number } {
     this.schema();
     return this.ctx.storage.transactionSync(() => {
       this.hold(asker, "write");
       const sql = this.ctx.storage.sql;
+      // A ref a push is refused for is no ref to withdraw a push from (seventy-fifth round).
+      if (this.rule(ref) === PROMOTED) return { error: promotedOnly(ref), status: 403 };
+      if (sql.exec("SELECT 1 FROM refs WHERE name = ?", ref).toArray().length === 0) {
+        for (const { name: other } of sql.exec<{ name: string }>("SELECT name FROM refs").toArray()) {
+          const why = refBeside(ref, other);
+          if (why) return { error: why, status: 400 };
+        }
+      }
+      // Landed, by this push or as part of a longer one, or as the ref's own: on the ref (seventy-
+      // fifth round: a commit in the middle of a push that landed was answered withdrawn).
       if (sql.exec("SELECT 1 FROM landed WHERE ref = ? AND sent = ?", ref, sent).toArray().length > 0) return { landed: true as const };
-      sql.exec("INSERT OR IGNORE INTO withdrawn (ref, sent) VALUES (?, ?)", ref, sent);
+      if (sql.exec("SELECT 1 FROM history WHERE ref = ? AND id = ?", ref, sent).toArray().length > 0) return { landed: true as const };
+      sql.exec("INSERT OR IGNORE INTO withdrawn_sendings (ref, sent, sending) VALUES (?, ?, ?)", ref, sent, sending);
       return { withdrawn: true as const };
     });
   }
 
-  private withdrawnPush(ref: string, sent: Uint8Array): boolean {
-    return this.ctx.storage.sql.exec("SELECT 1 FROM withdrawn WHERE ref = ? AND sent = ?", ref, sent).toArray().length > 0;
+  /// Whether a sending was withdrawn: asked before what it carries goes into the bucket, and again
+  /// as it would land. A push that names no sending is never withdrawn.
+  withdrawnPush(ref: string, sent: Uint8Array, sending: Uint8Array | null): boolean {
+    if (sending === null) return false;
+    this.schema();
+    return this.ctx.storage.sql.exec("SELECT 1 FROM withdrawn_sendings WHERE ref = ? AND sent = ? AND sending = ?", ref, sent, sending).toArray().length > 0;
   }
 
   /// Whether there was a key under that label to take back.
@@ -582,7 +601,15 @@ export class Repo extends DurableObject<Env> {
   ///
   /// Sent again, a push that landed gets the answer it got: a writer that
   /// never heard back can simply repeat it.
-  push(ref: string, chainIn: Uint8Array | Uint8Array[], after: number | null, contents: Placed[] = [], asker: string | null = null, page = RPC_MAX): PushResult {
+  push(
+    ref: string,
+    chainIn: Uint8Array | Uint8Array[],
+    after: number | null,
+    contents: Placed[] = [],
+    asker: string | null = null,
+    page = RPC_MAX,
+    sending: Uint8Array | null = null,
+  ): PushResult {
     this.schema();
     const sql = this.ctx.storage.sql;
     // Handed over as one value of frames, the commits cross as their bytes, not as a value for
@@ -635,6 +662,10 @@ export class Repo extends DurableObject<Env> {
       // A ref only promotion moves is moved by nothing else, whoever asks: asked again here, in
       // the step that would write, as the rule may have been set since the Worker asked.
       if (this.rule(ref) === PROMOTED) throw new Error(promotedOnly(ref));
+      // Withdrawn by the workspace that sent it, which never heard back: it does not land, and
+      // what it carried is not the repository's (seventy-fifth round: it was, readable by id).
+      // The same sending landed before is answered as it was, below; withdrawn, it never landed.
+      if (this.withdrawnPush(ref, sent, sending)) return { status: "withdrawn" };
       // The contents are in the bucket already. Whatever becomes of the commits, the repository has them.
       this.place(contents);
       if (this.where(dirs).length !== dirs.length || this.trees(dirs).size !== new Set(dirs.map(hex)).size) {
@@ -700,8 +731,6 @@ export class Repo extends DurableObject<Env> {
       // Landed before, as it was or moved: the same answer again.
       const again = at ? this.landedBefore(ref, sent, first, chain.length, since) : null;
       if (again) return again;
-      // Withdrawn by the workspace that sent it, which never heard back: it does not land.
-      if (this.withdrawnPush(ref, sent)) return { status: "withdrawn" };
 
       // Every one of them is on the ref already, though not from this push: the ref has them.
       if (had === all.length && at) {
@@ -1204,6 +1233,7 @@ export class Repo extends DurableObject<Env> {
     after: number | null,
     asker: string | null = null,
     page = RPC_MAX,
+    sending: Uint8Array | null = null,
   ): PushResult | { moved: true } {
     this.schema();
     const sql = this.ctx.storage.sql;
@@ -1230,7 +1260,7 @@ export class Repo extends DurableObject<Env> {
     // the push is refused, and not left kept aside as the conflict the merge was for (seventy-
     // fourth round: answered 403 or 400, it stayed in `divergent`, its commits readable).
     try {
-      return this.landMergedNow(ref, chain, merged, commits, remade, sent, tipSeq, unionPaths, contents, after, asker, page);
+      return this.landMergedNow(ref, chain, merged, commits, remade, sent, tipSeq, unionPaths, contents, after, asker, page, sending);
     } catch (e) {
       this.ctx.storage.transactionSync(() => this.dropAside(ref, sent));
       throw e;
@@ -1250,6 +1280,7 @@ export class Repo extends DurableObject<Env> {
     after: number | null,
     asker: string | null,
     page: number,
+    sending: Uint8Array | null,
   ): PushResult | { moved: true } {
     const sql = this.ctx.storage.sql;
     return this.ctx.storage.transactionSync(() => {
@@ -1262,7 +1293,7 @@ export class Repo extends DurableObject<Env> {
       );
       if (again) return again;
       // Withdrawn while it was merged: not landed, and not kept aside as the conflict it was.
-      if (this.withdrawnPush(ref, sent)) {
+      if (this.withdrawnPush(ref, sent, sending)) {
         this.dropAside(ref, sent);
         return { status: "withdrawn" as const };
       }

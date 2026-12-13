@@ -145,7 +145,8 @@ const DIR_BYTES_MAX = 16 << 20;
 /// `z=1` on a write of a content, was passed over, and a client that meant something by it was
 /// answered as if it had not said it).
 const PARAMETERS: Record<string, readonly string[]> = {
-  "POST push": ["after", "commits", "stated", "z", "inline", "under"],
+  "POST push": ["after", "commits", "stated", "z", "inline", "under", "sending"],
+  "POST withdraw": ["sent", "sending"],
   "POST locate": [],
   "POST adopt": ["from"],
   "POST fetch": ["z"],
@@ -972,12 +973,16 @@ function sentAs(frame: Uint8Array, squeezed: boolean): Sent | { error: string } 
 
 /// What a pusher states of its union paths, if it is well formed: nothing in it is believed yet.
 /// Well formed is as nv writes it: no byte-order mark, and each object has the keys nv gives it
-/// and no other (seventy-fourth round: a mark, and a `__proto__` key, were taken). A key given
-/// twice is not seen once parsed; the last is taken, and what it says is checked as any other.
+/// and no other (seventy-fourth round: a mark, and a `__proto__` key, were taken). Nor is it
+/// spelled any other way than nv spells it, written out again as parsed, byte for byte: a key
+/// given twice, `33188.0` for a mode, a space nv does not write, are refused; and no path is
+/// stated twice (seventy-fifth round: such a push was answered 409 and kept aside, as a clash).
 function statement(bytes: Uint8Array): Attested | null {
   let value: unknown;
   try {
-    value = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes));
+    const said = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    value = JSON.parse(said);
+    if (JSON.stringify(value) !== said) return null;
   } catch {
     return null;
   }
@@ -990,7 +995,10 @@ function statement(bytes: Uint8Array): Attested | null {
     keys(v, "union", "attributes") && Array.isArray(v.union) && Array.isArray(v.attributes) && v.union.length <= 1000 && v.attributes.length <= 10_000 &&
     v.union.every((u) => keys(u, "path", "base") && typeof u.path === "string" && entry(u.base)) &&
     v.attributes.every((a) => keys(a, "path", "entry") && typeof a.path === "string" && (a.path === ".gitattributes" || a.path.endsWith("/.gitattributes")) && entry(a.entry));
-  return ok ? { union: v.union.map((u) => ({ path: u.path, base: u.base })), attributes: v.attributes.map((a) => ({ path: a.path, entry: a.entry })) } : null;
+  const once = (paths: string[]) => new Set(paths).size === paths.length;
+  return ok && once(v.union.map((u) => u.path)) && once(v.attributes.map((a) => a.path))
+    ? { union: v.union.map((u) => ({ path: u.path, base: u.base })), attributes: v.attributes.map((a) => ({ path: a.path, entry: a.entry })) }
+    : null;
 }
 
 /// How large a file the server merges by union, and how often it makes a merge again where the
@@ -1038,6 +1046,7 @@ async function mergeOnServer(
   attested: Attested,
   after: number | null,
   bearer: string | null,
+  sending: Uint8Array | null,
 ): Promise<Landed | { status: "withdrawn" } | null> {
   for (let attempt = 0; attempt < MERGE_ATTEMPTS; attempt++) {
     if (attempt > 0) await new Promise((done) => setTimeout(done, Math.random() * 5 * attempt));
@@ -1099,7 +1108,7 @@ async function mergeOnServer(
       contents.forEach((c, i) => placed.push({ id: blobId(c), pack: packId, at: at[i]!, length: c.length }));
       await env.OBJECTS.put(`packs/${hex(packId)}`, pack);
     }
-    const landed = await repo.landMerged(ref, chain, made, plan.tipSeq, plan.paths.map((p) => p.path), placed, after, bearer, PAGE);
+    const landed = await repo.landMerged(ref, chain, made, plan.tipSeq, plan.paths.map((p) => p.path), placed, after, bearer, PAGE, sending);
     if ("moved" in landed) continue;
     if (landed.status === "withdrawn") return { status: "withdrawn" };
     if (landed.status !== "updated" && landed.status !== "rebased") return null;
@@ -1223,6 +1232,10 @@ export default {
     const after = said !== null ? Number(said) : null;
     // A position in a ref's history; -1 is before its first commit, which is at 0.
     if (after !== null && !(Number.isSafeInteger(after) && after >= -1)) return json({ error: "`after` is a position in a ref's history: a whole number, -1 or more" }, 400);
+    // A sending of a push is named by 16 bytes the pusher chose, in hex: what it may withdraw.
+    const sendingSaid = url.searchParams.get("sending");
+    if (sendingSaid !== null && !/^[0-9a-f]{32}$/.test(sendingSaid)) return json({ error: "`sending` names a sending of a push: 32 lowercase hex digits" }, 400);
+    const sending = sendingSaid === null ? null : unhex(sendingSaid);
     // A switch is on or off, and nothing else (round 32: `stated=yes` was taken for off).
     for (const flag of ["z", "stated"]) {
       const value = url.searchParams.get(flag);
@@ -1436,14 +1449,19 @@ export default {
         const found = await repo.provenance(unhex(id));
         return found ? json(found) : json({ error: "no commit was sent here as that id and landed as another, nor landed as that id from another" }, 404);
       }
-      // A push not heard back from, asked after by the last commit it sent (`?sent=<id>`): landed,
-      // or withdrawn so that it never lands. Nothing is read of a body.
+      // A push not heard back from, asked after by the last commit it sent (`?sent=<id>`) and the
+      // sending it named (`?sending=`): landed, or that sending withdrawn so that it never lands.
+      // It has no body (seventy-fifth round: one was taken, and passed over).
       if (what === "withdraw") {
         if (request.method !== "POST") return json({ error: "method not allowed" }, 405);
         if (!refOk(arg)) return json({ error: "that is not a name for a ref" }, 400);
         const sent = hex64(url.searchParams.get("sent"));
         if (!sent) return json({ error: "`sent` is the id of the last commit the push sent: 64 lowercase hex digits" }, 400);
-        return json(await repo.withdraw(who.admin ? null : who.hash, arg, unhex(sent)));
+        if (!sending) return json({ error: "`sending` names the sending to withdraw, as the push named it: 32 lowercase hex digits" }, 400);
+        const length = request.headers.get("content-length");
+        if (request.body !== null && length !== "0") return json({ error: "a withdrawal has no body" }, 400);
+        const answer = await repo.withdraw(who.admin ? null : who.hash, arg, unhex(sent), sending);
+        return "error" in answer ? json({ error: answer.error }, answer.status) : json(answer);
       }
       if (what === "scope") {
         if (!refOk(arg)) return json({ error: "that is not a name for a ref" }, 400);
@@ -1704,6 +1722,9 @@ export default {
             const known = new Set((await repo.where(below.links)).map((c) => hex(c.id)));
             if (below.links.every((id) => sent.has(hex(id)) || known.has(hex(id)))) await repo.linksSound(below.walked);
           }
+          // A sending withdrawn before it came is refused before anything of it is written
+          // (seventy-fifth round: its contents went into the bucket, and were readable).
+          if (await repo.withdrawnPush(arg, idOf(all[count - 1]!), sending)) return json({ status: "withdrawn" }, 409);
           // All of them go into the bucket as one object, each as it came: last, once nothing
           // else here can refuse the push.
           const placed: Placed[] = [];
@@ -1713,9 +1734,9 @@ export default {
             contents.forEach((c, i) => placed.push({ id: c.id, pack: packId, at: at[i]!, length: c.stored.length, ...(c.raw === undefined ? {} : { raw: c.raw }) }));
             await env.OBJECTS.put(`packs/${hex(packId)}`, pack);
           }
-          const result = await repo.push(arg, chain, after, placed, bearer, PAGE);
+          const result = await repo.push(arg, chain, after, placed, bearer, PAGE, sending);
           if (result.status === "conflict" && attested) {
-            const merged = await mergeOnServer(env, repo, arg, all.slice(0, count).map((bytes) => bytes.slice()), attested, after, bearer);
+            const merged = await mergeOnServer(env, repo, arg, all.slice(0, count).map((bytes) => bytes.slice()), attested, after, bearer, sending);
             if (merged?.status === "withdrawn") return json(merged, 409);
             if (merged) return landedAnswer(merged, contents, own);
           }

@@ -12714,3 +12714,25 @@ fn beside_git_a_sync_cut_short_and_an_amend_of_what_the_ref_has_says_the_way_out
   assert!(said.contains("git reset --soft HEAD@{1}"), "{said}");
   assert!(said.ends_with("again=0\ntheirs\nmine\n"), "{said}");
 }
+
+/// A workspace whose push was not heard back from does not follow another ref until it hears back:
+/// the push is asked after, and withdrawn, where it was sent, and followed elsewhere first the
+/// question went to the new ref while the sending held on its way landed on the old one, though
+/// its commit had been taken back (seventy-fifth round). A fork made of it is not held to that:
+/// the push is the parent's, and the fork's copy of the note does not name the sending, so the
+/// fork never withdraws what the parent sent.
+#[test]
+fn a_push_not_heard_back_from_keeps_its_workspace_on_its_ref_but_not_a_fork() {
+  let Some((root, url)) = shared_file("unheard-elsewhere") else { return };
+  let (code, said) = script(
+    &root,
+    &format!(
+      "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && $NV clone {url} main p >/dev/null 2>&1 && cd p && echo LP >> a.txt && $NV commit . X >/dev/null && (NV_DIE_AT=push-unheard $NV push . >/dev/null 2>&1; true) && cd .. && $NV remote p {url} other 2>&1; echo remote=$?; $NV fork p f >/dev/null 2>&1 && $NV remote f {url} other 2>&1; echo fork=$?; wc -w < f/.nv/pushing; wc -w < p/.nv/pushing"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("following another ref is refused") && !said.contains("remote=0"), "{said}");
+  assert!(said.contains("fork=0"), "{said}");
+  let words: Vec<&str> = said.lines().rev().take(2).map(str::trim).collect();
+  assert_eq!(words, ["6", "5"], "the parent's note names its sending, the fork's does not: {said}");
+}
