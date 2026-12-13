@@ -1442,6 +1442,41 @@ fn what_an_eighth_reviewer_found_in_syncing_stays_fixed() {
   assert_eq!((again.updated, again.rebased), (0, 0), "{again:?}");
 }
 
+/// Seventy-second round: Git's index holding a conflict unsettled (`git cherry-pick -n`, `git merge
+/// --squash` that stopped), `nv push` landed and its catch-up wrote the ref's change into the file
+/// holding Git's markers and settled Git's index for it, and the commit that concluded Git's work
+/// left the branch's change out. A sync refused; a push refuses too, before anything is sent.
+#[test]
+fn a_push_waits_for_a_conflict_gits_index_holds() {
+  for (n, stop) in ["git cherry-pick -n side", "git merge -q --squash side"].iter().enumerate() {
+    let Some((root, url)) = shared_file(&format!("push-unsettled-{n}")) else { return };
+    let mut ann = Peer::new(&root, "ann", &[], &url);
+    ann.write("x.txt", "x\n");
+    ann.commit("start");
+    ann.push().unwrap();
+    let nv = env!("CARGO_BIN_EXE_nv");
+    sh(
+      &root,
+      &format!(
+        "git clone -q repo c && cd c && git config user.name c && git config user.email c@example.com && {nv} adopt . >/dev/null && {nv} remote . {url} main && {nv} sync . >/dev/null"
+      ),
+    );
+    let c = |script: &str| sh(&root, &format!("NV={nv}; cd c; {script}"));
+    c("git switch -qc side && echo side > x.txt && echo s > s.txt && git add -A && git commit -qm side && git switch -q main");
+    c("echo mine > x.txt && git commit -qam mine && $NV push . >/dev/null");
+    ann.sync().unwrap();
+    ann.write("x.txt", "ann\n");
+    ann.commit("ann");
+    ann.push().unwrap();
+    c("echo n > n.txt && git add n.txt && git commit -qm n");
+    c(&format!("{stop} >/dev/null 2>&1 || true"));
+    let before = c("git ls-files -s x.txt; cat x.txt");
+    let said = c("$NV push . 2>&1 && echo 'exit 0' || echo \"exit $?\"");
+    assert!(!said.contains("exit 0") && said.contains("Git is in the middle of"), "{stop}: {said}");
+    assert_eq!(c("git ls-files -s x.txt; cat x.txt"), before, "{stop}: {said}");
+  }
+}
+
 #[test]
 fn git_beside_nv_is_never_left_where_its_next_commit_undoes_someone() {
   let Some((root, url)) = shared_file("git-along") else { return };

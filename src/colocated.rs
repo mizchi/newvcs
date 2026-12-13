@@ -1331,9 +1331,12 @@ pub fn refuse_off_branch(ws: &Workspace, what: &str, would: &str) -> Result<()> 
   }
   // Catching up writes files before Git is brought along: in the middle of something Git has to
   // finish itself, what came would be left as changes of this writer's once Git is done, and
-  // published as such (thirty-seventh round). As `git pull` does, nothing is touched.
+  // published as such (thirty-seventh round). As `git pull` does, nothing is touched. So too while
+  // Git's index holds work brought in and not concluded, which leaves no such file (a squash
+  // merge, a conflict `git cherry-pick -n` left): a push landed, and its catch-up wrote the ref's
+  // change into a file holding Git's markers and settled Git's index for it (seventy-second round).
   if shared(&ws.root)
-    && let Some(busy) = busy(&ws.root)
+    && let Some(busy) = bringing_in(&ws.root)
   {
     return Err(format!(
       "{what} is refused, and nothing was touched: Git is in the middle of {busy}. Finish or abort it with Git, then run it again"
