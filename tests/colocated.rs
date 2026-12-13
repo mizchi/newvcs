@@ -2288,6 +2288,33 @@ fn a_git_merge_stopped_while_a_restore_writes_is_not_reverted() {
   }
 }
 
+/// Seventy-second round: kept while Git's merge stays stopped, the note named the files the
+/// restore wrote, and what a writer wrote over one of them since was put back as Git's commit has
+/// it once the merge was concluded: the writer's edit, recorded or not, was off the disk and not
+/// published. Only a file still as the restore wrote it is put back.
+#[test]
+fn a_later_edit_of_a_file_a_restore_wrote_in_a_merge_window_stays() {
+  for (n, how) in ["$NV snapshot . >/dev/null", "true"].iter().enumerate() {
+    let dir = adopted(&format!("restore-window-merge-later-{n}"));
+    ok(
+      &dir,
+      "git switch -qc side && echo side > d/x.txt && git commit -qam side && git switch -q main && echo m > m.txt && git add m.txt && git commit -qm main-m",
+    );
+    ok(
+      &dir,
+      "$NV status . >/dev/null 2>&1; $NV commit . >/dev/null 2>&1; echo kept > d/x.txt && $NV mark . k0 >/dev/null && git checkout -q -- d/x.txt",
+    );
+    let out = sh(
+      &dir,
+      "NV_PAUSE_AT=restore-placing $NV restore . k0 2>&1 & nv=$!; sleep 1; git merge -q --no-ff --no-commit side >/dev/null 2>&1; wait $nv",
+    );
+    ok(&dir, &format!("sleep 1; echo later > d/x.txt && {how} && git commit -q --no-edit -m merged"));
+    let said = ok(&dir, "$NV commit . after 2>&1; true");
+    assert_eq!(ok(&dir, "cat d/x.txt"), "later", "{how}: the writer's edit is gone from the disk:\n{}\n{said}", text(&out));
+    assert_eq!(ok(&dir, "git show HEAD:d/x.txt"), "later", "{how}: {said}");
+  }
+}
+
 /// Sixty-ninth round: the user uncommitted Git's last commit (`git reset [--soft] HEAD~1`, which
 /// leaves the files alone) while `nv restore` wrote a state of that commit. The restore put its file
 /// back "as Git's commit has it", which was the commit reset to: neither the restore nor the user had

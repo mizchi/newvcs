@@ -1633,7 +1633,7 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
         // back made nothing, and what it goes back to is older than the restore (sixty-ninth round:
         // after `git reset HEAD~1` in the window, the restore's files were set to the commit reset
         // to, which neither order of the two gives).
-        if let (Some(over), Some(was), Some(theirs)) = (restored_over(&root), was, id) {
+        if let (Some(over), Some(was), Some(theirs)) = (still_as_noted(store, &root, RESTORED, from, &index)?, was, id) {
           let met = first_parents_meet(store, was, theirs)?.unwrap_or(was);
           let (agreed, git_has) = (root_of(store, Some(met))?, root_of(store, Some(theirs))?);
           let moved: std::collections::HashSet<Vec<u8>> =
@@ -1662,7 +1662,7 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
         // that put the workspace's own commit on the ref's, what `before-sync` goes back to is not
         // below the point the two last agreed, and a commit, an amend or a reset back of Git's
         // was left with A's work reverted on disk, which the next push published).
-        let went_back = went_back_over(&root);
+        let went_back = still_as_noted(store, &root, WENT_BACK, from, &index)?;
         if kept.is_none()
           && let (Some(was), Some(theirs), Some(mine)) = (was, id, ws.base)
           && mine != was
@@ -4385,22 +4385,65 @@ const WENT_BACK: &str = "git-went-back-over";
 /// `nv commit` published a revert of the user's commit that nobody asked for).
 /// What a restore wrote while Git moved. `back` where it went back over commits (`before-sync`,
 /// `pushed`): what it wrote is then a revert of what Git's commit may stand on.
-pub(crate) fn note_restored_over(root: &Path, paths: &[Vec<u8>], back: bool) -> Result<()> {
-  let text: String = paths.iter().map(|path| format!("{}\n", hex(path))).collect();
+/// Each path with the content it was written with (none where it was removed), so that a file a
+/// writer wrote over since is told from one still as the restore wrote it (seventy-second round:
+/// kept while Git's merge stayed stopped, the note put back a writer's later edit).
+pub(crate) fn note_restored_over(root: &Path, paths: &[(Vec<u8>, Option<Id>)], back: bool) -> Result<()> {
+  let text: String =
+    paths.iter().map(|(path, id)| format!("{} {}\n", hex(path), id.as_ref().map_or("-".to_string(), |id| hex(id)))).collect();
   crate::write_durable(&meta(root, if back { WENT_BACK } else { RESTORED }), text)
 }
 
-fn restored_over(root: &Path) -> Option<std::collections::HashSet<Vec<u8>>> {
-  noted_paths(root, RESTORED)
-}
+/// What a note says was written at each path: `Some(content)` (`None` for a removal), or nothing
+/// said, in a note of an older nv.
+type Noted = std::collections::HashMap<Vec<u8>, Option<Option<Id>>>;
 
-fn went_back_over(root: &Path) -> Option<std::collections::HashSet<Vec<u8>>> {
-  noted_paths(root, WENT_BACK)
-}
-
-fn noted_paths(root: &Path, name: &str) -> Option<std::collections::HashSet<Vec<u8>>> {
+fn noted_writes(root: &Path, name: &str) -> Option<Noted> {
   let text = std::fs::read_to_string(meta(root, name)).ok()?;
-  Some(text.lines().filter_map(unhex).collect())
+  Some(
+    text
+      .lines()
+      .filter_map(|line| {
+        let mut fields = line.split(' ');
+        let path = unhex(fields.next()?)?;
+        let wrote = match fields.next() {
+          None => None,
+          Some("-") => Some(None),
+          Some(id) => Some(Some(unhex(id).and_then(|b| Id::try_from(b).ok())?)),
+        };
+        Some((path, wrote))
+      })
+      .collect(),
+  )
+}
+
+/// Of what a note names, the paths nv has as the note says they were written (`at`, the workspace
+/// it stands on): not one a writer wrote over since, recorded or not (seventy-second round).
+/// Nor one nv looked at since and found otherwise (`index`): a command that records what it finds
+/// on its way (`nv commit`) has it in its index before it is in a state.
+fn still_as_noted(
+  store: &mut Store,
+  root: &Path,
+  name: &str,
+  at: Option<Id>,
+  index: &workspace::Index,
+) -> Result<Option<std::collections::HashSet<Vec<u8>>>> {
+  let Some(noted) = noted_writes(root, name) else { return Ok(None) };
+  let mut kept = std::collections::HashSet::new();
+  for (path, wrote) in noted {
+    if let Some(wrote) = wrote {
+      let has = match at {
+        Some(at) => crate::manifest::lookup(store, at, &path)?.filter(|e| !e.is_dir()).map(|e| e.id),
+        None => None,
+      };
+      let seen = index.get(&path).map(|known| known.entry.id);
+      if has != wrote || seen.is_some_and(|seen| Some(seen) != wrote) || (seen.is_none() && wrote.is_some()) {
+        continue;
+      }
+    }
+    kept.insert(path);
+  }
+  Ok(Some(kept))
 }
 
 fn note_published(root: &Path, before: &str, after: &str) {

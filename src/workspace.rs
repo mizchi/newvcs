@@ -3323,14 +3323,14 @@ enum Ctimes {
 pub(crate) fn still_as_indexed(ws: &Workspace, index: &Index, path: &[u8]) -> bool {
   let meta = std::fs::symlink_metadata(ws.root.join(to_path(path)));
   match index.get(path) {
-    // Noted too lately to be sure of (`RACY_NANOS`): it may be, and is taken to be.
-    // And where the file system does not say so (on one that keeps whole seconds, a file written
-    // in the tick the index was saved in is in doubt), what is in it does: the bytes and the mode
-    // the index has (sixty-eighth round: a file a restore wrote two seconds before a follow was
-    // taken for changed since, and left as the restore wrote it over Git's commit).
+    // Where the file system does not say so (on one that keeps whole seconds, a file written in
+    // the tick the index was saved in is in doubt), what is in it does: the bytes and the mode the
+    // index has (sixty-eighth round: a file a restore wrote two seconds before a follow was taken
+    // for changed since, and left as the restore wrote it over Git's commit). So too where it was
+    // noted too lately to be sure of (`RACY_NANOS`): taken to be as indexed unread, a writer's
+    // edit since was written over (seventy-second round).
     Some(known) => meta.is_ok_and(|meta| {
-      known.mtime == 0
-        || unchanged(&known, &meta, Ctimes::Noted, modes_trusted(&ws.root))
+      (known.mtime != 0 && unchanged(&known, &meta, Ctimes::Noted, modes_trusted(&ws.root)))
         || ((meta.is_file() || meta.file_type().is_symlink())
           && link_on_the_way(&ws.root, path).is_none()
           && read_content(&ws.root.join(to_path(path)), &meta)
@@ -7654,7 +7654,17 @@ fn restore_noted_as(
   // that concludes it is the move (seventieth round: the files written were taken for the
   // workspace's own edit on Git's commit, a revert of what the ref brought).
   if !resuming && (crate::colocated::where_git_is(&ws.root) != git_was || crate::colocated::bringing_in(&ws.root).is_some()) {
-    crate::colocated::note_restored_over(&ws.root, &written, !matches!(going, Going::State))?;
+    // With what each holds as written: what a writer wrote over one since is not put back.
+    let wrote_from = root_of(store, &target)?;
+    let mut wrote = Vec::with_capacity(written.len());
+    for path in &written {
+      let entry = match wrote_from {
+        Some(root) => crate::manifest::lookup(store, root, path)?.filter(|e| !e.is_dir()),
+        None => None,
+      };
+      wrote.push((path.clone(), entry.map(|e| e.id)));
+    }
+    crate::colocated::note_restored_over(&ws.root, &wrote, !matches!(going, Going::State))?;
   }
   ws.log("restore", &target)?;
   if stand_on.is_some() {
