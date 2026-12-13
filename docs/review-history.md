@@ -7620,7 +7620,8 @@ failures injected at every write of a command.
     (`before_sync_after_a_sync_killed_once_it_kept_where_it_stood_says_the_sync_was_cut_short`).
   - A sync that ran out of room once it had begun to write exited 2 with the system's reason,
     as a refusal that did nothing would. It says it was cut short and that `nv sync` finishes
-    it, and exits 1 (`a_sync_that_fails_after_writing_says_it_was_cut_short`).
+    it, and exits 1 (`a_sync_that_fails_after_writing_says_it_was_cut_short`); one that stopped
+    before it wrote a file still exits 2, and says the same of how it is finished.
   - `nv git merge` that only moves the branch forward, over a change not committed, said
     checkout's words: case 188. An untracked file in the way of a checkout or such a merge is
     called a local change: written down in `TODO.md`.

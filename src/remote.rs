@@ -2287,13 +2287,17 @@ pub fn sync(store: &mut Store, ws: &mut Workspace, author: &str) -> Result<Synce
   let mut finished = None;
   let synced = sync_on(store, ws, author, &mut finished).map_err(|why| {
     // Failed once it had begun to write the ref's files (a full disk): it did something, and the
-    // next sync finishes it (seventy-first round: said as a refusal that had done nothing).
-    if workspace::arriving(ws).exists() && !why.contains(SYNC_CUT_SHORT) {
+    // next sync finishes it (seventy-first round: said as a refusal that had done nothing). Failed
+    // after it noted the arrival and before it wrote a file (a content the server handed over
+    // that is not what it said), it touched nothing here, and is still left for a sync to finish.
+    if !workspace::arriving(ws).exists() || why.contains(SYNC_CUT_SHORT) || why.contains(SYNC_LEFT) {
+      why
+    } else if arrived_files(ws).exists() {
       format!(
         "{why}\n{SYNC_CUT_SHORT}: some may be the ref's and others as they were, and nothing is recorded until it is finished. Once what stopped it is put right, `nv sync <dir>` finishes it."
       )
     } else {
-      why
+      format!("{why}\n{SYNC_LEFT}, and nothing is recorded until it is finished: once what stopped it is put right, `nv sync <dir>` finishes it.")
     }
   })?;
   // A clone this finished is not one cut short any more.
@@ -2312,6 +2316,9 @@ pub fn sync(store: &mut Store, ws: &mut Workspace, author: &str) -> Result<Synce
 
 /// How a sync that failed once it had begun to write says so.
 pub const SYNC_CUT_SHORT: &str = "The sync was cut short while it was writing files here";
+
+/// How a sync that failed after it noted its arrival, and before it wrote a file, says so.
+const SYNC_LEFT: &str = "The sync stopped before it wrote a file here";
 
 /// A push not heard back from whose last commit is where the workspace now knows it stands on the
 /// ref, or below it: it landed. The workspace has pushed, so there is no sync left to undo: going
