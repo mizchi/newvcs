@@ -1265,7 +1265,7 @@ fn push_on(
   // hearing once more; one that had not asked, and caught up).
   let unheard = workspace::unheard_push(ws);
   // What the workspace last heard the ref was at, before it asks where it stands.
-  let heard_at = ws.pushed;
+  let (heard_at, heard_seq) = (ws.pushed, ws.seq);
   // A commit this workspace pushed and has since made again is not pushed on top of itself: where
   // the commit made again touches no path of what the ref took, the server would put it on the
   // tip, and what it took back would stay there (thirty-fourth round, F5: a file amended out came
@@ -1292,8 +1292,15 @@ fn push_on(
   // not go back past, and kept in its place, a push the server refused hid the sync behind it
   // (seventieth round: a state from before the sync was gone back to, and the next push took the
   // other writer's work off the ref). The push sends from there all the same.
-  if known && unheard.is_none() && ws.pushed != heard_at && !first_parent_below(store, ws.pushed, heard_at)? {
-    ws.save()?;
+  if known && unheard.is_none() && ws.pushed != heard_at {
+    if !first_parent_below(store, ws.pushed, heard_at)? {
+      ws.save()?;
+    } else if let (Some(found), Some(heard_at)) = (ws.pushed, heard_at) {
+      // And while the push, or the sync that catches up after it, works from the place found,
+      // what is written down stays where the workspace last saw the ref (seventy-first round:
+      // `nv publish`, refused, caught up from there, stopped, and wrote it).
+      ws.seen_above = Some((found, heard_at, heard_seq));
+    }
   }
   // The published commits the ref has not seen, oldest first. A ref that does
   // not exist yet is started by every commit made since the workspace was.
@@ -2347,7 +2354,9 @@ fn sync_on(store: &mut Store, ws: &mut Workspace, author: &str, finished: &mut O
     return Ok(Synced::default());
   }
   settled(store, ws)?;
-  let knew = ws.pushed;
+  // Where the workspace last saw the ref, as written down: a push refused before this sync may
+  // already work from a place found below it.
+  let (knew, knew_seq) = ws.place_kept();
   // A workspace with no commit of its own has no place on the ref to ask for: it takes the ref
   // from its first commit.
   let joining = ws.base.is_none() && ws.pushed.is_none();
@@ -2361,8 +2370,14 @@ fn sync_on(store: &mut Store, ws: &mut Workspace, author: &str, finished: &mut O
   // And what it found of where it stands is kept at once, whatever comes of the rest: a sync
   // stopped at a file that cannot be merged names `restore pushed`, which sets aside what came
   // after that place (twenty-fifth round: pointed again at its ref under another address, the
-  // workspace found its place, stopped, and `restore pushed` said it had never synced).
-  if ws.pushed != knew {
+  // workspace found its place, stopped, and `restore pushed` said it had never synced). Not a
+  // place below where it last saw the ref, after a reset below what a sync brought: as with a
+  // push refused, a sync that stopped there opened a way back past the sync (seventy-first round).
+  let lowered = first_parent_below(store, ws.pushed, knew)?;
+  if let (true, Some(found), Some(knew)) = (lowered, ws.pushed, knew) {
+    ws.seen_above = Some((found, knew, knew_seq));
+  }
+  if ws.pushed != knew && !lowered {
     ws.save()?;
   }
   if let Some(done) = resume(store, ws, &url, author)? {
@@ -2383,7 +2398,7 @@ fn sync_on(store: &mut Store, ws: &mut Workspace, author: &str, finished: &mut O
   if Some(tip.id) == ws.pushed {
     // Nothing came, though the workspace may have learnt where it stands: kept. And a push not
     // heard back from whose last commit the ref has, landed.
-    if ws.pushed != knew {
+    if ws.pushed != knew && !lowered {
       ws.save()?;
     }
     // This is the last sync, and it brought nothing: undoing it takes back nothing, and the sync
@@ -3467,7 +3482,8 @@ fn arrive_from(
   }
   // Where the workspace stands now, all of it: what `before-sync` goes back to.
   let before = ws.head;
-  let standing = workspace::Standing { head: ws.head, base: ws.base, pushed: ws.pushed, seq: ws.seq };
+  let (pushed, seen_seq) = ws.place_kept();
+  let standing = workspace::Standing { head: ws.head, base: ws.base, pushed, seq: seen_seq };
 
   // Three states and the point they last agreed on: what the ref has (`tip`), what this
   // workspace published and has not pushed (`base`), and its files as recorded (`head`).

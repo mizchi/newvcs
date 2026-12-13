@@ -3347,6 +3347,42 @@ fn a_refused_push_does_not_open_a_way_back_past_a_sync() {
   }
 }
 
+/// As a refused push, so a sync that stops, and a sync undone: after a soft reset below what a
+/// sync brought, the place asked of the ref is the commit the reset went to. Kept as what the
+/// workspace last saw of the ref, it opened a way back past the sync, and the next push took the
+/// other writer's work off the ref (seventy-first round).
+#[test]
+fn a_stopped_or_undone_sync_does_not_open_a_way_back_past_a_sync() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let stops = [
+    ("rmedit", "rm a.txt && $NV commit . 'A removes a.txt' >/dev/null", "perl -pi -e 's/^5$/B5/' a.txt", "$NV sync ."),
+    ("untracked", "echo mine > nd", "mkdir nd && echo x > nd/x.txt", "$NV sync ."),
+    ("undone", "true", "echo c > c.txt", "$NV sync . && $NV restore . before-sync"),
+    ("publish", "echo mine > nd", "mkdir nd && echo x > nd/x.txt", "$NV publish . --message pub"),
+  ];
+  for (how, mine, theirs, then) in stops {
+    let (_, run) = two_writers(&format!("stopped-sync-floor-{how}"));
+    assert_eq!(
+      run("w1", "echo LA >> a.txt && $NV commit . 'A adds LA' >/dev/null && $NV push . >/dev/null && $NV mark . m0 >/dev/null").0,
+      0
+    );
+    assert_eq!(run("w2", "echo LB >> b.txt && echo nb > nb.txt && $NV commit . 'B adds' >/dev/null && $NV push . >/dev/null").0, 0);
+    let (code, said) =
+      run("w1", &format!("$NV sync . >/dev/null && $NV git reset -q --soft HEAD~1 && $NV git commit -qam squash && {mine}"));
+    assert_eq!(code, 0, "{how}: {said}");
+    assert_eq!(run("w2", &format!("{theirs} && $NV commit . 'B again' >/dev/null && $NV push . >/dev/null")).0, 0, "{how}");
+    let (code, said) = run("w1", then);
+    assert_eq!(code != 0, how != "undone", "{how}: {said}");
+    run("w1", "rm -f nd");
+    let (code, said) = run("w1", "$NV restore . m0");
+    assert_ne!(code, 0, "{how}: a state from before the sync was gone back to: {said}");
+    assert_eq!(run("w1", "cat nb.txt").1, "nb\n", "{how}: {said}");
+  }
+}
+
 /// A commit not pushed in two workspaces (a copy, or a fork): one settles it against the ref and
 /// pushes it, the other syncs and settles the same file for a commit of its own after it. The
 /// copy's commit, its version of the file being what the ref has now, holds nothing: it goes, as

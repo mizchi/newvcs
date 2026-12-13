@@ -68,6 +68,13 @@ pub struct Workspace {
   /// other workspace made from the same history. A ref it starts on a
   /// server holds the commits made since.
   pub start: Option<Id>,
+  /// Where a sync found the workspace's commits stand on the ref, below where it last saw the ref
+  /// (after a reset below what a sync brought), with where it last saw it and its position. The
+  /// sync works from the place found, and while `pushed` is that place, what is written down is
+  /// where the workspace last saw the ref: that is what a restore must not go back past
+  /// (seventy-first round: a sync stopped after a snapshot of its own wrote the lower place, and
+  /// a state from before the sync was gone back to). Never written itself.
+  pub(crate) seen_above: Option<(Id, Id, u64)>,
 }
 
 /// A modification time this close to now may be followed by another write
@@ -505,6 +512,7 @@ impl Workspace {
       pushed: None,
       start: None,
       seq: 0,
+      seen_above: None,
     };
     ws.fell_back = fell_back;
     for line in text.lines() {
@@ -619,6 +627,15 @@ impl Workspace {
     self.save_as(true)
   }
 
+  /// Where the workspace stands on the ref, as it is written down: where it last saw the ref, while
+  /// a sync works from a place found below that (`seen_above`).
+  pub(crate) fn place_kept(&self) -> (Option<Id>, u64) {
+    match self.seen_above {
+      Some((found, seen, seq)) if self.pushed == Some(found) => (Some(seen), seq),
+      _ => (self.pushed, self.seq),
+    }
+  }
+
   fn save_as(&self, durable: bool) -> Result<()> {
     let inside = std::fs::canonicalize(&self.root).ok().and_then(|root| self.store.strip_prefix(root).ok().map(Path::to_path_buf));
     let mut text = format!("store {}\n", inside.as_deref().unwrap_or(&self.store).display());
@@ -628,10 +645,11 @@ impl Workspace {
     if let Some(head) = &self.head {
       text.push_str(&format!("head {}\n", hex(head)));
     }
+    let (pushed, seq) = self.place_kept();
     if let (Some(remote), Some(name)) = (&self.remote, &self.remote_ref) {
-      text.push_str(&format!("remote {remote}\nref {name}\nseq {}\n", self.seq));
+      text.push_str(&format!("remote {remote}\nref {name}\nseq {seq}\n"));
     }
-    if let Some(pushed) = &self.pushed {
+    if let Some(pushed) = &pushed {
       text.push_str(&format!("pushed {}\n", hex(pushed)));
     }
     if let Some(start) = &self.start {
@@ -2913,6 +2931,7 @@ pub fn checkout(store: &mut Store, commit: Id, target: &Path, prefixes: Vec<Vec<
       pushed: None,
       start: Some(commit),
       seq: 0,
+      seen_above: None,
     };
     ws.save()?;
     rules_unnoted(&ws);
@@ -3070,6 +3089,7 @@ pub fn checkout(store: &mut Store, commit: Id, target: &Path, prefixes: Vec<Vec<
     pushed: None,
     start: Some(commit),
     seq: 0,
+    seen_above: None,
   };
   ws.save()?;
   rules_unnoted(&ws);
@@ -9292,6 +9312,7 @@ pub fn init(root: &Path) -> Result<Workspace> {
     pushed: None,
     start: None,
     seq: 0,
+    seen_above: None,
   };
   ws.save()?;
   rules_unnoted(&ws);
