@@ -1531,6 +1531,14 @@ fn run(args: &[String]) -> Result<()> {
         }
       }
       let held = workspace::held_out(&mut store, &ws)?;
+      // Those a push not heard back from sent: on the ref already, it may be (seventy-fourth
+      // round: listed as any other, though they had landed).
+      let sent = workspace::unheard_push(&ws)
+        .and_then(|(_, last)| {
+          let own = workspace::unheard_own(&ws);
+          chain.iter().position(|(id, _)| *id == last || Some(*id) == own)
+        })
+        .map_or(0, |at| at + 1);
       for (n, (id, commit)) in chain.iter().enumerate() {
         let said = String::from_utf8_lossy(&commit.rest).into_owned();
         let message = said.split_once("\n\n").map_or("", |(_, m)| m).trim();
@@ -1545,6 +1553,11 @@ fn run(args: &[String]) -> Result<()> {
           }
           true => "conditions not run on it".to_string(),
           false => format!("passed {}", passed.join(", ")),
+        };
+        let passed = if n < sent {
+          format!("{passed}; sent by a push not heard back from: it may be on the ref, and `nv push <dir>` asks")
+        } else {
+          passed
         };
         println!("{:>3}  git {git}  nv {}  {first}  ({passed})", n + 1, &hex(id)[..12]);
         let before = match commit.parents.first() {

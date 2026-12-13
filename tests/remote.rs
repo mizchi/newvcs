@@ -6624,6 +6624,26 @@ fn a_push_put_on_a_newer_tip_names_a_few_of_its_own_commits() {
   assert!(listed.ends_with(newest.trim()), "the newest last: {said}");
 }
 
+/// Seventy-fourth round: after a push that was not heard back from, `pending` listed the commits
+/// it sent as any not pushed, though they were on the ref. It says which were sent, and that they
+/// may be there.
+#[test]
+fn pending_says_which_commits_a_push_not_heard_back_from_sent() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("pending-unheard");
+  assert_eq!(run("w1", "$NV sync . >/dev/null").0, 0);
+  run("w1", "echo s > sent.txt && $NV commit . sent >/dev/null && NV_DIE_AT=push-unheard $NV push . >/dev/null 2>&1; true");
+  run("w1", "echo l > later.txt && $NV commit . later >/dev/null");
+  let (code, listed) = run("w1", "$NV pending .");
+  assert_eq!(code, 0, "{listed}");
+  let line = |subject: &str| listed.lines().find(|l| l.contains(&format!("  {subject}  "))).unwrap_or_default().to_string();
+  assert!(line("sent").contains("sent by a push not heard back from"), "{listed}");
+  assert!(!line("later").contains("sent by a push"), "{listed}");
+}
+
 /// Fifteenth round: a push killed before it was sent, and the ref removing the file the push
 /// changed. Push and sync advised setting the work aside, which was refused while the push was
 /// not heard back from, and that was refused for ever after. A push sends it again and hears.
