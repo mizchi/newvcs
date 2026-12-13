@@ -2238,6 +2238,44 @@ fn a_restore_refuses_once_git_moved_while_it_looked() {
   assert_eq!(ok(&dir, "git status --porcelain"), "");
 }
 
+/// Sixty-eighth round: the user committed a file with Git while `nv restore` wrote the files
+/// (after its last look at Git, before it put the state's files in place). The restore took Git's
+/// commit in and left its own file over it, and the next `nv commit` published a revert of the
+/// user's commit that nobody asked for. A file the restore wrote and Git's commit changed is put
+/// back as Git's commit has it, and that is said.
+#[test]
+fn a_git_commit_made_while_a_restore_writes_is_not_reverted() {
+  let dir = adopted("restore-window-git-commit");
+  ok(&dir, "$NV mark . k0 >/dev/null && echo agent > a.txt && echo mine > d/x.txt");
+  let out = sh(&dir, "NV_PAUSE_AT=restore-placing $NV restore . k0 2>&1 & nv=$!; sleep 1; git commit -qm user -- d/x.txt; wait $nv");
+  assert!(out.status.success(), "{}", text(&out));
+  assert!(text(&out).contains("d/x.txt"), "the restore does not say what it put back:\n{}", text(&out));
+  assert_eq!(ok(&dir, "git show HEAD:d/x.txt"), "mine");
+  assert_eq!(ok(&dir, "cat d/x.txt"), "mine", "the user's commit is undone on disk:\n{}", text(&out));
+  assert_eq!(ok(&dir, "cat a.txt"), "one\ntwo\nthree");
+  ok(&dir, "$NV commit . after >/dev/null 2>&1; true");
+  assert_eq!(ok(&dir, "git show HEAD:d/x.txt"), "mine", "the next commit reverted the user's:\n{}", ok(&dir, "git log --stat"));
+}
+
+/// Sixty-eighth round, the same with `git commit -a` on a file system that keeps whole seconds:
+/// a file the restore wrote in the tick its index was saved in had times in doubt, was taken for
+/// one changed since, and was left as the restore wrote it over Git's commit. Its times changed
+/// and its bytes not (here a `touch`), it is still what the restore wrote, and is put back.
+#[test]
+fn a_git_commit_of_every_file_made_while_a_restore_writes_is_not_reverted() {
+  let dir = adopted("restore-window-git-commit-all");
+  ok(&dir, "$NV mark . k0 >/dev/null && echo agent > a.txt && echo mine > d/x.txt");
+  let out = sh(
+    &dir,
+    "NV_PAUSE_AT=restore-placing $NV restore . k0 2>&1 & nv=$!; sleep 1; git commit -qam user-all; sleep 2; touch -m -d @1700000000 a.txt; wait $nv",
+  );
+  assert!(out.status.success(), "{}", text(&out));
+  assert_eq!(ok(&dir, "git show HEAD:a.txt; git show HEAD:d/x.txt"), "agent\nmine");
+  assert_eq!(ok(&dir, "cat a.txt d/x.txt"), "agent\nmine", "the user's commit is undone on disk:\n{}", text(&out));
+  ok(&dir, "$NV commit . after >/dev/null 2>&1; true");
+  assert_eq!(ok(&dir, "git show HEAD:a.txt; git show HEAD:d/x.txt"), "agent\nmine", "{}", ok(&dir, "git log --stat"));
+}
+
 /// Twenty-third round: a file whose name reads as pathspec magic (`:!notes`) stopped every
 /// `nv commit`, and one Git's rules read as magic (`:(top)secret` for `secret`) was left out
 /// silently. Each is the file of that name, as `git add -A` takes it.

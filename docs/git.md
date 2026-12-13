@@ -934,6 +934,18 @@ round's review (mizchi/newvcs#94), `nv push` from a local branch
 said nothing was waiting; reading the branch costs two small files read,
 and only where the workspace has a ref.
 
+A commit Git makes while `nv restore` writes the files (after the restore
+last looked at Git, before its last file is in place: `git commit`, an
+amend, `commit -a`) is the later word. The restore notes the files it wrote
+(`.nv/git-restored-over`) before it says it is done, and the follow that
+takes Git's commit in puts back, as Git's commit has them, those of them
+Git's commit changed that are still as the restore wrote them; it says
+which. The state restored to still has them as it had them, and what was
+on disk before the restore is kept as always (sixty-eighth round: the
+restore left its files over the commit, and the next `nv commit` published
+a revert of the user's commit that nobody asked for). A Git move found
+before the first file is written refuses the restore, as before.
+
 A commit the step makes after the command that started it was killed is
 the workspace's own: the step notes which commit it made, on which
 (`.nv/git-published`), and the next command takes it in as a commit of

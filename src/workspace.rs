@@ -3238,7 +3238,18 @@ pub(crate) fn still_as_indexed(ws: &Workspace, index: &Index, path: &[u8]) -> bo
   let meta = std::fs::symlink_metadata(ws.root.join(to_path(path)));
   match index.get(path) {
     // Noted too lately to be sure of (`RACY_NANOS`): it may be, and is taken to be.
-    Some(known) => meta.is_ok_and(|meta| known.mtime == 0 || unchanged(&known, &meta, Ctimes::Noted, modes_trusted(&ws.root))),
+    // And where the file system does not say so (on one that keeps whole seconds, a file written
+    // in the tick the index was saved in is in doubt), what is in it does: the bytes and the mode
+    // the index has (sixty-eighth round: a file a restore wrote two seconds before a follow was
+    // taken for changed since, and left as the restore wrote it over Git's commit).
+    Some(known) => meta.is_ok_and(|meta| {
+      known.mtime == 0
+        || unchanged(&known, &meta, Ctimes::Noted, modes_trusted(&ws.root))
+        || ((meta.is_file() || meta.file_type().is_symlink())
+          && link_on_the_way(&ws.root, path).is_none()
+          && read_content(&ws.root.join(to_path(path)), &meta)
+            .is_ok_and(|(mode, bytes)| mode == known.entry.mode && object_id(Kind::Blob, &bytes) == known.entry.id))
+    }),
     None => meta.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
   }
 }
@@ -7525,6 +7536,12 @@ fn restore_noted_as(
   }
   // What it wrote, on the disk before its note goes (`crate::sync_written`).
   crate::sync_written(&ws.root, written.iter().map(Vec::as_slice))?;
+  // Git moved while the files were written (a commit made after the last look at Git): what was
+  // written is noted for the follow that takes the move in, before anything says the restore is
+  // done, and it puts back as Git's commit has them those Git's move changed (sixty-eighth round).
+  if matches!(going, Going::State) && !resuming && crate::colocated::where_git_is(&ws.root) != git_was {
+    crate::colocated::note_restored_over(&ws.root, &written)?;
+  }
   ws.log("restore", &target)?;
   if stand_on.is_some() {
     ws.base = stand_on;

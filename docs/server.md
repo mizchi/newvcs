@@ -64,7 +64,8 @@ of the bucket's stand-in and 67,482 repositories, the same pushes ran at
 as a new one: that was the dev server's own files, not a repository's.
 
 A refused push is its writer's to merge and send again. The server keeps
-it aside for whoever wants to see what was refused (`divergent/<ref>`),
+it aside for whoever wants to see what was refused (`divergent/<ref>`;
+of a ref that does not exist, 404 "no such ref", as `log` answers),
 and a ref keeps the newest 64 of them: the older ones leave, with those
 of their commits that no push still kept holds and no ref took. Before
 (#30) each stayed for ever, a row and its commits, which on the last line

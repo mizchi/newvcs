@@ -152,6 +152,24 @@ fn a_state_can_be_named_and_the_name_gone_back_to() {
   assert_eq!(ok(&dir, "cat a.txt b.txt"), "unreported\nb8");
 }
 
+/// Sixty-eighth round: on a full disk, the note of a file tool's write could not be made, and the
+/// hook returned at once, saying nothing: the session went on as if the write were kept, and the
+/// next `commit --recorded` left it out. The session is told, and the write is looked for as a
+/// shell command's would be. (A journal that cannot be appended to stands in for a full disk.)
+#[test]
+fn a_hook_that_cannot_note_a_write_says_so() {
+  let dir = workspace("hook-cannot-note");
+  let full = std::fs::canonicalize(&dir).unwrap();
+  ok(&dir, "rm -f .nv/journal && mkdir .nv/journal && echo by-a-tool > a.txt");
+  let event = format!(
+    r#"{{"hook_event_name":"PostToolUse","tool_name":"Write","cwd":"{0}","tool_input":{{"file_path":"{0}/a.txt"}}}}"#,
+    full.display()
+  );
+  let out = sh_with(&dir, "$NV hook claude", &event);
+  assert!(out.status.success(), "{}", text(&out));
+  assert!(text(&out).contains("did not record this write"), "the session is not told: {:?}", text(&out));
+}
+
 #[test]
 fn a_hook_records_what_a_tool_wrote_and_never_gets_in_the_way() {
   let dir = workspace("hook");

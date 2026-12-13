@@ -275,32 +275,44 @@ fn claude_hook() -> Option<()> {
   newvcs::watch::ensure(&root);
   // The write is noted before anything is waited for: the note is an append, and a snapshot that
   // cannot be taken now (another command holds the workspace past the limit) is taken by the next.
+  // A note that cannot be made (a full disk) is said to the session, and the write is looked for
+  // as a shell command's is, by a look at everything: returned from at once, the hook said
+  // nothing, and the next `commit --recorded` left the write out (sixty-eighth round).
+  let mut unnoted = None;
   if let Some(relative) = written.as_ref().and_then(|path| path.strip_prefix(&root).ok()) {
-    Workspace::open(&root).ok()?.record(relative.as_os_str().as_encoded_bytes()).ok()?;
+    unnoted = Workspace::open(&root).and_then(|ws| ws.record(relative.as_os_str().as_encoded_bytes())).err();
   }
-  let _lock = workspace::lock(&root).ok()?;
-  let mut ws = Workspace::open(&root).ok()?;
-  let mut store = Store::open(&ws.store).ok()?;
-  workspace::unfold(&mut store, &mut ws).ok()?;
-  // Where Git moved on its own, that first: what is recorded is recorded on where the files are.
-  let _ = newvcs::colocated::follow_gits_moves(&mut store, &mut ws);
-  let look = match written.as_ref().and_then(|path| path.strip_prefix(&root).ok()) {
-    Some(_) => Look::Recorded,
-    None => Look::Everywhere,
+  // The rest may fail on its way (a lock not had, a store not opened): a note not made is said all the same.
+  let recorded = || -> Option<Vec<String>> {
+    let _lock = workspace::lock(&root).ok()?;
+    let mut ws = Workspace::open(&root).ok()?;
+    let mut store = Store::open(&ws.store).ok()?;
+    workspace::unfold(&mut store, &mut ws).ok()?;
+    // Where Git moved on its own, that first: what is recorded is recorded on where the files are.
+    let _ = newvcs::colocated::follow_gits_moves(&mut store, &mut ws);
+    let look = match written.as_ref().and_then(|path| path.strip_prefix(&root).ok()) {
+      Some(_) if unnoted.is_none() => Look::Recorded,
+      _ => Look::Everywhere,
+    };
+    // A snapshot that is refused (a command cut short while writing files here, say) leaves the
+    // write noted and unrecorded: the session is told why, or it goes on as if its writes were
+    // kept (sixteenth round). The tool is not failed: the write itself happened.
+    let refused = workspace::snapshot(&mut store, &mut ws, AUTHOR, look).err();
+    // Where the repository declares conditions to run behind writes, they are started here.
+    if refused.is_none() {
+      newvcs::checks::start_behind(&root);
+    }
+    // What a supervisor told this writer goes to the session, as context for its next turn.
+    let mut told: Vec<String> =
+      newvcs::checks::take_told(&root).iter().map(|line| format!("told by the supervisor of this workspace: {line}")).collect();
+    if let Some(why) = refused {
+      told.push(format!("nv did not record this write in {}: {why}", root.display()));
+    }
+    Some(told)
   };
-  // A snapshot that is refused (a command cut short while writing files here, say) leaves the
-  // write noted and unrecorded: the session is told why, or it goes on as if its writes were
-  // kept (sixteenth round). The tool is not failed: the write itself happened.
-  let refused = workspace::snapshot(&mut store, &mut ws, AUTHOR, look).err();
-  // Where the repository declares conditions to run behind writes, they are started here.
-  if refused.is_none() {
-    newvcs::checks::start_behind(&root);
-  }
-  // What a supervisor told this writer goes to the session, as context for its next turn.
-  let mut told: Vec<String> =
-    newvcs::checks::take_told(&root).iter().map(|line| format!("told by the supervisor of this workspace: {line}")).collect();
-  if let Some(why) = refused {
-    told.push(format!("nv did not record this write in {}: {why}", root.display()));
+  let mut told = recorded().unwrap_or_default();
+  if let Some(why) = &unnoted {
+    told.insert(0, format!("nv did not record this write in {}: {why}", root.display()));
   }
   // A write to a file Git does not track any more is kept aside, not published: the session is
   // told where (fifty-third round: said on stderr only, which a hook that succeeds shows nobody).

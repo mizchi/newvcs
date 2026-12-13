@@ -477,7 +477,8 @@ test("a log is answered as it is read, from pages of the history", async () => {
   }
   // Sixty-seventh round: a ref that does not exist answered 200 `[]` whatever `after` said, where
   // `since` said 404 and a position past a ref's end is 400.
-  for (const asked of ["log/nothing", "log/nothing?after=5", "log/MAIN", "log/main%2Fx?after=7"]) {
+  // Sixty-eighth round: `divergent` answered 200 `[]` for those too.
+  for (const asked of ["log/nothing", "log/nothing?after=5", "log/MAIN", "log/main%2Fx?after=7", "divergent/nothing", "divergent/MAIN", "divergent/a..b"]) {
     const answer = await ask(`/o/r/${asked}`);
     assert.equal(answer.status, 404, asked);
     assert.match(String(((await answer.json()) as { error: string }).error), /no such ref/);

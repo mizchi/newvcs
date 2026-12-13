@@ -1484,6 +1484,7 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
       // What a publishing or a follow noted is done with once the two agree, wherever they agree.
       let _ = std::fs::remove_file(meta(&root, PUBLISHED));
       let _ = std::fs::remove_file(meta(&root, FOLLOWING));
+      let _ = std::fs::remove_file(meta(&root, RESTORED));
       Ok(None)
     }
     Drift::NvMoved if !move_git => Ok(None),
@@ -1570,6 +1571,7 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
       let mut put_back: Vec<String> = Vec::new();
       let mut gone_back: Vec<String> = Vec::new();
       let mut took_back: Option<(Id, Vec<String>)> = None;
+      let mut restored_back: Vec<String> = Vec::new();
       // What nv had recorded and not published is, from here on, a difference between the files
       // and Git's commit like any other. A command that trusts reported writes has to be told
       // of those paths again, or it would never look at them.
@@ -1594,6 +1596,18 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
         // they were the ref's change on disk as one of the workspace's own, and the next commit
         // published it (sixty-first round: a push took back a revert the ref had made since).
         // nv's commit is under its branch, and the next sync brings the ref's change as the ref's.
+        // A commit Git made while a restore wrote (after its last look at Git, before its last
+        // file was in place): the files the restore wrote that Git's move changed, still as the
+        // restore wrote them, are put back as Git's commit has them. Git's commit is the later
+        // word; what the restore went to is its state, and what was on disk before it is kept.
+        // Left, they were a revert of the user's commit, and the next commit published it
+        // (sixty-eighth round).
+        if let (Some(over), Some(was), Some(theirs)) = (restored_over(&root), was, id) {
+          let (agreed, git_has) = (root_of(store, Some(was))?, root_of(store, Some(theirs))?);
+          let moved: std::collections::HashSet<Vec<u8>> =
+            crate::manifest::diff(store, agreed, git_has)?.into_iter().map(|(path, _)| path).filter(|path| over.contains(path)).collect();
+          put_back_as_git_has(store, ws, Some(&moved), from, from, &differ, &mut restored_back)?;
+        }
         if kept.is_some()
           && let (Some(was), Some(theirs)) = (was, id)
           && holds(store, theirs, was)?
@@ -1701,6 +1715,7 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
       // reviewer of the pull request: Git was brought forward over a reset).
       let _ = std::fs::remove_file(meta(&root, PUBLISHED));
       let _ = std::fs::remove_file(meta(&root, FOLLOWING));
+      let _ = std::fs::remove_file(meta(&root, RESTORED));
       if stands.is_none() {
         let _ = std::fs::remove_file(meta(&root, STANDING));
       }
@@ -1720,6 +1735,12 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
         back.push_str(&format!(
           ". Git committed on what nv went back over, while nv wrote: what nv had written is back as Git's commit has it, which stands on what was gone back over: {}",
           gone_back.join(", ")
+        ));
+      }
+      if !restored_back.is_empty() {
+        back.push_str(&format!(
+          ". Git committed while the restore wrote: what the restore had written over Git's commit is back as Git's commit has it (the state restored to still has it as it was): {}",
+          restored_back.join(", ")
         ));
       }
       if let Some((agreed, paths)) = &took_back {
@@ -4310,6 +4331,25 @@ const PUBLISHED: &str = "git-published";
 /// Where a follow notes the commit of Git's it is taking in, until the point says the two agree
 /// there: a command killed in between leaves nv on Git's commit, which is no move of nv's own.
 const FOLLOWING: &str = "git-following";
+
+/// Where a restore notes the files it wrote while Git moved (a commit, an amend, `commit -a`
+/// made after the restore's last look at Git, before its last file was in place), one path in
+/// hex to a line: the follow that takes Git's move in puts back those Git's move changed, as it
+/// has them. Removed once the two agree.
+const RESTORED: &str = "git-restored-over";
+
+/// Note, before the restore says it is done, the files it wrote while Git moved (sixty-eighth
+/// round: the restore took Git's commit in and left its own files over the commit's, and the next
+/// `nv commit` published a revert of the user's commit that nobody asked for).
+pub(crate) fn note_restored_over(root: &Path, paths: &[Vec<u8>]) -> Result<()> {
+  let text: String = paths.iter().map(|path| format!("{}\n", hex(path))).collect();
+  crate::write_durable(&meta(root, RESTORED), text)
+}
+
+fn restored_over(root: &Path) -> Option<std::collections::HashSet<Vec<u8>>> {
+  let text = std::fs::read_to_string(meta(root, RESTORED)).ok()?;
+  Some(text.lines().filter_map(unhex).collect())
+}
 
 fn note_published(root: &Path, before: &str, after: &str) {
   let _ = crate::write_whole(&meta(root, PUBLISHED), format!("{before} {after}\n"));

@@ -7420,3 +7420,40 @@ opened.
   landing of a commit, 2.23 MB for 6,000 refs and past what may cross from the object at some
   90,000; it lists the first 64 and says how many there are. `log/<ref>` of a ref that does not
   exist answered 200 `[]`; it is 404, as `since` is.
+
+## The sixty-eighth round
+
+Kept to the safe range, on 8a82b2b, with the same three random testers and an adversary of the
+server, on a local server, part of it again on a file system that keeps whole seconds.
+
+- **Beside Git**, against Git in a twin directory (92 seeds, 6,657 steps, 4,244 nv commands, 223
+  kills, 840 windows in which Git acted while nv wrote):
+  - **Work lost inside the range.** A `git commit` made while `nv restore` wrote the files of a
+    state was taken in by the next nv command as Git's move, and the files the restore had
+    written, which were the state's and not Git's commit's, were published over it by the next
+    `nv commit`: what Git had committed was reverted, on either file system (`commit -- path`,
+    `commit -a`, `commit --amend`). A restore that finds Git moved once it has written notes the
+    paths it wrote (`.nv/git-restored-over`), and following Git's move puts those of them Git's
+    commit changed back as Git's commit has them, and says so; the state restored to still has
+    them as they were (`a_git_commit_made_while_a_restore_writes_is_not_reverted`,
+    `a_git_commit_of_every_file_made_while_a_restore_writes_is_not_reverted`, and the reviewer's
+    script, which holds now).
+  - On the whole-second file system, a file that a sync or a push had written of the ref's, then
+    Git committed back as it was, was left as the ref's: whether it was still as nv wrote it
+    rested on its times alone, and they were in doubt. Where the times are in doubt the content
+    answers. A `git reset --hard` in the same window leaves `nv status` listing a file Git calls
+    clean: written down in `TODO.md`.
+- **Many writers on a local server**, against a model of the lines each writer added (56 seeds,
+  368 writers, 24,360 commands, 181 kills, 1,014 pushes, 574 syncs, 705 restores, 102 forks):
+  no work lost, and nothing found.
+- **Snapshots, restores, checkouts and forks**, against a model of states (652 seeds, about
+  526,000 commands, 19,800 kills, 47,200 restores, 38,700 checkouts and more than 1,100 forks):
+  no work lost. The hook that records an agent's write said nothing when the write could not be
+  noted (a full disk); it says so, and the snapshot it takes then looks at everything
+  (`a_hook_that_cannot_note_a_write_says_so`). A plain restore stopped by a directory it may not
+  write in names it in other words: written down in `TODO.md`.
+- **The server, given its address and nothing else**: no data lost and no key reaching what it
+  may not (about 45,000 requests to some 200 repositories). `divergent/<ref>` of a ref that does
+  not exist answered 200; it is 404, as `log` and `since` are. A push's statement may carry
+  contents nothing names, and `events/all` past the end answers with nothing: written down in
+  `TODO.md`.

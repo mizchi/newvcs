@@ -1,5 +1,21 @@
 # TODO
 
+## From the sixty-eighth round
+
+- [ ] Beside Git: `git reset --hard` made while a sync or push writes the ref's files leaves
+  `nv status` listing an uncommitted file it reads as changed (`M u`) though it is as the commit
+  has it and `git status` is clean; `nv commit` says "nothing to commit" and clears it. Nothing is
+  lost.
+- [ ] Server: a push's statement (`stated=1`) may list `.gitattributes` at directories no commit
+  has, and carry contents for them that nothing names; they are kept and readable through
+  `objects/<id>`, landed or refused. Refused pushes and large files already leave unnamed
+  contents (limitations.md); the statement should be held to the push's own paths.
+- [ ] Server: `events/all?after=` past the last event answers 200 with nothing, where `since` and
+  `log` refuse a position past the end; a pin to a missing target says "push its first one
+  before it is under a rule"; labels `w` and `W` are two labels.
+- [ ] States: a plain `restore` stopped by a directory it may not write in (0555) names it as
+  "not recorded … may not read them", the wording the fifty-ninth round found for pushed restores.
+
 ## From the sixty-seventh round
 
 - [ ] Many writers: a fork on the same store and the same branch as its workspace moves the

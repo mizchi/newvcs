@@ -195,6 +195,9 @@ staged while it prepared; a file written in place in the second a restore or a s
 was taken as it was looked at; and a file whose change time alone fell on the second was taken as
 unchanged after an edit with its time put back. All are fixed, and the sixty-seventh is not
 counted as clean.
+The sixty-eighth lost work once, beside Git: a Git commit made while `nv restore` wrote the
+files of a state was reverted by the next `nv commit`, which published the state's files over
+it. It is fixed, and the sixty-eighth is not counted as clean.
 
 Inside the range, the last random testers ran, among others:
 

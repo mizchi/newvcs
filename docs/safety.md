@@ -188,6 +188,14 @@ round: two writes in the second nv looked came back as the index nv had read,
 a sync wrote the ref's version over what was staged, and a commit took in
 what was staged while it prepared).
 
+Where a file's times are in doubt and the question is whether it is still
+what nv wrote or recorded (a follow of Git's move deciding what it may put
+back as Git's commit has it), what it holds answers: its bytes and its mode
+against the index's entry, read once (sixty-eighth round: a file a restore
+wrote two seconds before the follow had its times in doubt, was taken for
+an edit made since, and was left over the commit Git made while the restore
+wrote).
+
 A file nv writes in a restore, a sync or a reset is believed unchanged up to
 the moment it was put in place, not up to the end of the command: an edit
 made while the command goes on writing other files, its time put back, is

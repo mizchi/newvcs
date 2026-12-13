@@ -832,6 +832,14 @@
   says so and records; until then `nv status` says that it will be
   (thirty-first round: every one of them was refused, the watcher
   ended, and the advice named a restore that only gave it up).
+- The hook after a tool's write cannot note the write on a full disk
+  (the note is an append to `.nv/journal`). It tells the session ("nv
+  did not record this write … No space left on device") and looks at
+  every file for it, which fails too while the disk is full; a
+  `--recorded` command once there is room again does not know of the
+  write, and a plain one, or `nv record` of the path, takes it in
+  (sixty-eighth round: the hook said nothing, and the next `commit
+  --recorded` left the write out).
 - A restore that cannot write a file (a full disk, an I/O error, a file
   made immutable) writes the rest, leaves that file as it was, and exits 1
   naming it and the state that keeps what was on disk before. The

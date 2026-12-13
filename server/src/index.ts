@@ -2059,7 +2059,11 @@ export default {
         return new Response(streamOf(logJson(repo, arg, after ?? 0, head.seq)), { headers: { "content-type": "application/json" } });
       }
       if (what === "storage") return json(await repo.storage());
-      if (what === "divergent") return json(await repo.divergent(arg));
+      if (what === "divergent") {
+        // As `log` (sixty-eighth round: a ref that does not exist was 200 `[]`).
+        if (!(await repo.head(arg))) return json({ error: "no such ref" }, 404);
+        return json(await repo.divergent(arg));
+      }
       if (what === "commits") {
         const bytes = await repo.commit(unhex(arg));
         return bytes ? new Response(bytes) : json({ error: "no such commit" }, 404);
