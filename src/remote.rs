@@ -4798,6 +4798,8 @@ fn arrive_from(
     Ok(())
   };
   let _aside = workspace::SetAside::hold();
+  // The paths it brings, for the index once it is done, where it finishes one cut short.
+  let brought: Vec<Vec<u8>> = if resuming { paths.iter().map(|(path, _)| path.clone()).collect() } else { Vec::new() };
   for (path, new) in workspace::removals_first(paths) {
     if !in_view(&ws.prefixes, &path, false) {
       continue;
@@ -5453,6 +5455,23 @@ compared
   crate::limits::die_at("arrive-standing");
   let based = ws.base;
   (ws.pushed, ws.seq, ws.base, ws.head) = (Some(tip), seq, Some(base), Some(head));
+  // Finishing one cut short, each path it brings is in the index as the workspace now has it,
+  // with its time in doubt, where it wrote nothing there: what an earlier try left in the index
+  // (the ref's version it wrote, a file the writer made and the head no longer has) is not taken
+  // for the file (seventy-fifth round: a file made again with the bytes the index had was unseen
+  // and never committed, and an edit taken back to the bytes the index had was published).
+  if resuming {
+    let now = root_of(store, &head)?;
+    for path in &brought {
+      if !in_view(&ws.prefixes, path, false) {
+        continue;
+      }
+      match at(store, now, path)?.filter(|e| !e.is_dir()) {
+        Some(entry) => index.insert(path.clone(), crate::index::Indexed { entry, size: 0, mtime: 0, ctime: 0 }),
+        None => index.remove(path),
+      }
+    }
+  }
   placed.into_index(&mut index);
   // The commits that came, then where the workspace stands and its log, on the disk before the
   // note goes: on a file system that keeps renames in no order, the note's removal could reach

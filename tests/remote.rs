@@ -6568,6 +6568,60 @@ fn what_was_written_while_a_sync_was_cut_short_and_taken_back_after_is_not_publi
   }
 }
 
+/// Seventy-fifth round: a file made while a sync was cut short, the sync that finishes it killed
+/// again, the file then removed and the sync finished: the index still had the file, though no
+/// state did. Made again with the same bytes, it was unseen by every look, "nothing to commit",
+/// and the push went without it.
+#[test]
+fn a_file_made_again_after_a_sync_was_cut_short_twice_is_committed() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  for (first, second) in [("arrive-written", "arrive-written"), ("arrive-removed", "arrive-standing")] {
+    let (_root, run) = two_writers(&format!("made-again-cut-twice-{first}-{second}"));
+    assert_eq!(run("w2", "echo theirs > b.txt && $NV commit . theirs >/dev/null && $NV push . >/dev/null").0, 0);
+    run(
+      "w1",
+      &format!(
+        "echo mine > c.txt && $NV commit . mine >/dev/null && NV_DIE_AT={first} $NV sync . >/dev/null 2>&1; echo new > n.txt && NV_DIE_AT={second} $NV sync . >/dev/null 2>&1; rm n.txt && $NV sync . >/dev/null 2>&1"
+      ),
+    );
+    let (code, said) = run("w1", "echo new > n.txt && $NV status . 2>/dev/null && $NV commit . 'adds n' 2>&1 && $NV push . 2>&1");
+    assert_eq!(code, 0, "{first}/{second}: {said}");
+    let (_, ref_has) = run("w2", "$NV sync . >/dev/null 2>&1; cat n.txt");
+    assert_eq!(ref_has, "new\n", "{first}/{second}: the file made again was not published: {said}");
+  }
+}
+
+/// Seventy-fifth round: a sync cut short once it had written the ref's version of a file, the
+/// writer's edit of it made, the sync finished, and the edit taken back, the file put back byte
+/// for byte as the ref has it: the index had the ref's version and the workspace the edit, so the
+/// file was still listed as changed, and the next commit published the edit the disk no longer had.
+#[test]
+fn an_edit_undone_after_a_cut_short_sync_was_finished_is_not_published() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  for die in ["arrive-written", "arrive-standing"] {
+    let (_root, run) = two_writers(&format!("undone-after-finish-{die}"));
+    assert_eq!(run("w2", "echo theirs > b.txt && $NV commit . theirs >/dev/null && $NV push . >/dev/null").0, 0);
+    run(
+      "w1",
+      &format!(
+        "echo mine > c.txt && $NV commit . mine >/dev/null && NV_DIE_AT={die} $NV sync . >/dev/null 2>&1; cp b.txt ../b.keep && echo MINE >> b.txt && $NV sync . >/dev/null 2>&1; cp ../b.keep b.txt"
+      ),
+    );
+    let (code, said) = run("w1", "$NV status . 2>/dev/null");
+    assert_eq!(code, 0, "{die}: {said}");
+    assert!(!said.contains("b.txt"), "{die}: the file put back as the ref has it is listed: {said}");
+    run("w1", "$NV commit . after >/dev/null 2>&1; $NV push . >/dev/null 2>&1");
+    let (_, ref_has) = run("w2", "$NV sync . >/dev/null 2>&1; cat b.txt");
+    assert_eq!(ref_has, "theirs\n", "{die}: an edit taken back was published");
+  }
+}
+
 /// Seventy-fourth round: a push killed before it was sent, and its commit then taken back
 /// (`git reset --hard HEAD~1`, or `--soft` and a commit made again). The next push sent the
 /// unheard push again as it was noted, whatever the writer had done since: the commit taken back
