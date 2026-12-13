@@ -2802,7 +2802,9 @@ fn shaped(args: &[String]) -> std::result::Result<Option<Vec<String>>, String> {
     let message = given.iter().any(|option| option == "--message");
     match (plain.get(2), message) {
       (Some(extra), false) => {
-        return Err(format!("nv publish: `{extra}` is an argument too many (a line for the last commit goes after --message; `nv help publish` says more)"));
+        return Err(format!(
+          "nv publish: `{extra}` is an argument too many (a line for the last commit goes after --message; `nv help publish` says more)"
+        ));
       }
       (None, true) => return Err("`nv publish --message` takes the line to give the last commit".to_string()),
       _ => {}

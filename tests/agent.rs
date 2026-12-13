@@ -1601,10 +1601,9 @@ fn a_publish_given_wrongly_names_what_and_creates_nothing() {
   ok(&dir, "echo a2 > a.txt");
   let listed = |dir: &std::path::Path| ok(dir, "find .nv | sort");
   let before = listed(&dir);
-  for (command, complaint) in [
-    ("$NV publish . extra", "`extra` is an argument too many"),
-    ("$NV publish . --message", "takes the line to give the last commit"),
-  ] {
+  for (command, complaint) in
+    [("$NV publish . extra", "`extra` is an argument too many"), ("$NV publish . --message", "takes the line to give the last commit")]
+  {
     let out = sh_with(&dir, command, "");
     assert_eq!(out.status.code(), Some(2), "`{command}`: {}", text(&out));
     assert!(text(&out).contains(complaint), "`{command}`: {}", text(&out));

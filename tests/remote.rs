@@ -6579,9 +6579,10 @@ fn a_push_not_sent_whose_commit_was_taken_back_does_not_publish_it() {
     eprintln!("NV_SERVER is not set: skipping the test against a server");
     return;
   }
-  for (n, back) in ["$NV git reset -q --hard HEAD~1", "$NV git reset -q --soft HEAD~1 && perl -pi -e 's/^AA$/AB/' a.txt && $NV git commit -qam remade"]
-    .iter()
-    .enumerate()
+  for (n, back) in
+    ["$NV git reset -q --hard HEAD~1", "$NV git reset -q --soft HEAD~1 && perl -pi -e 's/^AA$/AB/' a.txt && $NV git commit -qam remade"]
+      .iter()
+      .enumerate()
   {
     let (_root, run) = two_writers(&format!("unsent-taken-back-{n}"));
     assert_eq!(run("w1", "$NV sync . >/dev/null").0, 0);
