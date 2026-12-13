@@ -4740,6 +4740,12 @@ fn a_file_removed_after_a_killed_sync_does_not_wedge_the_workspace() {
         assert_eq!(code, 0, "{point}, {edit}: {said}");
         continue;
       }
+      // Made a directory or a link before the ref's version was written, it stands as the
+      // writer's, and that is said (seventy-second round, C: unsaid, the next push took the other
+      // writer's change off the ref, where a sync not cut short refuses the same).
+      if point == "arrive-noted" {
+        assert!(said.contains("changed here while the sync was cut short") && said.contains("b.txt"), "{point}, {edit}: {said}");
+      }
       let (code, said) = run("w2", "$NV git status --porcelain 2>&1");
       assert_eq!(code, 0, "{point}, {edit}: {said}");
       assert!(said.contains("b.txt"), "{point}, {edit}: the writer's change stands: {said}");

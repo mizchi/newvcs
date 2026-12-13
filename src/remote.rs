@@ -4398,6 +4398,19 @@ fn arrive_from(
       // stands as the writer's, on top of what arrives (seventh pass: worked out again, it could
       // not be merged as text, and the workspace could not be moved again).
       if !disk.as_ref().is_some_and(|(mode, _)| *mode != crate::manifest::MODE_LINK) {
+        // A link or a directory made where the ref changed the file, before what it brings was
+        // written: it stands, and is said to (seventy-second round, C: unsaid, it was taken for
+        // the writer's change on top of the ref's, and the next push took the ref's change back,
+        // where a sync not cut short refuses the same). A removal is said where it is put back.
+        let link = disk.as_ref().map(|(mode, bytes)| (*mode, Some(crate::store::object_id(Kind::Blob, bytes))));
+        let dir = disk.is_none() && std::fs::symlink_metadata(ws.root.join(workspace::to_path(path))).is_ok_and(|m| m.is_dir());
+        let stands = match link {
+          Some(link) => link != was && link != target,
+          None => dir && target.1.is_some(),
+        };
+        if stands && target != was && !done.stood_over.contains(&name(path)) {
+          done.stood_over.push(name(path));
+        }
         continue;
       }
       let disk_id = disk.as_ref().map(|(mode, bytes)| (*mode, crate::store::object_id(Kind::Blob, bytes)));
