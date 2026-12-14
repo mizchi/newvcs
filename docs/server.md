@@ -66,6 +66,20 @@ file: 54 ms). `server/test/worker.test.ts` asks SQLite how each statement
 of such a push reads the table, and fails on one that reads all of it
 more than once.
 
+What a push set whole was then still spelled at once: the names directly
+in each directory set whole went into `live`, and each directory among
+them into the table of what is to be spelled later, so that a push of N
+links to one directory of K entries wrote N × K rows and took that long,
+every other repository waiting (eighty-first round: a thousand links to a
+wide directory filled the disk under the local server). Now a directory
+set whole is one row of what is to be spelled later, and its names are
+spelled when a later push reaches below it, as those of its directories
+already were. On `cf dev` on the 4-core VM, links to one directory of
+20,000 empty directories: one link 0.66 s before and 0.47 s after, twenty
+links 2.99 s before and 0.45 s after, and the promotion of a candidate
+setting twenty of them 2.68 s before and 0.02 s after; a thousand links
+to a directory of 2,000 take 0.19 s, where a reviewer measured 15 s.
+
 A second set, later on the same VM, c877c8e alternated with bcff50a
 (where `hex` builds a string from a table of pairs rather than one per
 byte, which had been a tenth of a push's own time on node), three runs

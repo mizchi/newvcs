@@ -14,7 +14,8 @@
 - `nv pending` lists another writer's commits as this workspace's own not pushed after it followed
   a second ref and came back, until the next push that carries a commit of its own.
 - A file a sync cut short wrote and the writer put back is refused as "not tracked here" at
-  `arrive-removed` after a file was made a directory: the refusal is right, its words are not (it
+  `arrive-removed` after a file was made a directory, and after a directory was made a file or a
+  link and a link a directory (eighty-first round): the refusal is right, its words are not (it
   is tracked, and was committed).
 
 ## From the seventy-ninth round

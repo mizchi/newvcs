@@ -8147,3 +8147,49 @@ a random tester and an oracle of its own, and the server given its address and n
 
 Work was lost seven times, and once more by a fix of this round, and the eightieth is not counted
 as clean.
+
+## The eighty-first round
+
+Four reviewers on 7705784, in the safe range: beside Git, many writers and snapshots each with
+a random tester and an oracle of its own, and the server given its address and nothing else.
+
+- **Beside Git**, against real Git in a twin directory:
+  - **Work lost.** A file the sync merged cleanly, with an edit not committed put back on top
+    of it so that it was left with both versions, and the edit then discarded by Git's own
+    cleaning (`git checkout -- m`, `git stash`, `git reset --hard`): taken for the writer
+    settling to its own side, and the other writer's line went off the ref. A file is settled
+    by being put back as committed only where the writer's commits and the ref clash in it
+    (`an_edit_discarded_after_a_cut_sync_clashed_lets_the_clean_merge_in_beside_git`).
+  - A commit the sync held a file out of, with another after it, settled as the sync said: the
+    push refused the empty commit, and the way out it named folded everything into it under
+    its message alone, so that the later commit's message and the `Settled:` trailer were gone
+    from the ref. It now keeps every message
+    (`the_way_out_of_an_empty_commit_keeps_every_message`).
+- **Snapshots, restores and kills**, against a model of what each state should hold and a twin
+  that syncs without being cut:
+  - **Work lost.** A clean merge put back as committed after a sync cut short at
+    `arrive-written` or `arrive-standing`, without Git: the eightieth round's fix covered a cut
+    once the workspace had moved, not these, where the finish took the file put back for the
+    writer's edit on top of what it had written. So too a mode the ref changed and an edit not
+    committed (`a_clean_merge_put_back_as_committed_after_a_cut_sync_is_written_again`,
+    `other_clean_merges_put_back_after_a_cut_sync_are_written_again`).
+  - **Work lost.** A directory the ref made a file or a link, of which the writer put back only
+    some files as committed: not taken for the sync undone, as the whole directory is, and the
+    commit after took the ref's file off the ref. Files missing from the directory are the
+    writer's removals, which lose nothing
+    (`part_of_a_directory_put_back_after_a_cut_sync_lets_the_refs_kind_in`).
+  - **Work lost.** The whole directory put back, and the sync that finished the first cut short
+    in turn once it had removed the directory's files: the next took the path, missing, for the
+    writer's removal of the ref's file. What the note says the arrival wrote under a directory
+    put back is forgotten before anything is written again
+    (`a_directory_put_back_then_a_finish_cut_short_lets_the_refs_kind_in`).
+  - The refusal "not tracked here" at `arrive-removed` names a tracked file in three more kinds
+    of change (`TODO.md`).
+- **Many writers**, against a model of the ref: the clean merge put back above.
+- **The server, given its address and nothing else**: a push of N links to one directory of K
+  entries wrote N × K rows, as did the promotion of a candidate that set them, and held every
+  repository while it ran; a thousand links to a wide directory filled the disk under the local
+  server. A directory set whole is now one row until a push reaches below it
+  (`docs/server.md`).
+
+Work was lost five times, and the eighty-first round is not counted as clean.

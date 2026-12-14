@@ -62,7 +62,18 @@ export function spellChange(
   spellNames(sql, ref, names);
   if (entry.mode === 0o40000) {
     linked.unspelled = true;
-    spellWhole(sql, ref, path, entry.id, entries);
+    keepUnspelled(sql, ref, [{ dir: path, tree: entry.id }]);
+  }
+}
+
+/// Directories set whole, kept to be spelled when a later push reaches below one of them: one row
+/// each, whatever it holds (eighty-first round: its entries were spelled at once, and a push of a
+/// thousand links to one wide directory wrote a row for each entry of each, and filled the disk).
+function keepUnspelled(sql: Sql, ref: string, dirs: { dir: string; tree: Uint8Array }[]): void {
+  const per = Math.floor((BINDS - 1) / 2);
+  for (let from = 0; from < dirs.length; from += per) {
+    const part = dirs.slice(from, from + per);
+    sql.exec(`INSERT OR REPLACE INTO live_unspelled (ref, path, tree) VALUES ${part.map((_, i) => `(?1, ?${2 * i + 2}, ?${2 * i + 3})`).join(", ")}`, ref, ...part.flatMap((d) => [d.dir, d.tree]));
   }
 }
 
@@ -198,7 +209,7 @@ export function spellSets(sql: Sql, ref: string, sets: { path: string; entry: { 
   // are spelled as one at a time would.
   if (wholes.length > 0) {
     linked.unspelled = true;
-    spellWholes(sql, ref, wholes, entries);
+    keepUnspelled(sql, ref, wholes);
   }
 }
 

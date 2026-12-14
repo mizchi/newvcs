@@ -1213,7 +1213,9 @@ pub fn push_as(store: &mut Store, ws: &mut Workspace, author: &str, flatten: boo
 /// Beside Git, a commit of this workspace's own that a sync left with nothing in it until the
 /// files it held out are settled, and those files committed after it by Git (`git commit -a`):
 /// pushed, the empty commit would be on the ref under a message that says what it did not do
-/// (dogfooding). Refused, with the line that folds what came after it into it, under its message.
+/// (dogfooding). Refused, with the line that folds what came after it into it, under the messages
+/// of all of them: under its message alone, the message of each commit after it and the trailer
+/// that says what was settled were gone from the ref (eighty-first round).
 fn not_left_empty(store: &mut Store, ws: &Workspace) -> Result<()> {
   if !crate::colocated::shared(&ws.root) {
     return Ok(());
@@ -1232,7 +1234,7 @@ fn not_left_empty(store: &mut Store, ws: &Workspace) -> Result<()> {
     .map_err(|why| format!("the push was refused: {subject} holds nothing, and its Git id is not known: {why}"))?;
   let short = &named[..7];
   Err(format!(
-    "the push was refused: {} {} nothing, the files the last sync held out of {} having been committed after {}: {}. Fold everything after the first into it, under its message, and push again:\n  $ git reset --soft {short}~1 && git commit -q -C {short}",
+    "the push was refused: {} {} nothing, the files the last sync held out of {} having been committed after {}: {}. Fold everything after the first into it, keeping every message, and push again:\n  $ git reset --soft {short}~1 && git log --reverse --format=%B {short}~1..ORIG_HEAD | git commit -q -F -",
     if empty.len() == 1 { "this commit of yours" } else { "these commits of yours" },
     if empty.len() == 1 { "holds" } else { "hold" },
     if empty.len() == 1 { "it" } else { "them" },
@@ -3108,6 +3110,45 @@ pub(crate) fn left_with_both(ws: &Workspace) -> std::collections::HashSet<Vec<u8
   out
 }
 
+/// Whether the writer's commits and the ref clash at a path, from where the two last agreed: a
+/// file left with both versions only because an edit not committed was put back on top of a
+/// clean merge of the commits is not the writer's commits to settle (eighty-first round: such a
+/// file, its edit discarded with `git checkout -- .`, was taken for the writer settling to its
+/// own side, and the other writer's line went off the ref unsaid).
+pub(crate) fn commits_clash(
+  store: &mut Store,
+  ws: &Workspace,
+  path: &[u8],
+  agreed: Option<Id>,
+  committed: Option<Id>,
+  theirs: Option<Id>,
+) -> Result<bool> {
+  let mut at = |root: Option<Id>| -> Result<Option<Entry>> {
+    match root {
+      Some(root) => crate::manifest::lookup(store, root, path),
+      None => Ok(None),
+    }
+  };
+  let (was, ours, theirs) = (at(agreed)?, at(committed)?, at(theirs)?);
+  if ours == theirs || ours == was || theirs == was {
+    return Ok(false);
+  }
+  let file =
+    |e: &Option<Entry>| e.is_some_and(|e| !e.is_dir() && e.mode != crate::manifest::MODE_LINK && e.mode != crate::manifest::MODE_GITLINK);
+  let (Some(base), Some(mine), Some(other)) = (was, ours, theirs) else { return Ok(true) };
+  if !file(&was) || !file(&ours) || !file(&theirs) || (mine.mode != base.mode && other.mode != base.mode && mine.mode != other.mode) {
+    return Ok(true);
+  }
+  let mut content =
+    |id: &Id| -> Result<std::sync::Arc<Vec<u8>>> { store.get(id)?.ok_or_else(|| format!("the content {} is missing", hex(id))) };
+  let (base, mine, other) = (content(&base.id)?, content(&mine.id)?, content(&other.id)?);
+  if base.contains(&0) || mine.contains(&0) || other.contains(&0) {
+    return Ok(true);
+  }
+  let (_, clean) = crate::drivers::merge_file_marked(&ws.root, path, &base, &mine, &other)?;
+  Ok(!clean)
+}
+
 /// The length of the markers of each file an arrival noted it wrote with both versions, as it
 /// last wrote it.
 fn arrived_markers(ws: &Workspace) -> std::collections::HashMap<Vec<u8>, usize> {
@@ -3298,14 +3339,17 @@ fn taken_back_after_arrival(store: &mut Store, ws: &mut Workspace, author: &str,
       && was == lookup(store, agreed)?
       && !file_above(&ws.root, &path)
       && dir_on_disk_as(store, ws, committed, &path)?;
-    let own_since = was != lookup(store, agreed)? && clashed.contains(&path);
+    let own_since = was != lookup(store, agreed)? && clashed.contains(&path) && commits_clash(store, ws, &path, agreed, committed, now)?;
     if !dir_put_back && (own_since || new == was || was.is_some_and(|e| e.is_dir()) || file_above(&ws.root, &path)) {
       continue;
     }
     if dir_put_back && let Some(entry) = new {
       for (file, _) in crate::manifest::expand(store, committed, &[(path.clone(), None)])? {
         let at = ws.root.join(workspace::to_path(&file));
-        std::fs::remove_file(&at).map_err(|e| format!("{}: {e}", at.display()))?;
+        match std::fs::remove_file(&at) {
+          Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("{}: {e}", at.display())),
+          _ => {}
+        }
         changes.push((file, None));
       }
       let placed = workspace::place(store, &ws.root, &path, entry)?;
@@ -3313,7 +3357,8 @@ fn taken_back_after_arrival(store: &mut Store, ws: &mut Workspace, author: &str,
     } else {
       match new {
         Some(entry) if !entry.is_dir() => {
-          let Some(placed) = edit_taken_back(store, ws, &path, None, committed, clashed.contains(&path).then_some(agreed), new)? else {
+          let settles = clashed.contains(&path) && commits_clash(store, ws, &path, agreed, committed, now)?;
+          let Some(placed) = edit_taken_back(store, ws, &path, None, committed, settles.then_some(agreed), new)? else {
             continue;
           };
           changes.push((path.clone(), Some(placed.entry)));
@@ -4029,6 +4074,7 @@ fn untouched_since_cut(
     None => (tip_root, from),
   };
   let mut links_put_back: Vec<(Vec<u8>, Vec<u8>, Option<Entry>)> = Vec::new();
+  let mut dirs_undone: Vec<Vec<u8>> = Vec::new();
   'paths: for (path, written) in wrote {
     let written = written.map(|(mode, id)| Entry { mode, id });
     let mut pre = at(store, from, &path)?;
@@ -4063,6 +4109,7 @@ fn untouched_since_cut(
       if at(store, head_root, &path)? != pre {
         continue;
       }
+      dirs_undone.push(path.clone());
       out.insert(path, written);
       continue;
     }
@@ -4105,16 +4152,47 @@ fn untouched_since_cut(
       out.insert(path, written);
     }
   }
+  // A directory put back is the arrival undone there: what the note says it wrote there is
+  // forgotten, before anything is written again, and the arrival is as one that had not reached
+  // it (eighty-first round: the finish was itself cut short once it had removed the directory's
+  // files, and the next took the path, missing, for the writer's removal of the ref's file).
+  if !dirs_undone.is_empty() {
+    forget_arrived(ws, &dirs_undone)?;
+  }
   Ok(out)
 }
 
-/// Whether the directory at `path` on disk holds exactly the files `root` has under it, each as
-/// it has it: no file more, none fewer, nothing else.
+/// The arrival's note of what it wrote, without each of `paths` and what is under them; replaced
+/// whole.
+fn forget_arrived(ws: &Workspace, paths: &[Vec<u8>]) -> Result<()> {
+  let at = arrived_files(ws);
+  let Ok(text) = std::fs::read_to_string(&at) else { return Ok(()) };
+  let kept: String = text
+    .lines()
+    .filter(|line| {
+      let Some(path) = line.split(' ').next().and_then(unhex) else { return true };
+      !paths.iter().any(|gone| path == *gone || path.starts_with(gone) && path.get(gone.len()) == Some(&b'/'))
+    })
+    .map(|line| format!("{line}\n"))
+    .collect();
+  if kept.len() != text.len() {
+    crate::write_whole(&at, kept.as_bytes())?;
+  }
+  Ok(())
+}
+
+/// Whether the directory at `path` on disk holds only files `root` has under it, each as it has
+/// it: none more and nothing else, though any of them may be missing.
 fn dir_on_disk_as(store: &mut Store, ws: &Workspace, root: Option<Id>, path: &[u8]) -> Result<bool> {
   if workspace::link_on_the_way(&ws.root, path).is_some() {
     return Ok(false);
   }
   let files = crate::manifest::expand(store, root, &[(path.to_vec(), None)])?;
+  // A file of it missing is the writer's removal of a committed file, which nothing loses: part
+  // of the directory put back as committed is as much the sync undone as the whole (eighty-first
+  // round: the writer put back one of its files, the finish removed it and wrote nothing in its
+  // place, and the commit after took the ref's file off the ref).
+  let mut present = 0usize;
   for (file, _) in &files {
     let had = match root {
       Some(root) => crate::manifest::lookup(store, root, file)?,
@@ -4122,11 +4200,17 @@ fn dir_on_disk_as(store: &mut Store, ws: &Workspace, root: Option<Id>, path: &[u
     };
     let disk = match workspace::content_at(&ws.root, file) {
       Ok(Some((mode, bytes))) => Some(Entry { mode, id: crate::store::object_id(Kind::Blob, &bytes) }),
+      Ok(None)
+        if std::fs::symlink_metadata(ws.root.join(workspace::to_path(file))).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+      {
+        continue;
+      }
       _ => return Ok(false),
     };
     if disk != had {
       return Ok(false);
     }
+    present += 1;
   }
   // And nothing else under it: every entry on disk, directories apart, is one of those files.
   let mut count = 0usize;
@@ -4142,7 +4226,7 @@ fn dir_on_disk_as(store: &mut Store, ws: &Workspace, root: Option<Id>, path: &[u
       }
     }
   }
-  Ok(count == files.len())
+  Ok(count == present)
 }
 
 fn arrive_from(
@@ -5511,9 +5595,26 @@ fn arrive_from(
           )
         });
       }
+      // Put back exactly as the workspace had it before the sync, where the sync wrote a merge with
+      // no clash in it: the sync's write taken back, and it is written again, as a sync begun now
+      // would (eighty-first round: a clean merge put back as committed before the head moved was
+      // kept as the writer's change, and the next commit took the other writer's line off the ref,
+      // while the same put-back after the head moved let the merge in).
+      // Not a removal of the writer's that the try cut short put back as the ref has it: the head
+      // has the file still, and putting it back as it was takes the removal back.
+      let as_before = wrote.contains_key(&path)
+        && !matches!(outcome.get(&path), Some(Outcome::Both(..)))
+        && !wrote_markers.contains_key(&path)
+        && !removal_put_back.contains(&name(&path))
+        && on_disk.is_some_and(|had| !had.is_dir())
+        && disk.as_ref().is_ok_and(|disk| {
+          disk.as_ref().map(|(mode, bytes)| Entry { mode: *mode, id: crate::store::object_id(Kind::Blob, bytes) }) == on_disk
+        })
+        && wrote.get(&path).copied().flatten().map(|(mode, id)| Entry { mode, id }) != on_disk;
       // Written by the arrival before the kill: as it was written, it is done; written since, it is
       // the writer's, on top of what arrived. Never worked out or merged again.
       if wrote.contains_key(&path)
+        && !as_before
         && let Ok(disk) = &disk
       {
         // Taken in and back again by Git's own commands since, as the sync wrote it and as it

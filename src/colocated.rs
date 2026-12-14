@@ -640,7 +640,8 @@ fn put_back_undone(store: &mut Store, ws: &Workspace, was: Option<Id>, head: Id)
   // the writer settled it to its own side, and Git's cleaning would leave the same; either way the
   // writer's committed version, not the catching up undone (eightieth round: the writer's
   // committed line, settled as its own beside Git, was written over with the ref's, and published
-  // nowhere). A path merged with no clash was settled by nobody: as committed, it is undone.
+  // nowhere). A path merged with no clash was settled by nobody: as committed, it is undone; and
+  // so is one whose clash came only from an edit not committed, put back on top.
   let agreed = match workspace::Standing::kept(ws) {
     Some(standing) => Some(match standing.pushed {
       Some(id) => root_of(store, &id)?,
@@ -649,6 +650,12 @@ fn put_back_undone(store: &mut Store, ws: &Workspace, was: Option<Id>, head: Id)
     None => None,
   };
   let clashed = crate::remote::left_with_both(ws);
+  // Where the ref went, to judge whether the writer's commits clashed with it (an edit not
+  // committed put back on top can leave both versions where the commits merged clean).
+  let tip = match ws.base {
+    Some(base) => root_of(store, &base)?,
+    None => None,
+  };
   let mut put_back = Vec::new();
   for (path, entry) in crate::manifest::diff(store, from, to)? {
     let Some(new) = entry.filter(|e| !e.is_dir() && e.mode != crate::manifest::MODE_GITLINK) else { continue };
@@ -656,7 +663,11 @@ fn put_back_undone(store: &mut Store, ws: &Workspace, was: Option<Id>, head: Id)
       Some(from) => crate::manifest::lookup(store, from, &path)?.filter(|e| !e.is_dir()),
       None => None,
     };
-    if let Some(agreed) = agreed.filter(|_| clashed.contains(&path)) {
+    let settles = match agreed {
+      Some(agreed) if clashed.contains(&path) => crate::remote::commits_clash(store, ws, &path, agreed, from, tip)?,
+      _ => false,
+    };
+    if let Some(agreed) = agreed.filter(|_| settles) {
       let then = match agreed {
         Some(root) => crate::manifest::lookup(store, root, &path)?.filter(|e| !e.is_dir()),
         None => None,

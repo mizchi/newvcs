@@ -132,9 +132,11 @@ test("names deep in a directory set whole are held to the ref's spellings, as th
   };
   const link = { mode: 0o40000, id: id("D") };
   const file = { mode: 0o100644, id: id("f") };
-  // Linking reads one directory, whatever is below it.
+  // Linking reads nothing below it, however much is there (eighty-first round: its entries were
+  // spelled at once, and a thousand links to one wide directory filled the disk).
   spellChange(sql, "main", "d", link, true, entries);
-  assert.equal(read, 1);
+  assert.equal(read, 0);
+  assert.equal((sql.db.prepare("SELECT count(*) AS n FROM live WHERE ref = 'main'").get() as { n: number }).n, 1);
   for (const twin of ["d/X", "d/S/new", "d/s/R", "d/s/t/Q", "d/s/T/new", "d/s/t/q."]) {
     assert.throws(() => spellChange(sql, "main", twin, file, true, entries), /macOS and Windows take/, twin);
   }
