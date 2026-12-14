@@ -13902,6 +13902,44 @@ fn a_file_left_with_both_for_an_edit_then_put_back_as_committed_lets_the_clean_m
   }
 }
 
+/// Eighty-second round (states, B): g was a directory, both writers made it a file and changed
+/// the same lines, and a sync cut short once it had written g with both versions; the writer then
+/// made g a directory again. A file left with both versions cannot hold its removal, so the sync
+/// that finishes the cut refuses, and its advice has to be one that works while the sync is cut
+/// short (`nv git restore` is refused then). Followed, g put back as last committed is seen: the
+/// sync finishes, g has both versions, and the writer's directory moved aside stays.
+#[test]
+fn a_file_left_with_both_and_made_a_directory_while_cut_short_can_be_put_back() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  for (n, point) in ["arrive-written", "unsettled-noted"].into_iter().enumerate() {
+    let (_root, run) = two_writers(&format!("both-made-dir-{n}"));
+    assert_eq!(run("w1", "mkdir g && echo z > g/z && echo w > g/w && $NV commit . first >/dev/null && $NV push . >/dev/null").0, 0);
+    assert_eq!(
+      run(
+        "w2",
+        "$NV sync . >/dev/null && rm -r g && printf '1\\n2\\nA3\\n' > g && $NV commit . theirs >/dev/null && $NV push . >/dev/null"
+      )
+      .0,
+      0
+    );
+    let (_, refused) = run(
+      "w1",
+      &format!(
+        "rm -r g && printf '1\\n2\\nB3\\n' > g && $NV commit . mine >/dev/null; NV_DIE_AT={point} $NV sync . >/dev/null 2>&1; rm -f g; mkdir g && echo mine > g/z; $NV sync . 2>&1; $NV sync . 2>&1"
+      ),
+    );
+    assert!(refused.contains("nv git show HEAD:"), "{point}: the advice is not one that works while the sync is cut short: {refused}");
+    let (_, said) =
+      run("w1", "mv g g.mine && $NV git show HEAD:g > g 2>/dev/null; $NV sync . 2>&1; echo; cat g; cat g.mine/z; $NV status . 2>&1");
+    assert!(said.contains("<<<<<<<") && said.contains("A3") && said.contains("B3"), "{point}: g is not left with both versions: {said}");
+    assert!(said.contains("\nmine\n"), "{point}: the writer's directory moved aside is gone: {said}");
+    assert!(!said.contains("was cut short while"), "{point}: the sync is still cut short: {said}");
+  }
+}
+
 /// Eighty-first round, the same with what else a sync merges with no clash: the ref's mode merged
 /// with the writer's committed content, and the ref's line merged with an edit of the writer's
 /// not committed. Put back as the workspace had it before the sync, the merge is written again:

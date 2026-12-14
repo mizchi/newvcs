@@ -5152,10 +5152,57 @@ fn arrive_from(
   let removed_since: Vec<String> =
     unsettled.iter().filter(|path| unpublished.iter().any(|(other, now)| other == *path && file(now).is_none())).map(|p| name(p)).collect();
   if !removed_since.is_empty() {
+    // Finishing a sync cut short, the head is what the first run to finish it recorded of the
+    // writer's files, and a file put back since, as the refusal below says to, is not in it: it is
+    // recorded now, over the directory or the removal, and the arrival worked out again from
+    // there (eighty-second round: put back as advised, it went unseen, and every sync refused).
+    if trusting_disk && let Some(head) = ws.head {
+      let mut back: Vec<Change> = Vec::new();
+      for path in unsettled.iter().filter(|path| unpublished.iter().any(|(other, now)| other == *path && file(now).is_none())) {
+        if workspace::link_on_the_way(&ws.root, path).is_some() {
+          continue;
+        }
+        if let Ok(Some((mode, bytes))) = workspace::content_at(&ws.root, path)
+          && mode != crate::manifest::MODE_LINK
+        {
+          let had = at(store, head_root, path)?.filter(|e| !e.is_dir());
+          back.push((path.clone(), Some(Entry { mode, id: store.put(Kind::Blob, &bytes, had.map(|e| e.id))? })));
+        }
+      }
+      if !back.is_empty() {
+        // Put back as it was before the sync, not over what the sync wrote: the arrival writes it
+        // again, with both versions, as one begun now would, rather than taking it for the writer
+        // settling to its own side.
+        let notes = std::fs::read_to_string(arrived_files(ws)).unwrap_or_default();
+        let kept: String = notes
+          .lines()
+          .filter(|line| line.split(' ').next().and_then(unhex).is_none_or(|path| !back.iter().any(|(other, _)| *other == path)))
+          .map(|line| format!("{line}\n"))
+          .collect();
+        if kept.len() != notes.len() {
+          crate::write_whole(&arrived_files(ws), kept)?;
+        }
+        let id = workspace::carry(store, head, back.clone(), author)?;
+        store.durable()?;
+        ws.log("snapshot", &id)?;
+        ws.sync_log()?;
+        workspace::Standing::moved_head(ws, head, id)?;
+        ws.head = Some(id);
+        ws.save()?;
+        index_as_head(ws, &back)?;
+        return arrive_from(store, ws, url, Tip { id: tip, seq }, author, Resuming::AfterAKill, staging);
+      }
+    }
     let mut removed_since = removed_since;
     removed_since.sort();
+    // While a sync is cut short, `nv git restore` is refused: the way that works is named.
+    let way = if resuming {
+      "`nv git show HEAD:<path> > <path>`, once whatever stands there is moved aside, or `git restore <path>` beside Git; the sync that was cut short is finished by the next"
+    } else {
+      "`nv git restore <path>`, or `git restore <path>` beside Git"
+    };
     return Err(format!(
-      "removed here and not committed, where the commits on both sides changed the same lines: {}. Nothing was touched.\nA file left with both versions cannot hold its removal: put it back as last committed (`nv git restore <path>`, or `git restore <path>` beside Git), sync and settle it, then remove it again.",
+      "removed here and not committed, where the commits on both sides changed the same lines: {}. Nothing was touched.\nA file left with both versions cannot hold its removal: put it back as last committed ({way}), sync and settle it, then remove it again.",
       removed_since.join(", ")
     ));
   }

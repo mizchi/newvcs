@@ -10,8 +10,6 @@
   way to what the push changes, not every entry of each.
 - A ref started on a commit whose links its ref changed since spells the top of every link at
   once: 8.9 s for 20 links to 20,000 directories, every time a ref is started there.
-- After a kill that left `e/g` with both versions, a writer who made `e/g` a directory finds every
-  command refusing, and the advised `nv git restore e/g` is refused while the sync is cut short.
 - Beside Git, "cannot be merged as text" advises `nv git show origin/<ref>:<path>`, which there is
   Git's own remote's and may be older than the ref; following it word for word commits Git's old
   version. Name what the ref has in a way Git can read beside it.
