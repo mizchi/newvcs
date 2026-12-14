@@ -193,7 +193,8 @@
   whole). Nor is it only the tree: what the other ref changed below a path it moved since is
   replayed change by change, and a path's depth counts (eighty-third round: 7.5 s for a commit of
   3 files after 100,000 changes below a path made a file later; 17.7 s for 2,000 files at depth
-  100), and a start refused with 400 pays it again. A key that may write can start such refs one after another. The
+  100; eighty-sixth round: 7.15 s for a commit of 2 files after 40,000 paths were added, which
+  the commit never had), and a start refused with 400 pays it again. A key that may write can start such refs one after another. The
   server keeps no history of a ref's rows that would let it read a path
   at an older commit at once.
 - The store is one segment. Bytes cut from its end take the commits written

@@ -5381,6 +5381,10 @@ pub fn adopt(root: &Path) -> Result<String> {
 /// (eighty-fifth round: a directory of the writer's own by that name had nv's store written into
 /// it, and taking nv out took it away whole). nv's own, from an adoption cut short, is a directory
 /// with nothing in it yet or with nv's store in it.
+/// Names nv gives what it keeps in `.nv`, besides those beginning `index`, `workspace`, `git-`,
+/// `undo-` or a dot.
+const NV_NAMES: &[&str] = &["store", "lock", "oplog", "exclude.seen", "publishing.lock"];
+
 fn refuse_others_nv(root: &Path) -> Result<()> {
   let dir = root.join(".nv");
   let refuse = |what: String| -> Result<()> {
@@ -5389,6 +5393,16 @@ fn refuse_others_nv(root: &Path) -> Result<()> {
       dir.display()
     ))
   };
+  // A workspace of nv's own that Git was put beside: never adopted, as an adoption first of all
+  // has Git leave `.nv` out (eighty-sixth round: taken for an adoption cut short).
+  let excluded = std::fs::read_to_string(root.join(".git").join("info").join("exclude"))
+    .is_ok_and(|listed| listed.lines().any(|line| line.trim() == EXCLUDED));
+  if dir.join("workspace").exists() && !excluded {
+    return Err(format!(
+      "{} is an nv workspace of its own, with Git beside it, and was never adopted: nv adopts a Git repository nv is not in. Nothing was touched.\nKeep working in it with nv, or move its `.nv` elsewhere and `nv adopt` again.",
+      root.display()
+    ));
+  }
   let tracked = run_git(root, &["--literal-pathspecs", "ls-files", "--", ".nv"])?;
   if !tracked.is_empty() {
     let first = tracked.lines().next().unwrap_or_default();
@@ -5403,10 +5417,18 @@ fn refuse_others_nv(root: &Path) -> Result<()> {
         .flatten()
         .map(|entry| entry.file_name())
         .collect();
-      if names.is_empty() || names.iter().any(|n| n == "store") && dir.join("store").is_dir() {
+      // nv's: written after Git was told to leave `.nv` out, with a store of nv's in it, and
+      // nothing beside it of a name nv does not give (eighty-sixth round: a directory `store` of
+      // the writer's was enough).
+      let nvs = |name: &std::ffi::OsString| {
+        let name = name.to_string_lossy();
+        NV_NAMES.contains(&name.as_ref()) || ["index", "workspace", "git-", "undo-", "."].iter().any(|start| name.starts_with(start))
+      };
+      if names.is_empty() || excluded && dir.join("store").join("objects.seg").is_file() && names.iter().all(nvs) {
         Ok(())
       } else {
-        refuse(format!("is there with files of its own ({} among them), and is not nv's", names[0].to_string_lossy()))
+        let first = names.iter().find(|name| !nvs(name)).unwrap_or(&names[0]);
+        refuse(format!("is there with files of its own ({} among them), and is not nv's", first.to_string_lossy()))
       }
     }
   }
@@ -5426,16 +5448,31 @@ fn refuse_others_nv(root: &Path) -> Result<()> {
 /// is asked about.
 fn only_nv_holds(root: &Path) -> Result<Vec<(String, Id)>> {
   use sha1::{Digest, Sha1};
+  // Asking writes nothing: a refusal says nothing was touched (eighty-sixth round: the roots it
+  // worked out were appended to the store).
+  crate::store::only_looking();
   let ws = Workspace::open(root)?;
   let mut store = Store::open(&ws.store)?;
   // What the workspace recorded of its own files; what a sync, a landing or a push brought is the ref's.
   let own = |what: &str| matches!(what, "snapshot" | "restore" | "unstaged" | "commit" | "set-aside") || what.starts_with("mark:");
-  let states: Vec<Id> = ws
+  let mut states: Vec<Id> = ws
     .operations()
     .into_iter()
     .filter(|(_, what, _)| own(what))
     .filter_map(|(_, _, id)| crate::unhex(&id).and_then(|bytes| Id::try_from(bytes.as_slice()).ok()))
     .collect();
+  // And every commit in the store that Git has no id for and this workspace did not record: one
+  // another workspace made, standing on this store from where its list does not say (forked,
+  // moved, copied, or removed: nv cannot tell which). Eighty-sixth round: what those committed
+  // went with the store.
+  let mapped: std::collections::HashSet<Id> = store.with_git_ids().into_iter().map(|(id, _)| id).collect();
+  let known: std::collections::HashSet<Id> =
+    ws.operations().into_iter().filter_map(|(_, _, id)| crate::unhex(&id).and_then(|bytes| Id::try_from(bytes.as_slice()).ok())).collect();
+  for id in store.ids() {
+    if !mapped.contains(&id) && !known.contains(&id) && store.kind_of(&id)? == Some(crate::store::Kind::Commit) {
+      states.push(id);
+    }
+  }
   // Each path, each version of it recorded, and the newest state that recorded it.
   let mut recorded: std::collections::BTreeMap<Vec<u8>, Vec<(Id, Id)>> = Default::default();
   let mut seen: std::collections::HashSet<Id> = Default::default();
@@ -5557,8 +5594,16 @@ fn only_nv_holds(root: &Path) -> Result<Vec<(String, Id)>> {
 
 /// Run Git with `input` on its standard input, and give back what it wrote: through files of nv's
 /// own, so that neither side waits on a pipe the other has not read.
+static GIT_ASKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn ask_git(root: &Path, args: &[&str], input: &[u8], what: &str) -> Result<Vec<u8>> {
-  let (ask, answer) = (meta(root, "undo-ask"), meta(root, "undo-answer"));
+  // Outside the workspace: an undo that is refused leaves `.nv` as it found it, times and all
+  // (eighty-sixth round).
+  let _ = root;
+  let n = GIT_ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+  let here = std::env::temp_dir();
+  let (ask, answer) =
+    (here.join(format!("nv-undo-ask-{}-{n}", std::process::id())), here.join(format!("nv-undo-answer-{}-{n}", std::process::id())));
   std::fs::write(&ask, input).map_err(|e| e.to_string())?;
   let stdin = std::fs::File::open(&ask).map_err(|e| e.to_string())?;
   let stdout = std::fs::File::create(&answer).map_err(|e| e.to_string())?;
@@ -5683,8 +5728,16 @@ pub fn unadopt(root: &Path, drop_held: bool) -> Result<String> {
     if only.len() > shown {
       named.push(format!("and {} more", only.len() - shown));
     }
+    // A state no command here recorded was made by another workspace on this store.
+    let mine: std::collections::HashSet<String> = ws.operations().into_iter().map(|(_, _, id)| id).collect();
+    let others = match only.iter().any(|(_, state)| !mine.contains(&hex(state))) {
+      true => {
+        " Some of these states were made by another workspace on this store, one nv has no note of (forked, moved or copied from one made on it, or removed): if it is still somewhere, it loses them with the store."
+      }
+      false => "",
+    };
     Err(format!(
-      "nv holds the only copy of what it recorded of these files, which neither the files here nor anything Git keeps have: {}. Nothing was touched.\n`nv checkout .nv/store <state> <new dir>` writes a state out in a directory outside this one, to take from it what is wanted (remove that directory after, or nv stays: it stands on this store); `nv adopt <dir> --undo --drop` takes nv out all the same, and they go with it.",
+      "nv holds the only copy of what it recorded of these files, which neither the files here nor anything Git keeps have: {}. Nothing was touched.{others}\n`nv checkout .nv/store <state> <new dir>` writes a state out in a directory outside this one, to take from it what is wanted (remove that directory after, or nv stays: it stands on this store); `nv adopt <dir> --undo --drop` takes nv out all the same, and they go with it.",
       named.join(", ")
     ))
   };

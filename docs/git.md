@@ -679,7 +679,7 @@ An undo also refuses, `--drop` or not, and touches nothing:
   `nv checkout .nv/store <state> <dir>`, as the refusal above advises, or by
   `nv fork`): the undo names it, and goes ahead once it is removed. A
   workspace made by a build older than this one is not on the list the
-  store keeps, and is not found;
+  store keeps, and is not found by it;
 - while a command of nv's was cut short in the middle of writing files (a
   restore, a sync): the next command of nv's finishes it, and the undo
   then goes ahead. A commit cut short with nv's `index.lock` left behind is
@@ -688,9 +688,20 @@ An undo also refuses, `--drop` or not, and touches nothing:
   be moved into it in one rename; the refusal says how to take nv out by
   hand.
 
+Nor does the list follow a workspace that was moved or copied. So the
+undo also asks about every commit in the store that Git has no id for
+and that the workspace here did not record: one another workspace made.
+What such a commit holds that neither Git nor the files here have is
+named as what only nv holds is, and the refusal says another workspace
+made it; `--drop` takes it with the store. A workspace removed as
+advised leaves its commits in the store, and nv cannot tell it from one
+moved: after removing one that had committed, `--drop` is the way out.
+A refused undo writes nothing, in `.nv` or elsewhere in the directory.
+
 `nv adopt` refuses a directory that already has a `.nv` of its own, one
-Git tracks or has staged, or one with files and no store of nv's in it:
-taking nv out removes that directory whole.
+Git tracks or has staged, one with names nv does not give or with no
+store of nv's in it, and a workspace of nv's own that Git was put beside
+and that was never adopted: taking nv out removes that directory whole.
 
 `.nv/` holds an empty Git repository of its own (`.nv/.git`: a `HEAD`, no
 commit), made by `nv adopt` and, for a directory adopted before nv did

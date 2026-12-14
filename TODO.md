@@ -31,8 +31,12 @@
   tree has 3 files); 5.7 s for one file changed 64,000 times before; 17.7 s for 2,000 files at
   depth 100 edited after. Another repository's reads wait as long, and a start refused with 400
   pays it all again (local dev server, server adversary's `repro-68.py`, `repro-69.py`,
-  `repro-71.py`, `p83/rh1.py`, `p83/rh8.py`). Replay the last change of each path only, and bound
-  the depth term, or refuse a start that would cost more than a push may.
+  `repro-71.py`, `p83/rh1.py`, `p83/rh8.py`). Eighty-sixth round: every path added after the
+  commit is taken back one by one as well, though the commit never had it: 7.15 s for a commit of
+  2 files after 40,000 were added, 12–13 s after 80,000 (`repro-74.py`, `p86/st2.py`). Replay the
+  last change of each path only, take back a directory new since in one step, and bound the depth
+  term, or build the ref from the commit's tree where that is smaller, or refuse a start that
+  would cost more than a push may.
 - After a push not heard back from and a reset below part of it, `nv pending` lists the commits
   the ref has as not pushed, until the sync that the refused push names.
 - Beside Git, `nv restore <dir> ~1` after a sync that put a commit made with Git on the ref's goes

@@ -11294,6 +11294,12 @@ pub fn fork_checked(from: &Path, to: &Path, check: &dyn Fn(&Workspace) -> Result
         return Err(format!("{} already exists", to.display()));
       }
       std::fs::rename(beside.join("files"), to).map_err(|e| format!("cannot put the fork at {}: {e}", to.display()))
+    })
+    // A fork of a workspace that stands on another's store stands on it too (eighty-sixth round:
+    // not on the store's list, it was not found when nv was taken out of the directory it is in).
+    .and_then(|()| match Workspace::open(to).ok().and_then(|ws| std::fs::canonicalize(ws.store).ok()) {
+      Some(store) => note_standing(&store, to),
+      None => Ok(()),
     });
   clear(&beside);
   made

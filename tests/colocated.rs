@@ -266,12 +266,92 @@ fn taking_nv_out_keeps_a_store_another_workspace_stands_on() {
   assert!(!out.status.success() && text(&out).contains("rescued"), "{}", text(&out));
   std::fs::remove_dir_all(&two).unwrap();
   std::fs::remove_dir_all(dir.join("rescued")).unwrap();
-  ok(&dir, "$NV adopt . --undo");
+  // What two committed is still only in the store: nv cannot tell a workspace removed from one
+  // moved, and says so; `--drop` is the writer's word that it was removed.
+  let out = sh(&dir, "$NV adopt . --undo");
+  assert!(!out.status.success() && text(&out).contains("a.txt"), "{}", text(&out));
+  ok(&dir, "$NV adopt . --undo --drop");
   assert!(!dir.join(".nv").exists());
   // An option said twice is a command given wrongly.
   let again = adopted("undo-twice");
   assert!(!sh(&again, "$NV adopt . --undo --drop --drop").status.success());
   assert!(again.join(".nv").exists());
+}
+
+/// Eighty-sixth round: the store's list has the workspaces `nv checkout` made on it, at the paths
+/// they were made at. A fork of one, one moved or one copied stood on the store all the same, and
+/// the undo took what it had committed with the store. A fork is on the list now; and what any
+/// state in the store holds that Git does not is asked about, whoever made it.
+#[test]
+fn taking_nv_out_finds_what_a_forked_moved_or_copied_workspace_made() {
+  for how in ["fork", "moved", "copy"] {
+    let dir = adopted(&format!("undo-standing-{how}"));
+    let two = dir.with_file_name(format!("colocated-undo-standing-{how}-two"));
+    let three = dir.with_file_name(format!("colocated-undo-standing-{how}-three"));
+    let _ = std::fs::remove_dir_all(&two);
+    let _ = std::fs::remove_dir_all(&three);
+    let head = ok(&dir, "awk '/^head/{print $2}' .nv/workspace");
+    ok(&dir, &format!("$NV checkout .nv/store {head} {} >/dev/null", two.display()));
+    match how {
+      "fork" => {
+        ok(&dir, &format!("$NV fork {} {} >/dev/null", two.display(), three.display()));
+        // The fork is on the list: named, `--drop` or not.
+        ok(&three, "echo MADE >> a.txt && $NV commit . made >/dev/null");
+        let named = three.canonicalize().unwrap().display().to_string();
+        let out = sh(&dir, "$NV adopt . --undo --drop");
+        assert!(!out.status.success() && text(&out).contains(&named), "{how}: {}", text(&out));
+        std::fs::remove_dir_all(two.join(".nv")).unwrap();
+        // Moved where the list cannot follow it.
+        std::fs::rename(&three, two.with_extension("moved")).unwrap();
+      }
+      "moved" => {
+        ok(&two, "echo MADE >> a.txt && $NV commit . made >/dev/null");
+        std::fs::rename(&two, &three).unwrap();
+      }
+      _ => {
+        ok(&dir, &format!("cp -a {} {}", two.display(), three.display()));
+        std::fs::remove_dir_all(two.join(".nv")).unwrap();
+        ok(&three, "echo MADE >> a.txt && $NV commit . made >/dev/null");
+      }
+    }
+    let out = sh(&dir, "$NV adopt . --undo");
+    assert!(!out.status.success() && text(&out).contains("a.txt"), "{how}: {}", text(&out));
+    assert!(dir.join(".nv").join("store").is_dir(), "{how}");
+    let _ = std::fs::remove_dir_all(&two);
+    let _ = std::fs::remove_dir_all(&three);
+    let _ = std::fs::remove_dir_all(two.with_extension("moved"));
+  }
+}
+
+/// Eighty-sixth round: adopt took a `.nv` of the writer's own that had a directory `store` in
+/// it, and a directory that was an nv workspace of its own (an `nv clone` with Git put beside it)
+/// for an adoption cut short; and an undo refused for what only nv holds wrote to the store it
+/// said it had not touched.
+#[test]
+fn adopt_takes_only_what_an_adoption_of_its_own_left() {
+  let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("colocated-dotnv-store");
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  ok(&dir, "git init -q -b main . && echo n > n && git add n && git commit -qm init");
+  ok(&dir, "mkdir -p .nv/store && echo MINE > .nv/notes.txt && echo db > .nv/store/mine.db");
+  let out = sh(&dir, "$NV adopt .");
+  assert!(!out.status.success() && text(&out).contains("Nothing was touched"), "{}", text(&out));
+  assert_eq!(ok(&dir, "cat .nv/notes.txt"), "MINE");
+  // A workspace of nv's own, never adopted, with Git put beside it.
+  let ws = Path::new(env!("CARGO_TARGET_TMPDIR")).join("colocated-own-ws");
+  let _ = std::fs::remove_dir_all(&ws);
+  std::fs::create_dir_all(&ws).unwrap();
+  ok(&ws, "$NV git init -q -b main . && echo a > a && $NV git add -A && $NV git commit -q -m NVONLY");
+  ok(&ws, "echo .nv/ > .gitignore && git init -q -b main . && git add -A && git commit -qm g");
+  let out = sh(&ws, "$NV adopt .");
+  assert!(!out.status.success() && text(&out).contains("Nothing was touched"), "{}", text(&out));
+  assert!(!ok(&ws, "cat .git/info/exclude 2>/dev/null || true").lines().any(|l| l.trim() == ".nv/"));
+  // A refused undo leaves the store byte for byte.
+  let held = adopted("undo-refused-looks");
+  ok(&held, "echo ONLY >> a.txt && $NV snapshot . >/dev/null && git checkout -q -- a.txt");
+  let before = ok(&held, "cat .nv/store/* | cksum");
+  assert!(!sh(&held, "$NV adopt . --undo").status.success());
+  assert_eq!(ok(&held, "cat .nv/store/* | cksum"), before);
 }
 
 /// Eighty-fifth round: a directory `.nv` of the writer's own, tracked by Git or not, was taken for

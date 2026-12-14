@@ -1282,7 +1282,10 @@ What the fifteenth round's server reviewer asked to have written down:
   cost their depth (eighty-third round, `cf dev`: 7.5 s where 100,000 changes below `A` came
   before the commit and `A` was made a file after it, the commit's tree being 3 files; 5.7 s
   for one file changed 64,000 times before it; 17.7 s for 2,000 files at depth 100 edited after
-  it; a start refused with 400 pays it again). This is in "Not done". A ref is not started on a
+  it; a start refused with 400 pays it again). Every path the ref came to have after the commit
+  is taken back one by one too, though the commit never had it (eighty-sixth round, `cf dev`:
+  7.15 s for a commit of 2 files after one commit added 40,000, 12–13 s after 80,000, where a
+  start on the tip took 0.47 s). This is in "Not done". A ref is not started on a
   commit the repository was not given: that push is refused as
   `unknown-base` (409), as a push to a ref that never was at its base is,
   and the client gives the ref the history it stands on first (below).
