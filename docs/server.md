@@ -1261,7 +1261,12 @@ What the fifteenth round's server reviewer asked to have written down:
   ref the commit is on held at that commit are copied to the new ref, as
   they were there and then (a path the other ref changed since is spelled
   again from what it was at that commit, through every ref it was started
-  on in turn). That is the one push whose cost is the tree's and not the
+  on in turn: what the change that last set it or a directory above it
+  left there, then every change below it after that one, in order, and a
+  file above it that a change below made a directory since; eighty-second
+  round: a directory made a file after that commit was spelled as the
+  link that set it, or as nothing, and the new ref took `L/d/Z` beside
+  the commit's `L/d/z`). That is the one push whose cost is the tree's and not the
   push's: starting a ref on a commit of 100,000 paths takes 0.26 s on
   node and 0.7 to 4.7 s on `cf dev` (a 4-core Linux VM shared with other
   servers; the next push to it is 1 ms on node), and the ref keeps rows

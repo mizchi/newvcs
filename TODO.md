@@ -1,5 +1,37 @@
 # TODO
 
+## From the eighty-second round
+
+- Links spelled lazily (eighty-first round) are spelled all at once by the push that reaches below
+  them: N links to one directory of 20,000 entries, then one file below each, cost 3.5 to 10.7 s
+  for N = 20 to 60, and as long for every other repository; refused (a case twin at its end) it
+  costs the same and stores nothing; setting the links again drops the spellings, and the cost
+  comes back. A promotion of such a candidate pays it again. Spell only the directories on the
+  way to what the push changes, not every entry of each.
+- A ref started on a commit whose links its ref changed since spells the top of every link at
+  once: 8.9 s for 20 links to 20,000 directories, every time a ref is started there.
+- After a kill that left `e/g` with both versions, a writer who made `e/g` a directory finds every
+  command refusing, and the advised `nv git restore e/g` is refused while the sync is cut short.
+- Beside Git, "cannot be merged as text" advises `nv git show origin/<ref>:<path>`, which there is
+  Git's own remote's and may be older than the ref; following it word for word commits Git's old
+  version. Name what the ref has in a way Git can read beside it.
+- Beside Git, a file with markers taken by `git stash` across a sync or a push and given back by
+  `git stash pop` is called settled, and the advice commits the markers.
+- The folded message puts the `Settled:` trailer mid-body when a commit follows the settling.
+- With a watcher running, a file the sync kept as the writer's goes unsaid.
+- A pushed commit under another writer's commit on the same file, taken back with a reset below
+  both, stays on the ref, and nothing says so: the commits made again are merged on the old
+  common point, where the file is the other writer's too.
+- After a hop to a new ref and a commit made again there, `nv push` to the first ref names `nv
+  sync`, and `nv sync` refuses and names `nv remote … <new ref>`; the second way works.
+- A push of history ahead of a new ref, cut short once part of it landed, followed by a reset
+  below what landed: the next push catches up to what landed and says only that, undoing the
+  reset (nothing is lost; at `push-unheard` the same is refused and named).
+- `nv restore <dir> pushed` and `nv pending` in a clone pointed at a new ref say the workspace
+  "was not made at a commit", and do not name a push not heard back from.
+- A push of a merge is refused naming `--flatten` first, which is then refused because the ref
+  moved; only the sync says to undo the merge.
+
 ## From the eightieth round
 
 - `server/test/worker.test.ts`, "an answer to since is made as it is read, from pages of a

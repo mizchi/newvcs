@@ -528,6 +528,8 @@ pub fn locked(root: &Path) -> Result<()> {
 /// are not touched; nv wrote them as it caught up.
 fn mirror(store: &mut Store, ws: &Workspace, was: Option<Id>) -> Result<Vec<String>> {
   let Some(head) = ws.base else { return Ok(Vec::new()) };
+  // nv stands where it went and Git is where it was: what nv wrote shows to Git as changes.
+  crate::limits::die_at("mirror-begun");
   // Nor while it holds work no HEAD of its names: a squash merge, a conflict its index holds
   // unsettled (seventy-fifth round: a `merge --squash` stopped in a restore's window had its
   // conflicts reset away, and the commit that ended it did not have what it brought).
@@ -657,7 +659,42 @@ fn put_back_undone(store: &mut Store, ws: &Workspace, was: Option<Id>, head: Id)
     None => None,
   };
   let mut put_back = Vec::new();
-  for (path, entry) in crate::manifest::diff(store, from, to)? {
+  let changes = crate::manifest::diff(store, from, to)?;
+  // Removals first, so that a directory they empty is gone before what the ref has in its place
+  // is written. A file the ref removed, back as Git's HEAD has it, is the catching up undone as
+  // much as a file the ref changed (eighty-second round: a file or a directory the ref removed, a
+  // directory it made a file or a link, a file it made a directory, each put back by Git's
+  // cleaning in the window before Git was brought along, stood as the writer's, and the commit
+  // after took the other writer's change off the ref).
+  for (path, entry) in &changes {
+    if entry.is_some() || workspace::link_on_the_way(&ws.root, path).is_some() {
+      continue;
+    }
+    let Some(old) = (match from {
+      Some(from) => crate::manifest::lookup(store, from, path)?.filter(|e| !e.is_dir() && e.mode != crate::manifest::MODE_GITLINK),
+      None => None,
+    }) else {
+      continue;
+    };
+    if let Some(agreed) = agreed
+      && clashed.contains(path)
+      && crate::remote::commits_clash(store, ws, path, agreed, from, tip)?
+    {
+      let then = match agreed {
+        Some(root) => crate::manifest::lookup(store, root, path)?.filter(|e| !e.is_dir()),
+        None => None,
+      };
+      if then != Some(old) {
+        continue;
+      }
+    }
+    let as_it_was = matches!(workspace::content_at(&ws.root, path), Ok(Some((mode, bytes)))
+      if mode == old.mode && crate::store::object_id(crate::store::Kind::Blob, &bytes) == old.id);
+    if as_it_was && workspace::unplace(&ws.root, path) {
+      put_back.push(String::from_utf8_lossy(path).into_owned());
+    }
+  }
+  for (path, entry) in changes {
     let Some(new) = entry.filter(|e| !e.is_dir() && e.mode != crate::manifest::MODE_GITLINK) else { continue };
     let old = match from {
       Some(from) => crate::manifest::lookup(store, from, &path)?.filter(|e| !e.is_dir()),

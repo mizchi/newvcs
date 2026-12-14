@@ -8193,3 +8193,52 @@ a random tester and an oracle of its own, and the server given its address and n
   (`docs/server.md`).
 
 Work was lost five times, and the eighty-first round is not counted as clean.
+
+## The eighty-second round
+
+Four reviewers on faf9981, in the safe range: beside Git, many writers and snapshots each with
+a random tester and an oracle of its own, and the server given its address and nothing else.
+
+- **Snapshots, restores and kills**, against a model of what each state should hold:
+  - **Work lost.** A sync killed after the head was saved and before Git was brought along,
+    then Git's own cleaning (`git checkout -- L`, `git reset --hard`, `git restore`), which put
+    back as committed what the ref had removed or made another kind: the next sync took that
+    for the writer's, and the push took the ref's change off. Bringing Git along now takes such
+    a put-back for the sync undone, removals and kinds as well as files
+    (`git_cleaning_before_git_is_brought_along_lets_the_refs_removals_and_kinds_in`).
+  - After a kill that left a file with both versions, a writer who made it a directory finds
+    every command refusing, and the advised `nv git restore` refused too (`TODO.md`).
+- **Beside Git**, against real Git in a twin directory:
+  - **Work lost**, without Git too: a file whose commits merged cleanly with the ref's, left
+    with both versions by an edit not committed on top of them, then put back as committed
+    after a sync cut short: taken for the writer settling to its own side, and the push took
+    the other writer's line off. The eighty-first round's fix covered Git's cleaning and a cut
+    once the workspace had moved; the finish of a cut before that settles a file put back as
+    committed only where the writer's commits clash with the ref
+    (`a_file_left_with_both_for_an_edit_then_put_back_as_committed_lets_the_clean_merge_in`).
+  - The advice for a file that cannot be merged as text names Git's `origin/<ref>`, which
+    beside Git is Git's own remote's and may be older; a file Git's `stash` took and gave back
+    with its markers is called settled; the `Settled:` trailer lands mid-message when a commit
+    follows; a kept file goes unsaid when a watcher runs (`TODO.md`).
+- **Many writers**, against a model of the ref:
+  - Two pushed commits taken back with a reset and the first made again as it was: taken for
+    the pushed one landed, and the second was written back unsaid; made again after another
+    commit, the second went off the ref unnamed. Past commits found landed by what they change,
+    a pushed commit the workspace no longer has is taken back all the same, and every file the
+    commits made again leave other than it was pushed is named
+    (`commits_made_again_after_a_reset_take_back_what_they_leave_out_and_say_so`).
+  - A pushed commit under another writer's on the same file, reset away, stays on the ref
+    unsaid; a push and a sync each name the other's way out after a hop to a new ref; a push
+    cut short while sending history ahead, then a reset below what landed, is undone by the
+    next push unsaid (`TODO.md`).
+- **The server, given its address and nothing else**:
+  - A ref started on a commit, where the ref it came from later changed a directory as one path
+    (made it a file, removed it, or linked it again), held what was below the directory as the
+    change that set it left it, or nothing: it took `L/d/Z` beside the commit's `L/d/z`, and
+    `nv clone` of it wrote both. Nor did it hold a file a change below it made a directory
+    since. A random tester of refs started on any commit found 2 to 16 such answers a seed; it
+    finds none now (`server/test/refs.test.ts`, `docs/server.md`).
+  - Links not yet spelled are spelled when a push reaches below them, all at once; and a ref
+    started on a commit whose links its ref changed since spells all of them (`TODO.md`).
+
+Work was lost twice, and the eighty-second round is not counted as clean.

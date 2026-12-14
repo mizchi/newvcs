@@ -11098,6 +11098,47 @@ fn what_a_pushed_commit_made_again_takes_back_is_taken_back_and_said() {
   assert_eq!(run("w2", "$NV sync . >/dev/null && ls && cat a.txt b.txt").1, "a.txt\nb.txt\n1\n2\n3\n4\n5\n6\ny\n");
 }
 
+/// Eighty-second round: two pushed commits taken back with a reset, and the first of them made
+/// again as it was, before or after another commit. Made again first, the copy was taken for the
+/// pushed commit landed, and what the second had changed was written back unsaid, though the
+/// reset had taken it back; made again after another, the second was taken back off the ref, and
+/// nothing named it. Either way it is taken back, and the file is named.
+#[test]
+fn commits_made_again_after_a_reset_take_back_what_they_leave_out_and_say_so() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let again = [
+    ("same", "perl -pi -e 's/^2$/X1/' a.txt && $NV commit . 'X1 again' >/dev/null && echo y > c.txt && $NV commit . Y1 >/dev/null"),
+    (
+      "three",
+      "echo y > c.txt && $NV commit . Y1 >/dev/null && echo z >> c.txt && $NV commit . Y2 >/dev/null && perl -pi -e 's/^2$/X1/' a.txt && $NV commit . 'X1 again' >/dev/null",
+    ),
+  ];
+  for (what, made) in again {
+    let (_root, run) = two_writers(&format!("remade-after-reset-{what}"));
+    assert_eq!(
+      run(
+        "w1",
+        "perl -pi -e 's/^2$/X1/' a.txt && $NV commit . X1 >/dev/null && perl -pi -e 's/^5$/X2/' a.txt && $NV commit . X2 >/dev/null && $NV push . >/dev/null && $NV git reset -q --hard HEAD~2"
+      )
+      .0,
+      0
+    );
+    assert_eq!(run("w1", made).0, 0);
+    let (_, said) = run("w1", "$NV push . 2>&1; $NV sync . 2>&1");
+    assert!(said.contains("taken back on the ref") && said.contains("a.txt"), "{what}: {said}");
+    let (code, pushed) = run("w1", "$NV push . 2>&1");
+    assert_eq!(code, 0, "{what}: {pushed}");
+    assert_eq!(
+      run("w2", "$NV sync . >/dev/null && cat a.txt c.txt").1.lines().filter(|l| l.starts_with('X')).collect::<Vec<_>>(),
+      ["X1"],
+      "{what}: {said}"
+    );
+  }
+}
+
 /// In a view, `origin/<ref>` after a fetch is a name Git's commands take: `nv git log` fetches
 /// what Git's ids of the fetched commits need, as it does for the workspace's own (thirty-third
 /// round: `nv git log origin/main` died with "blob … is not in the store", exit 128).
@@ -13831,6 +13872,36 @@ fn a_clean_merge_put_back_as_committed_after_a_cut_sync_is_written_again() {
   }
 }
 
+/// Eighty-second round: the writer committed a change to one line of m and edited another, not
+/// committed, which the ref changed too. The commits merge with the ref's with no clash; the edit
+/// on top of them does not, and the sync, cut short, left m with both versions. The writer put m
+/// back as committed: that takes the edit back, and the clean merge of the commits is written
+/// again. Taken for the writer settling to its own side, the push took the other writer's line
+/// off the ref, though the writer's commits never clashed with it.
+#[test]
+fn a_file_left_with_both_for_an_edit_then_put_back_as_committed_lets_the_clean_merge_in() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  for (n, point) in ["arrive-written", "unsettled-noted", "arrive-standing"].into_iter().enumerate() {
+    let (_root, run) = two_writers(&format!("both-for-edit-{n}"));
+    assert_eq!(run("w1", "printf '1\\n2\\n3\\n' > m && $NV commit . first >/dev/null && $NV push . >/dev/null").0, 0);
+    assert_eq!(
+      run("w2", "$NV sync . >/dev/null && printf '1\\n2\\nA3\\n' > m && $NV commit . theirs >/dev/null && $NV push . >/dev/null").0,
+      0
+    );
+    let (_, said) = run(
+      "w1",
+      &format!(
+        "printf 'B1\\n2\\n3\\n' > m && $NV commit . mine >/dev/null && printf 'B1\\n2\\nU3\\n' > m; NV_DIE_AT={point} $NV sync . >/dev/null 2>&1; printf 'B1\\n2\\n3\\n' > m; $NV sync . 2>&1; cat m; $NV commit . after 2>&1; $NV push . 2>&1"
+      ),
+    );
+    let (_, now) = run("w2", "$NV sync . >/dev/null 2>&1; cat m");
+    assert_eq!(now, "B1\n2\nA3\n", "{point}: the other writer's line is not on the ref: {said}");
+  }
+}
+
 /// Eighty-first round, the same with what else a sync merges with no clash: the ref's mode merged
 /// with the writer's committed content, and the ref's line merged with an edit of the writer's
 /// not committed. Put back as the workspace had it before the sync, the merge is written again:
@@ -14057,4 +14128,51 @@ fn the_way_out_of_an_empty_commit_keeps_every_message() {
   ann.sync().unwrap();
   assert_eq!(ann.read("m").as_deref(), Some("B1\nA1\n2\n3\n"), "{said}");
   assert_eq!(ann.read("e").as_deref(), Some("eK\n"), "{said}");
+}
+
+/// Eighty-second round, beside Git: a sync killed once nv stood where it went and before Git was
+/// brought along, so that Git showed what it wrote as changes, and Git's own cleaning (`git
+/// checkout --`, `git restore`, `git reset --hard`) put them back. Where the ref had changed a
+/// file's content that was the sync undone, and the ref's was written; where it removed a file or
+/// a directory, made a directory a file or a file a directory, what Git put back stood as the
+/// writer's, and the commit after took the other writer's change off the ref.
+#[test]
+fn git_cleaning_before_git_is_brought_along_lets_the_refs_removals_and_kinds_in() {
+  let cases: [(&str, &str, &str, Option<&str>); 4] = [
+    ("printf 'l1\\n' > L", "rm L", "git checkout -q -- L", None),
+    ("mkdir L && echo x1 > L/x && echo y1 > L/y", "rm -r L && echo theirs > L", "git reset -q --hard", Some("theirs\n")),
+    ("printf 'l1\\n' > L", "rm L && mkdir L && echo t > L/t", "git checkout -q -- L", None),
+    ("mkdir L && echo x1 > L/x && echo y1 > L/y", "rm -r L", "git restore L", None),
+  ];
+  for (n, (start, theirs, clean, want)) in cases.into_iter().enumerate() {
+    let Some((root, url)) = shared_file(&format!("git-clean-kinds-{n}")) else { return };
+    let mut ann = Peer::new(&root, "ann", &[], &url);
+    assert_eq!(script(&ann.dir, start).0, 0);
+    ann.commit("start");
+    ann.push().unwrap();
+    let (code, said) = script(
+      &root,
+      &format!(
+        "git clone -q repo c && cd c && git config user.name c && git config user.email c@example.com && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null"
+      ),
+    );
+    assert_eq!(code, 0, "{said}");
+    assert_eq!(script(&ann.dir, theirs).0, 0);
+    ann.commit("theirs");
+    ann.push().unwrap();
+    let (_, said) = script(
+      &root.join("c"),
+      &format!(
+        "echo mine > c && git add c && git commit -qm mine; NV_DIE_AT=mirror-begun $NV sync . >/dev/null 2>&1; git status --short; {clean}; $NV sync . 2>&1; $NV commit . after 2>&1; $NV push . 2>&1"
+      ),
+    );
+    ann.sync().unwrap();
+    let (_, now) = script(&ann.dir, "if [ -d L ]; then find L | sort; elif [ -e L ]; then cat L; else echo gone; fi");
+    let want = match (want, theirs.contains("mkdir")) {
+      (Some(text), _) => text.to_string(),
+      (None, true) => "L\nL/t\n".to_string(),
+      (None, false) => "gone\n".to_string(),
+    };
+    assert_eq!(now, want, "{theirs}, {clean}: the other writer's L is not on the ref: {said}");
+  }
 }

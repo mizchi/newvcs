@@ -1060,25 +1060,99 @@ export class Repo extends DurableObject<Env> {
         unspell(raw, ref, path, true);
         this.dropDirs(ref, path);
       }
-      // Then each as it was: its name and the directories on its way, and, for a directory set
-      // whole, its entries, those that are directories to be spelled in their turn.
-      const spelled = (name: string) => sql.exec("INSERT OR IGNORE INTO live (ref, folded, path) VALUES (?, ?, ?)", ref, folded(name), name);
+      // Then each as it was, once for a path and all below it: what the change that last set it or
+      // a directory above it left there, and every change below it after that one, in order.
+      let above: string | null = null;
+      for (const path of [...moved].sort((a, b) => (a.replaceAll("/", "\0") < b.replaceAll("/", "\0") ? -1 : 1))) {
+        if (above !== null && path.startsWith(`${above}/`)) continue;
+        above = path;
+        if (!this.spellAt(ref, from, path, origin.seq)) known = false;
+      }
+      // And a file above one of them that a change below it made a directory since: it went with
+      // what was below it, and is put back as it was (eighty-second round: `a`, made a directory by
+      // a change to `a/D`, was forgotten, and the new ref took `A` beside it).
+      const looked = new Set<string>();
       for (const path of moved) {
-        const was = this.entryOf(from, path, origin.seq);
-        if (was === undefined) known = false;
-        if (!was) continue;
         const parts = path.split("/");
-        for (let n = 1; n <= parts.length; n++) spelled(parts.slice(0, n).join("/"));
-        if (was.mode !== MODE_DIR) continue;
-        if (was.set) sql.exec("INSERT OR REPLACE INTO ref_dirs (ref, path, files) VALUES (?, ?, ?)", ref, path, this.sums(was.id)?.files ?? 0);
-        for (const row of sql.exec<{ name: string; child: ArrayBuffer; dir: number }>("SELECT name, child, dir FROM tree_entries WHERE tree = ?", was.id).toArray()) {
-          spelled(`${path}/${row.name}`);
-          if (row.dir === 1) sql.exec("INSERT OR REPLACE INTO live_unspelled (ref, path, tree) VALUES (?, ?, ?)", ref, `${path}/${row.name}`, row.child);
+        for (let n = 1; n < parts.length; n++) {
+          const dir = parts.slice(0, n).join("/");
+          if (looked.has(dir)) continue;
+          looked.add(dir);
+          if (sql.exec("SELECT 1 FROM live WHERE ref = ? AND path = ? LIMIT 1", ref, dir).toArray().length > 0) continue;
+          const was = this.entryOf(from, dir, origin.seq);
+          if (was === undefined) known = false;
+          else if (was && was.mode !== MODE_DIR) {
+            for (let k = 1; k <= n; k++) {
+              const name = parts.slice(0, k).join("/");
+              sql.exec("INSERT OR IGNORE INTO live (ref, folded, path) VALUES (?, ?, ?)", ref, folded(name), name);
+            }
+          }
         }
       }
     }
     // Every path it holds spelled, a removal on it is of one of them.
     if (known) sql.exec("INSERT OR IGNORE INTO spelled_from_start (ref) VALUES (?)", ref);
+  }
+
+  /// Spell on `ref` what `path`, and all below it, was at position `seq` of `from`: its name and the
+  /// directories on its way, for a directory set whole its entries (those that are directories to
+  /// be spelled in their turn), and then each change `from` made below it after the one that set
+  /// it, in order (eighty-second round: a ref started on a commit below a directory its origin had
+  /// made a file since held what was below the directory as the link that set it, or nothing,
+  /// and forgot the files changed there one by one: it took `L/d/Z` beside `L/d/z`). False where
+  /// what was there cannot be known.
+  private spellAt(ref: string, from: string, path: string, seq: number, depth = 0): boolean {
+    const sql = this.ctx.storage.sql;
+    const [indexed] = sql.exec<{ since: number }>("SELECT since FROM indexed WHERE ref = ?", from).toArray();
+    if (!indexed || indexed.since !== 0) return false;
+    const parts = path.split("/");
+    let at = -1;
+    for (let n = 1; n <= parts.length; n++) {
+      const [row] = sql
+        .exec<{ seq: number }>("SELECT seq FROM path_index WHERE ref = ? AND path = ? AND seq <= ? ORDER BY seq DESC LIMIT 1", from, parts.slice(0, n).join("/"), seq)
+        .toArray();
+      if (row && row.seq > at) at = row.seq;
+    }
+    let known = true;
+    if (at < 0) {
+      // Nothing of `from` set it: what `from` was started on, or nothing at all.
+      const [started] = sql.exec<{ origin: string; seq: number }>("SELECT origin, seq FROM ref_origin WHERE ref = ?", from).toArray();
+      if (started && depth < 64) known = this.spellAt(ref, started.origin, path, started.seq, depth + 1);
+      else if (sql.exec("SELECT 1 FROM history WHERE ref = ? AND seq = 0", from).toArray().length > 0) known = false;
+    } else {
+      const was = this.entryOf(from, path, seq);
+      if (was === undefined) return false;
+      if (was) {
+        const spelled = (name: string) => sql.exec("INSERT OR IGNORE INTO live (ref, folded, path) VALUES (?, ?, ?)", ref, folded(name), name);
+        for (let n = 1; n <= parts.length; n++) spelled(parts.slice(0, n).join("/"));
+        if (was.mode === MODE_DIR) {
+          if (was.set) sql.exec("INSERT OR REPLACE INTO ref_dirs (ref, path, files) VALUES (?, ?, ?)", ref, path, this.sums(was.id)?.files ?? 0);
+          for (const row of sql.exec<{ name: string; child: ArrayBuffer; dir: number }>("SELECT name, child, dir FROM tree_entries WHERE tree = ?", was.id).toArray()) {
+            spelled(`${path}/${row.name}`);
+            if (row.dir === 1) sql.exec("INSERT OR REPLACE INTO live_unspelled (ref, path, tree) VALUES (?, ?, ?)", ref, `${path}/${row.name}`, row.child);
+          }
+        }
+      }
+    }
+    // A change below it in the commit that set it came after the setting.
+    const below = sql
+      .exec<{ path: string; mode: number | null; id: ArrayBuffer | null }>(
+        "SELECT path, mode, id FROM path_index WHERE ref = ? AND path > ? AND path < ? AND seq >= ? AND seq <= ? ORDER BY seq, mode IS NOT NULL, length(path)",
+        from,
+        `${path}/`,
+        `${path}0`,
+        Math.max(at, 0),
+        seq,
+      )
+      .toArray();
+    const raw = sql as unknown as Sql;
+    for (const change of below) {
+      const entry = change.mode === null || change.id === null ? null : { mode: change.mode, id: new Uint8Array(change.id) };
+      spellChange(raw, ref, change.path, entry, false, (tree) => this.entriesOf(tree));
+      this.dropDirs(ref, change.path);
+      if (entry?.mode === MODE_DIR) sql.exec("INSERT OR REPLACE INTO ref_dirs (ref, path, files) VALUES (?, ?, ?)", ref, change.path, this.sums(entry.id)?.files ?? 0);
+    }
+    return known;
   }
 
   /// What `path` was at position `seq` of `ref`: the last change at or before it to the path or to a

@@ -316,6 +316,52 @@ test("a ref started on a commit with a directory set whole holds what is below i
   await landed(repo, "branch", [commit(b1, [["d/s/r", null], ["d/s/r2", "2\n"]])], ["2\n"]);
 });
 
+// Eighty-second round: a ref started on a commit, where the ref it came from changed a directory
+// as one path after that commit, held what was below the directory as the change that set it
+// left it, or nothing where no change had set it: the files changed below it before the commit
+// were forgotten. It took `L/d/Z` beside `L/d/z`, refused the removal of `L/d/z`, and below a link
+// took the removal of `L/d/x`, which the commit no longer had.
+test("a ref started before a directory was changed as one path holds what was below it then", async () => {
+  const blob = (s: string) => blobIdOf(text(s));
+  const tree = (entries: [string, number, Uint8Array][]) => joined(entries.flatMap(([name, mode, id]) => [u32(mode), u32(text(name).length), text(name), id]));
+  const treeId = (bytes: Uint8Array) => blake3(joined([Uint8Array.of(2), bytes]));
+  const dd = tree([["x", 0o100644, blob("c\n")]]);
+  const sub = tree([["d", 0o40000, treeId(dd)]]);
+  const set = (parent: Uint8Array | null, path: string, mode: number, id: Uint8Array) =>
+    encode({ parents: parent ? [parent] : [], rest: text(`author t <t@example.com> ${++n} +0000\ncommitter t <t@example.com> ${n} +0000\n\nm${n}\n`), changes: [{ path: text(path), entry: { mode, id } }] });
+  const ways: [string, (p: Uint8Array) => Uint8Array, (p: Uint8Array) => Uint8Array, string[]][] = [
+    ["plain, L made a file", (p) => commit(p, [["L/d/x", "c\n"]]), (p) => commit(p, [["L", "c\n"]]), ["c\n"]],
+    ["plain, L/d removed as one path", (p) => commit(p, [["L/d/x", "c\n"]]), (p) => commit(p, [["L/d", null]]), []],
+    ["a link, set again the same", (p) => set(p, "L", 0o40000, treeId(sub)), (p) => set(p, "L", 0o40000, treeId(sub)), ["c\n"]],
+    ["a link, L made a file", (p) => set(p, "L", 0o40000, treeId(sub)), (p) => commit(p, [["L", "c\n"]]), ["c\n"]],
+  ];
+  for (const [what, first, then, bodies] of ways) {
+    const repo = fresh();
+    assert.equal((await call(`${repo}/adopt/trees`, { method: "POST", body: frame([dd, sub]) })).status, 200);
+    const t0 = await landed(repo, "main", [commit(null, [["top", "t\n"]])], ["t\n"]);
+    const t1 = await landed(repo, "main", [first(t0)], ["c\n"]);
+    const c = await landed(repo, "main", [commit(t1, [["L/d/z", "c\n"], ["L/d/x", null]])], ["c\n"]);
+    await landed(repo, "main", [then(c)], bodies);
+    let k = 0;
+    const on = async () => `f${++k}`;
+    await refused(repo, await on(), [commit(c, [["L/d/Z", "c\n"]])], ["c\n"], /`L\/d\/z`/, `${what}: \`L/d/Z\` beside the \`L/d/z\` the commit has`);
+    await refused(repo, await on(), [commit(c, [["L/d/x", null]])], [], /removes `L\/d\/x`, which the ref does not have/, `${what}: the removal of \`L/d/x\`, which the commit had removed`);
+    await landed(repo, await on(), [commit(c, [["L/d/z", null]])], []);
+    await landed(repo, await on(), [commit(c, [["L/d/X", "c\n"]])], ["c\n"]);
+  }
+});
+
+// And a file the ref it came from made a directory after that commit, by a change below it: the
+// file went with the directory's spellings, and the new ref took `A` beside the `a` the
+// commit has, and refused its removal.
+test("a ref started before a file was made a directory below it holds the file", async () => {
+  const repo = fresh();
+  const c = await landed(repo, "main", [commit(null, [["a", "a\n"], ["k", "k\n"]])], ["a\n", "k\n"]);
+  await landed(repo, "main", [commit(c, [["a/D", "d\n"]])], ["d\n"]);
+  await refused(repo, "f1", [commit(c, [["A", "x\n"]])], ["x\n"], /`a`/, "`A` beside the `a` the commit has");
+  await landed(repo, "f2", [commit(c, [["a", null]])], []);
+});
+
 test("a union merge on the server costs what its paths and commits are, not their square", async () => {
   // Fifty-seventh round: each union path of each commit was looked for among all of them, and
   // 1,000 paths of two lines a side took 20 s, three commits of them 54 s, holding every other

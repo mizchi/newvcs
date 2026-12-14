@@ -4457,25 +4457,42 @@ fn arrive_from(
   // else changed before the last of them is merged as it always is.
   let mut remade = false;
   let mut taken_back: Vec<Vec<u8>> = Vec::new();
-  if own_landed.is_none() && ws.base != common && !refs.is_empty() {
+  // Commits found landed as this workspace's own by what they change come first: past the last of
+  // them, a pushed commit the workspace no longer has is made again or taken back all the same
+  // (eighty-second round: the first of two pushed commits, made again as it was after a reset,
+  // was taken for the pushed one landed, and the second was written back unsaid).
+  let landed_upto = match own_landed {
+    Some((_, on_ref, _)) => refs.iter().position(|id| *id == on_ref).map_or(refs.len(), |at| at + 1),
+    None => 0,
+  };
+  if ws.base != common && landed_upto < refs.len() {
     let made_here = ws.pushed_from_here();
     let own = |id: &Id| made_here.contains(&hex(id.as_slice()));
-    if let Some(last) = refs.iter().rposition(own) {
+    if let Some(last) = refs.iter().rposition(own).filter(|last| *last >= landed_upto) {
+      let start = published_from.unwrap_or(from);
       let (mut mine, mut others): (Vec<Vec<u8>>, Vec<Vec<u8>>) = (Vec::new(), Vec::new());
-      for id in &refs[..=last] {
+      for id in &refs[landed_upto..=last] {
         let paths = Commit::load(store, id)?.changes.into_iter().map(|(path, _)| path);
         if own(id) { mine.extend(paths) } else { others.extend(paths) }
       }
       let pushed_root = root(store, Some(refs[last]))?;
-      let stands: Vec<Change> = diff_keeping(store, from, pushed_root, &whole)?
+      let stands: Vec<Change> = diff_keeping(store, start, pushed_root, &whole)?
         .into_iter()
         .filter(|(path, _)| mine.iter().any(|m| paths_conflict(m, path)) && !others.iter().any(|o| paths_conflict(o, path)))
         .collect();
       if !stands.is_empty() {
-        let made_again: std::collections::HashSet<Vec<u8>> =
-          diff_keeping(store, from, base_root, &whole)?.into_iter().map(|(path, _)| path).collect();
-        taken_back = stands.iter().filter(|(path, _)| !made_again.contains(path)).map(|(path, _)| path.clone()).collect();
-        published_from = Some(crate::manifest::apply(store, from, &stands)?);
+        // Named: each file the commits made again leave other than it was pushed, whole or in part
+        // (eighty-second round: a line taken back beside a line made again went off the ref unsaid).
+        for (path, pushed) in &stands {
+          let now = match base_root {
+            Some(root) => crate::manifest::lookup(store, root, path)?,
+            None => None,
+          };
+          if now != *pushed {
+            taken_back.push(path.clone());
+          }
+        }
+        published_from = Some(crate::manifest::apply(store, start, &stands)?);
       }
       remade = true;
     }
@@ -5577,6 +5594,15 @@ fn arrive_from(
         Some(Outcome::Pending(wanted)) => Some((wanted.map_or(0, |e| e.mode), wanted.map(|e| e.id))),
         None => Some((new.map_or(0, |e| e.mode), new.map(|e| e.id))),
       };
+      // Left with both versions and put back as committed: settled to the writer's side only where
+      // the writer's commits clash with the ref's there. Where they merge cleanly, the clash was
+      // an edit not committed on top of them, and the put-back takes the edit back (eighty-second
+      // round: the writer's committed line and the ref's merged with no clash, and the push took
+      // the ref's line off, taken for the writer settling to its own side).
+      let settled_from = match outcome.get(&path) {
+        Some(Outcome::Both(..)) => commits_clash(store, ws, &path, merge_base, base_root, tip_root)?.then_some(merge_base),
+        _ => None,
+      };
       let disk = workspace::content_at(&ws.root, &path);
       if resuming && let Ok(disk) = &disk {
         resumed_look = Some(disk.as_ref().map(|(mode, bytes)| Entry { mode: *mode, id: crate::store::object_id(Kind::Blob, bytes) }));
@@ -5650,7 +5676,7 @@ fn arrive_from(
             // Left for a person, as it was or edited since: still to be settled, and with the
             // markers it was written with. Put back as committed, it is the edit taken back.
             Some(Outcome::Both(..))
-              if let Some(placed) = edit_taken_back(store, ws, &path, Some(on_disk), base_root, Some(merge_base), new)? =>
+              if let Some(placed) = edit_taken_back(store, ws, &path, Some(on_disk), base_root, settled_from, new)? =>
             {
               index.insert(path.clone(), crate::index::Indexed { size: 0, mtime: 0, ctime: 0, ..placed });
               done.edit_taken_back.push(name(&path));
@@ -5735,7 +5761,7 @@ fn arrive_from(
               continue;
             }
             Some(Outcome::Both(..))
-              if let Some(placed) = edit_taken_back(store, ws, &path, Some(on_disk), base_root, Some(merge_base), new)? =>
+              if let Some(placed) = edit_taken_back(store, ws, &path, Some(on_disk), base_root, settled_from, new)? =>
             {
               index.insert(path.clone(), crate::index::Indexed { size: 0, mtime: 0, ctime: 0, ..placed });
               done.edit_taken_back.push(name(&path));
