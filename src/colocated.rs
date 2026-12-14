@@ -1303,7 +1303,17 @@ fn take_in(store: &mut Store, root: &Path, oid: &str) -> Result<Id> {
     .or_else(|| read_standing(root).and_then(|standing| standing.have).filter(|oid| known(store, oid)))
     .into_iter()
     .collect();
-  crate::git::import_beyond(store, root, oid, None, &have)?;
+  // The commit nv and Git last agreed on can be gone from Git (taken back and pruned, eighty-fourth
+  // round: every command of nv's failed on it from then on): then what is new is told from
+  // everything behind Git's commit, of which nv skips what it has.
+  match crate::git::import_beyond(store, root, oid, None, &have) {
+    Err(why) if !have.is_empty() && why.contains("bad object") => {
+      crate::git::import_beyond(store, root, oid, None, &[])?;
+    }
+    done => {
+      done?;
+    }
+  }
   store.of_git(&bytes).ok_or_else(|| format!("commit {oid} did not import"))
 }
 
@@ -5264,6 +5274,10 @@ pub fn adopt(root: &Path) -> Result<String> {
     }
     return Err(format!("{} is not the top of a Git repository", root.display()));
   }
+  // An undo that was cut short is finished first (eighty-fourth round).
+  if std::fs::symlink_metadata(root.join(".nv")).is_err() {
+    finish_undo(root)?;
+  }
   // An adoption that was cut short is finished here; one that was finished is not done twice.
   if meta(root, "workspace").exists() && read_point(root).is_some() {
     return Err("this directory is an nv workspace already: `nv check .` says how it stands with Git".into());
@@ -5349,163 +5363,280 @@ pub fn adopt(root: &Path) -> Result<String> {
   })
 }
 
-/// The files of the last state the workspace recorded that are neither on disk as it has them nor
-/// an object Git has: taking nv out would leave them nowhere.
-fn only_nv_holds(root: &Path) -> Result<Vec<String>> {
+/// Every version of a file that a state of this workspace recorded (a snapshot, a mark, what a
+/// restore kept, what was set aside, a commit) and that neither the files here nor anything Git
+/// can reach (a commit, a stash, an index, a reflog) have: taking nv out would leave them nowhere.
+/// Each path with the newest state that holds such a version of it.
+///
+/// Eighty-third round: an edit written over by Git went with `.nv`. Eighty-fourth: only the last
+/// state of each path was asked about, so an edit recorded and then recorded again as Git wrote it
+/// over (by a watcher, a mark, a snapshot), one held by a mark, one kept by nv's own restore, one
+/// for a file Git let go of and then cleaned away, and one Git moved back over went all the same,
+/// and an object Git had but nothing of Git's named was taken for one Git keeps. Whether a version
+/// was a step the writer went past or work thrown away is not something the bytes say: every one
+/// is asked about.
+fn only_nv_holds(root: &Path) -> Result<Vec<(String, Id)>> {
   use sha1::{Digest, Sha1};
   let ws = Workspace::open(root)?;
   let mut store = Store::open(&ws.store)?;
-  let root_at = |store: &mut Store, id: Option<Id>| -> Result<Option<Id>> {
-    match id {
-      Some(id) => root_of(store, &id),
-      None => Ok(None),
-    }
-  };
-  // What each path was last made in a state the log names (eighty-third round: an edit
-  // recorded and then written over by Git is no longer in the head once nv followed Git's next
-  // commit, and a file Git let go of and nv kept is in a kept state, never the head). Only what
-  // this workspace recorded of its own files is asked about; what a sync brought is the ref's.
-  let operations: Vec<(String, Id)> = ws
+  // What the workspace recorded of its own files; what a sync, a landing or a push brought is the ref's.
+  let own = |what: &str| matches!(what, "snapshot" | "restore" | "unstaged" | "commit" | "set-aside") || what.starts_with("mark:");
+  let states: Vec<Id> = ws
     .operations()
     .into_iter()
-    .filter_map(|(_, what, id)| Some((what, crate::unhex(&id).and_then(|bytes| Id::try_from(bytes.as_slice()).ok())?)))
+    .filter(|(_, what, _)| own(what))
+    .filter_map(|(_, _, id)| crate::unhex(&id).and_then(|bytes| Id::try_from(bytes.as_slice()).ok()))
     .collect();
-  // States never published: a snapshot, what a restore saved, what was set aside unstaged.
-  let unpublished: std::collections::HashSet<Id> =
-    operations.iter().filter(|(what, _)| matches!(what.as_str(), "snapshot" | "restore" | "unstaged")).map(|(_, id)| *id).collect();
-  let mut last: std::collections::BTreeMap<Vec<u8>, (Option<crate::manifest::Entry>, Option<Id>)> = Default::default();
-  for (what, id) in &operations {
-    let Ok(commit) = crate::commit::Commit::load(&mut store, id) else { continue };
-    let parent = commit.parents.first().copied();
-    let (was, now) = (root_at(&mut store, parent)?, root_of(&mut store, id)?);
-    let own = matches!(what.as_str(), "snapshot" | "restore" | "unstaged" | "commit");
+  // Each path, each version of it recorded, and the newest state that recorded it.
+  let mut recorded: std::collections::BTreeMap<Vec<u8>, Vec<(Id, Id)>> = Default::default();
+  let mut seen: std::collections::HashSet<Id> = Default::default();
+  for state in states {
+    if !seen.insert(state) {
+      continue;
+    }
+    let Ok(commit) = Commit::load(&mut store, &state) else { continue };
+    let was = match commit.parents.first() {
+      Some(parent) => root_of(&mut store, parent)?,
+      None => None,
+    };
+    let now = root_of(&mut store, &state)?;
     for (path, entry) in crate::manifest::diff(&mut store, was, now)? {
-      last.insert(path, (entry, own.then_some(*id)));
+      let Some(entry) = entry.filter(|e| !e.is_dir() && e.mode != crate::manifest::MODE_GITLINK) else { continue };
+      let versions = recorded.entry(path).or_default();
+      match versions.iter_mut().find(|(id, _)| *id == entry.id) {
+        Some(version) => version.1 = state,
+        None => versions.push((entry.id, state)),
+      }
     }
   }
-  // The commit a state was recorded on: its first parent that is not itself a state.
-  let mut on: std::collections::HashMap<Id, Option<Id>> = Default::default();
-  let base = root_at(&mut store, ws.base)?;
-  let mut wanted: Vec<(String, String)> = Vec::new();
-  for (path, (entry, state)) in last {
-    let (Some(entry), Some(state)) = (entry.filter(|e| !e.is_dir() && e.mode != crate::manifest::MODE_GITLINK), state) else { continue };
-    if let std::collections::hash_map::Entry::Vacant(slot) = on.entry(state) {
-      let mut at = Some(state);
-      for _ in 0..100_000 {
-        match at {
-          Some(id) if unpublished.contains(&id) => at = crate::commit::Commit::load(&mut store, &id)?.parents.first().copied(),
-          _ => break,
-        }
-      }
-      slot.insert(root_at(&mut store, at)?);
-    }
+  // What the files here have is not lost; nor is what nv has no bytes of.
+  let mut wanted: Vec<(Vec<u8>, String, Id)> = Vec::new();
+  for (path, versions) in recorded {
     let disk = match workspace::content_at(root, &path) {
-      Ok(Some((mode, bytes))) => Some((mode, crate::store::object_id(crate::store::Kind::Blob, &bytes))),
+      Ok(Some((_, bytes))) => Some(crate::store::object_id(crate::store::Kind::Blob, &bytes)),
       _ => None,
     };
-    if disk == Some((entry.mode, entry.id)) {
-      continue;
-    }
-    // Git committed the path since, and the files have what Git committed: what the state held of
-    // it was a step on the way, the writer's to have gone past. Not where Git's commit is not what
-    // is here (a file Git let go of, and that came back after), nor where Git committed nothing
-    // of it since the state was recorded and Git put the file back over it.
-    let committed = |store: &mut Store, root: Option<Id>| -> Result<Option<(u32, Id)>> {
-      match root {
-        Some(root) => Ok(crate::manifest::lookup(store, root, &path)?.map(|e| (e.mode, e.id))),
-        None => Ok(None),
+    for (id, state) in versions {
+      if disk == Some(id) {
+        continue;
       }
-    };
-    let now = committed(&mut store, base)?;
-    if now != committed(&mut store, on[&state])? && now == disk {
-      continue;
+      let Some(bytes) = store.get(&id)? else { continue };
+      let mut h = Sha1::new();
+      h.update(format!("blob {}\0", bytes.len()).as_bytes());
+      h.update(bytes.as_slice());
+      wanted.push((path.clone(), hex(h.finalize().as_slice()), state));
     }
-    let Some(bytes) = store.get(&entry.id)? else { continue };
-    let mut h = Sha1::new();
-    h.update(format!("blob {}\0", bytes.len()).as_bytes());
-    h.update(bytes.as_slice());
-    wanted.push((String::from_utf8_lossy(&path).into_owned(), hex(h.finalize().as_slice())));
   }
   if wanted.is_empty() {
     return Ok(Vec::new());
   }
-  // One question to Git for all of them: which objects it has, in any commit, stash or index.
+  // First, which objects Git has at all: one it does not have is lost with nv.
+  let listed: String = wanted.iter().map(|(_, oid, _)| format!("{oid}\n")).collect();
+  let answered = ask_git(root, &["cat-file", "--batch-check=%(objectname)"], listed.as_bytes(), "git cat-file")?;
+  let answered = String::from_utf8_lossy(&answered);
+  let missing: std::collections::HashSet<&str> = answered.lines().filter_map(|line| line.strip_suffix(" missing")).collect();
+  let (mut only, mut asked): (Vec<_>, Vec<_>) = wanted.into_iter().partition(|(_, oid, _)| missing.contains(oid.as_str()));
+  // Then, of those it has, which a commit, a stash, a reflog or the index names at that path:
+  // asked of the paths alone, so that it costs what touched them.
+  if !asked.is_empty() {
+    let mut reached: std::collections::HashSet<String> = Default::default();
+    let paths: std::collections::BTreeSet<&[u8]> = asked.iter().map(|(path, _, _)| path.as_slice()).collect();
+    if paths.iter().all(|p| !p.contains(&b'\n')) {
+      let mut listed = b"--\n".to_vec();
+      for path in &paths {
+        listed.extend_from_slice(path);
+        listed.push(b'\n');
+      }
+      let log = ask_git(
+        root,
+        &[
+          "--literal-pathspecs",
+          "log",
+          "--all",
+          "--reflog",
+          "--format=",
+          "--raw",
+          "-z",
+          "--no-abbrev",
+          "--no-renames",
+          "--diff-merges=first-parent",
+          "--root",
+          "--stdin",
+        ],
+        &listed,
+        "git log",
+      )?;
+      for field in log.split(|b| *b == 0) {
+        let field = String::from_utf8_lossy(field);
+        // `:<mode> <mode> <oid> <oid> <status>`: the second id is what the commit has there.
+        if let Some(header) = field.trim_start_matches('\n').strip_prefix(':')
+          && let Some(oid) = header.split(' ').nth(3)
+        {
+          reached.insert(oid.to_string());
+        }
+      }
+    }
+    let index = ask_git(root, &["ls-files", "-s", "-z"], b"", "git ls-files")?;
+    for entry in index.split(|b| *b == 0) {
+      if let Some(oid) = String::from_utf8_lossy(entry).split(' ').nth(1) {
+        reached.insert(oid.to_string());
+      }
+    }
+    asked.retain(|(_, oid, _)| !reached.contains(oid));
+    // What is left Git has but not at that path, or not at all as far as its refs go: the one
+    // question that walks everything Git keeps, asked only when there is something to ask.
+    if !asked.is_empty() {
+      let objects = ask_git(root, &["rev-list", "--objects", "--all", "--reflog", "--indexed-objects"], b"", "git rev-list")?;
+      let objects = String::from_utf8_lossy(&objects);
+      let kept: std::collections::HashSet<&str> = objects.lines().filter_map(|line| line.split(' ').next()).collect();
+      asked.retain(|(_, oid, _)| !kept.contains(oid.as_str()));
+    }
+    only.extend(asked);
+  }
+  // One line for each path: the newest state that holds a version only nv has.
+  let mut newest: std::collections::BTreeMap<Vec<u8>, Id> = Default::default();
+  let order: std::collections::HashMap<Id, usize> = ws
+    .operations()
+    .into_iter()
+    .enumerate()
+    .filter_map(|(n, (_, _, id))| Some((Id::try_from(crate::unhex(&id)?.as_slice()).ok()?, n)))
+    .collect();
+  for (path, _, state) in only {
+    let slot = newest.entry(path).or_insert(state);
+    if order.get(&state) > order.get(slot) {
+      *slot = state;
+    }
+  }
+  Ok(newest.into_iter().map(|(path, state)| (String::from_utf8_lossy(&path).into_owned(), state)).collect())
+}
+
+/// Run Git with `input` on its standard input, and give back what it wrote: through files of nv's
+/// own, so that neither side waits on a pipe the other has not read.
+fn ask_git(root: &Path, args: &[&str], input: &[u8], what: &str) -> Result<Vec<u8>> {
   let (ask, answer) = (meta(root, "undo-ask"), meta(root, "undo-answer"));
-  std::fs::write(&ask, wanted.iter().map(|(_, oid)| format!("{oid}\n")).collect::<String>()).map_err(|e| e.to_string())?;
+  std::fs::write(&ask, input).map_err(|e| e.to_string())?;
   let stdin = std::fs::File::open(&ask).map_err(|e| e.to_string())?;
   let stdout = std::fs::File::create(&answer).map_err(|e| e.to_string())?;
   let ran = crate::limits::run(
-    git(root).args(["cat-file", "--batch-check=%(objectname)"]).stdin(stdin).stdout(stdout).stderr(std::process::Stdio::null()),
+    git(root).args(args).stdin(stdin).stdout(stdout).stderr(std::process::Stdio::null()),
     crate::limits::command(),
-    "git cat-file",
+    what,
   );
-  let answered = std::fs::read_to_string(&answer).unwrap_or_default();
+  let answered = std::fs::read(&answer).unwrap_or_default();
   let _ = std::fs::remove_file(&ask);
   let _ = std::fs::remove_file(&answer);
   if !ran?.success() {
-    return Err("git cat-file could not say which of the files nv recorded Git has: nothing was touched".to_string());
+    return Err(format!("{what} could not say which of the files nv recorded Git has: nothing was touched"));
   }
-  let missing: std::collections::HashSet<&str> = answered.lines().filter_map(|line| line.strip_suffix(" missing")).collect();
-  let mut only: Vec<String> = wanted.into_iter().filter(|(_, oid)| missing.contains(oid.as_str())).map(|(path, _)| path).collect();
-  only.sort();
-  Ok(only)
+  Ok(answered)
 }
 
-/// Take nv out of a Git repository's directory again. Git is as it was:
-/// nothing of nv's was ever in it but one line of an exclude file.
-pub fn unadopt(root: &Path, drop_held: bool) -> Result<String> {
-  if !shared(root) || !meta(root, "workspace").is_file() {
-    return Err(format!("{} is not a Git repository that nv was added to", root.display()));
-  }
-  // What nv alone holds is named, and kept, until the writer says to drop it (eighty-third round:
-  // an edit recorded and then written over by Git went with `.nv`, unsaid, and the undo said all
-  // was as it was).
-  if !drop_held {
-    // What Git committed since nv last looked is taken in first: an edit recorded and then
-    // edited again and committed is history Git has the end of, not something only nv holds.
-    {
-      let mut ws = Workspace::open(root)?;
-      let mut store = Store::open(&ws.store)?;
-      workspace::unfold(&mut store, &mut ws)?;
-      follow_gits_moves(&mut store, &mut ws)?;
+/// Where `.nv` goes, whole, when nv is taken out: into Git's directory, so that a kill after the
+/// first change leaves nothing in the files Git could take in, and the next undo or adopt can
+/// finish from what is there.
+fn undoing(root: &Path) -> PathBuf {
+  root.join(".git").join("nv-undoing")
+}
+
+/// Finish taking nv out once `.nv` is in Git's directory: the exclude file as it was found, then
+/// what nv recorded gone. The exclude file is put back before the note of how it was found goes,
+/// and that note is set apart under another name first, so that a second kill does not take the
+/// line out where the writer had it.
+fn finish_undo(root: &Path) -> Result<()> {
+  let moved = undoing(root);
+  let done = root.join(".git").join("nv-undone");
+  if moved.is_dir() {
+    let found = std::fs::read_to_string(moved.join("git-exclude-before")).unwrap_or_default();
+    put_exclude_back(root, &found)?;
+    if done.exists() {
+      std::fs::remove_dir_all(&done).map_err(|e| format!("cannot remove {}: {e}", done.display()))?;
     }
-    let only = only_nv_holds(root)?;
-    if !only.is_empty() {
-      return Err(format!(
-        "nv holds the only copy of these files as it last recorded them, which neither the files here nor Git have: {}. Nothing was touched.\n`nv restore <dir> <state>` writes them back (`nv log <dir>` names the states); `nv adopt <dir> --undo --drop` takes nv out all the same, and they go with it.",
-        only.join(", ")
-      ));
-    }
+    std::fs::rename(&moved, &done).map_err(|e| format!("cannot move {} to {}: {e}", moved.display(), done.display()))?;
   }
-  let _ = crate::watch::forget(root);
+  if done.exists() {
+    std::fs::remove_dir_all(&done).map_err(|e| format!("cannot remove {}: {e}", done.display()))?;
+  }
+  Ok(())
+}
+
+/// `.git/info/exclude` as nv found it, by the note `found` of how that was.
+fn put_exclude_back(root: &Path, found: &str) -> Result<()> {
   let exclude = root.join(".git").join("info").join("exclude");
   // A link is left as it is: nv never wrote through one.
   let linked = std::fs::symlink_metadata(&exclude).is_ok_and(|m| m.file_type().is_symlink());
-  if let Ok(listed) = std::fs::read_to_string(&exclude).map_err(drop).and_then(|listed| if linked { Err(()) } else { Ok(listed) }) {
-    let found = std::fs::read_to_string(meta(root, "git-exclude-before")).unwrap_or_default();
-    let ours = format!("{EXCLUDED}\n");
-    // As it was found, to the byte, when nothing but nv's line was added since.
-    let before = found
-      .strip_suffix(" bytes")
-      .and_then(|n| n.parse::<usize>().ok())
-      .filter(|n| listed.get(*n..).is_some_and(|added| added == ours || added.strip_prefix('\n') == Some(ours.as_str())));
-    match (found.as_str(), before) {
-      ("the line was there", _) => {}
-      (_, Some(length)) => crate::write_whole(&exclude, &listed[..length])?,
-      ("no file" | "no directory", _) if listed == ours => {
-        let _ = std::fs::remove_file(&exclude);
-        if found == "no directory" {
-          let _ = std::fs::remove_dir(exclude.parent().expect("in .git"));
-        }
+  let Ok(listed) = std::fs::read_to_string(&exclude).map_err(drop).and_then(|listed| if linked { Err(()) } else { Ok(listed) }) else {
+    return Ok(());
+  };
+  let ours = format!("{EXCLUDED}\n");
+  // As it was found, to the byte, when nothing but nv's line was added since.
+  let before = found
+    .strip_suffix(" bytes")
+    .and_then(|n| n.parse::<usize>().ok())
+    .filter(|n| listed.get(*n..).is_some_and(|added| added == ours || added.strip_prefix('\n') == Some(ours.as_str())));
+  match (found, before) {
+    ("the line was there", _) => {}
+    (_, Some(length)) => crate::write_whole(&exclude, &listed[..length])?,
+    ("no file" | "no directory", _) if listed == ours => {
+      let _ = std::fs::remove_file(&exclude);
+      if found == "no directory" {
+        let _ = std::fs::remove_dir(exclude.parent().expect("in .git"));
       }
-      _ => {
+    }
+    _ => {
+      if listed.lines().any(|line| line.trim() == EXCLUDED) {
         let kept: String = listed.lines().filter(|line| line.trim() != EXCLUDED).map(|line| format!("{line}\n")).collect();
         crate::write_whole(&exclude, kept)?;
       }
     }
   }
-  std::fs::remove_dir_all(root.join(".nv")).map_err(|e| format!("cannot remove {}: {e}", root.join(".nv").display()))?;
-  Ok("nv is out of this directory: the files and the Git repository are as they were, and what nv had recorded is gone".into())
+  Ok(())
+}
+
+/// Take nv out of a Git repository's directory again. Git is as it was:
+/// nothing of nv's was ever in it but one line of an exclude file.
+pub fn unadopt(root: &Path, drop_held: bool) -> Result<String> {
+  let out = "nv is out of this directory: the files and the Git repository are as they were, and what nv had recorded is gone";
+  // An undo cut short after `.nv` went into Git's directory is finished.
+  if shared(root)
+    && std::fs::symlink_metadata(root.join(".nv")).is_err()
+    && (undoing(root).exists() || root.join(".git").join("nv-undone").exists())
+  {
+    finish_undo(root)?;
+    return Ok(format!("{out} (an undo that was cut short is finished)"));
+  }
+  if !shared(root) || !meta(root, "workspace").is_file() {
+    return Err(format!("{} is not a Git repository that nv was added to", root.display()));
+  }
+  // What nv alone holds is named, and kept, until the writer says to drop it (eighty-third and
+  // eighty-fourth rounds).
+  let refuse = |only: Vec<(String, Id)>| -> Result<()> {
+    if only.is_empty() {
+      return Ok(());
+    }
+    let shown = 20;
+    let mut named: Vec<String> = only.iter().take(shown).map(|(path, state)| format!("{path} (state {})", hex(state))).collect();
+    if only.len() > shown {
+      named.push(format!("and {} more", only.len() - shown));
+    }
+    Err(format!(
+      "nv holds the only copy of what it recorded of these files, which neither the files here nor anything Git keeps have: {}. Nothing was touched.\n`nv checkout .nv/store <state> <new dir>` writes a state out beside the files, to take from it what is wanted; `nv adopt <dir> --undo --drop` takes nv out all the same, and they go with it.",
+      named.join(", ")
+    ))
+  };
+  if !drop_held {
+    refuse(only_nv_holds(root)?)?;
+  }
+  // The command holds the workspace: no watcher records a state between the answer and the move.
+  let _ = crate::watch::forget(root);
+  let moved = undoing(root);
+  if moved.exists() {
+    std::fs::remove_dir_all(&moved).map_err(|e| format!("cannot remove {}: {e}", moved.display()))?;
+  }
+  std::fs::rename(root.join(".nv"), &moved).map_err(|e| format!("cannot move {} into Git's directory: {e}", root.join(".nv").display()))?;
+  workspace::let_go(root);
+  crate::limits::die_at("undo-moved");
+  finish_undo(root)?;
+  Ok(out.into())
 }
 
 #[cfg(test)]

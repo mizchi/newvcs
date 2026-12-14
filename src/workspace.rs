@@ -6450,6 +6450,12 @@ pub fn lock(root: &Path) -> Result<std::fs::File> {
   Ok(file)
 }
 
+/// The workspace at `root` is no longer one: its lock file went with `.nv`, and what is written
+/// at its path after is not a workspace's (nv taken out of a Git repository's directory).
+pub(crate) fn let_go(root: &Path) {
+  HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|(r, _, _)| r != root);
+}
+
 /// The workspaces this process holds the lock of, each by where it was (as given, in full, and
 /// with no link in it) and the lock file it holds.
 type Held = (PathBuf, (PathBuf, Option<PathBuf>), (u64, u64));

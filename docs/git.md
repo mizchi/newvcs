@@ -654,11 +654,24 @@ all of Git has it by keeping Git in the directory.
 well: the history of the commit Git is on is imported, the files are left
 alone, and one line (`.nv/`) is added to `.git/info/exclude`. Nothing else
 of Git's is touched, and `nv adopt <dir> --undo` takes nv out again.
-An undo first takes in what Git committed, then refuses, naming them, if
-nv holds the only copy of files as it last recorded them: an edit a
-snapshot recorded that Git wrote over before committing anything of the
-file, or a file Git let go of that nv kept aside. `--undo --drop` takes nv
-out all the same.
+An undo refuses, naming each path and the newest state that holds it, if
+any version of a file that a state of the workspace recorded (a snapshot,
+a mark, what a restore kept, what was set aside, a commit) is neither in
+the files nor anything Git can reach: a commit, a stash, a reflog or the
+index. An object Git has and nothing of Git's names does not count, as
+`git gc` removes it. Whether a version was a step the writer went past or
+work Git wrote over is not something the bytes say, so an edit recorded
+and then edited again before Git's commit is named too. `nv checkout
+.nv/store <state> <new dir>` writes a named state out beside the files;
+`--undo --drop` takes nv out all the same. Git is asked about the paths
+alone first (`git log --all --reflog -- <paths>` and the index), and only
+what is still unanswered by a walk of every object Git keeps.
+
+An undo moves `.nv` into Git's directory (`.git/nv-undoing`) first, in one
+rename, then puts `.git/info/exclude` back as it was found and removes what
+nv recorded. Killed after the rename, nothing of nv's is in the files Git
+sees, and the next `nv adopt <dir>` or `nv adopt <dir> --undo` finishes
+the undo; until then the exclude file may still have nv's line.
 
 `.nv/` holds an empty Git repository of its own (`.nv/.git`: a `HEAD`, no
 commit), made by `nv adopt` and, for a directory adopted before nv did
@@ -986,7 +999,8 @@ On oxc: `nv adopt` takes 20 s, nearly all of it importing 20,876 commits,
 and adds a 252 MB store beside a 283 MB `.git`. That is the price of
 admission and it is paid once; `--undo` took 10 ms (measured before it
 looked for what only nv holds, which reads the workspace's log and asks Git
-once).
+up to three times, the last of them a walk of every object Git keeps where
+a recorded version is in Git but not at its path).
 
 Not done here: a Git worktree or submodule (`.git` as a file) is not
 recognised. A file marked `skip-worktree` or `assume-unchanged` that nv

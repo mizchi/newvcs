@@ -1,5 +1,14 @@
 # TODO
 
+## From the eighty-fourth round
+
+- `nv adopt <dir> --undo` names a version a state recorded and then edited again before Git's
+  commit, as nothing tells it apart from work Git wrote over: an undo after a day of snapshots
+  is refused, and `--drop` is the way out. Telling the two apart (the writer's later edit of the
+  same file, against Git writing it over) would let most of them go.
+- An undo killed after it moved `.nv` into Git's directory leaves nv's line in
+  `.git/info/exclude` until the next undo or adopt finishes it.
+
 ## From the eighty-third round
 
 - Starting a ref on an older commit costs what the ref it came from changed below the paths it

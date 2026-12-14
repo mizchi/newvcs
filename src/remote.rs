@@ -1162,8 +1162,15 @@ fn made_again_said(store: &mut Store, ws: &Workspace, pushed: &Id) -> String {
   let named = crate::git::git_id_of(store, pushed).map_or_else(|_| hex(pushed)[..12].to_string(), |oid| hex(&oid)[..7].to_string());
   let subject = subject.unwrap_or_default();
   if ws.base.is_none_or(|base| stands_on(store, Some(*pushed), &base)) {
+    // Where Git is beside the workspace, `nv git revert` is Git's; where it is not, nv does not
+    // speak it (eighty-fourth round: the advice named a command nv refused).
+    let undo = if crate::colocated::shared(&ws.root) {
+      format!("`nv git revert {named}` after the sync makes a commit that does")
+    } else {
+      format!("after the sync, change back what it changed (`nv git show {named}` shows it) and commit that")
+    };
     return format!(
-      "\nThe ref has {named} ({subject}), which this workspace pushed and has since gone back below (a reset), with nothing committed since. A ref only goes forward: `nv sync` brings it back; to take back what it did, `nv git revert {named}` after the sync makes a commit that does."
+      "\nThe ref has {named} ({subject}), which this workspace pushed and has since gone back below (a reset), with nothing committed since. A ref only goes forward: `nv sync` brings it back; to take back what it did, {undo}."
     );
   }
   format!(
@@ -4273,6 +4280,9 @@ fn arrive_from(
   // killed after it landed): the ref's commits since the common point, in order, that are these
   // commits again (the same message, the same changes) on whatever the server put them on. The
   // last of them is where the two agree now, and only what came after is this workspace's to merge.
+  // The commits of this workspace's own found on the ref as themselves, under whatever id the
+  // server gave them: commits pushed, not commits made again.
+  let mut landed_as_sent: std::collections::HashSet<Id> = Default::default();
   let (mine_since, own_landed, strict_landed, refs, untouched) = {
     let walk = |store: &mut Store, from: Option<Id>| -> Result<Vec<Id>> {
       let mut out = Vec::new();
@@ -4326,6 +4336,7 @@ fn arrive_from(
           count += 1;
           if its_own {
             strict = Some((*own, candidate, count));
+            landed_as_sent.insert(*own);
           }
           continue 'mine;
         }
@@ -4431,7 +4442,10 @@ fn arrive_from(
     }
     copied
   };
-  let made_again = mine_since.iter().any(|id| !refs.contains(id));
+  // Eighty-fourth round: a push that landed on a newer tip has its commits on the ref under the
+  // server's ids, and those of them the workspace still stands on were taken for commits made
+  // again, and what a reset below the last of them took off was taken back on the ref.
+  let made_again = mine_since.iter().any(|id| !refs.contains(id) && !landed_as_sent.contains(id));
   let mine_since = mine_since.len();
   // What this workspace has to put on the tip starts after the last of those; and what they
   // changed, the ref has from this workspace, not from anyone else.

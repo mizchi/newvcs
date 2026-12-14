@@ -119,15 +119,104 @@ fn taking_nv_out_does_not_drop_unsaid_what_only_nv_holds() {
   let refused = sh(&kept, "$NV adopt . --undo");
   let said = text(&refused);
   assert!(!refused.status.success() && said.contains("a.txt") && said.contains("d/x.txt"), "{said}");
-  // An edit recorded and then edited again and committed by Git is history, not what only nv holds.
+  // An edit recorded and then edited again and committed by Git: what was recorded on the way is
+  // nowhere but in nv (eighty-fourth round: nothing tells that apart from an edit Git wrote over
+  // and a later one the writer made), so it is named too, and `--drop` lets it go.
   let later = adopted("undo-later");
-  ok(&later, "echo one >> a.txt && $NV snapshot . >/dev/null && echo two >> a.txt && git commit -qam two && $NV adopt . --undo");
-  assert!(!later.join(".nv").exists());
+  ok(&later, "echo one >> a.txt && $NV snapshot . >/dev/null && echo two >> a.txt && git commit -qam two");
+  let refused = sh(&later, "$NV adopt . --undo");
+  assert!(!refused.status.success() && text(&refused).contains("a.txt"), "{}", text(&refused));
+  // What every state recorded is on disk or in a commit Git has: nv goes.
+  let committed = adopted("undo-committed");
+  ok(
+    &committed,
+    "echo one >> a.txt && $NV snapshot . >/dev/null && git commit -qam one && echo two >> a.txt && $NV snapshot . >/dev/null && $NV adopt . --undo",
+  );
+  assert!(!committed.join(".nv").exists());
   // Asked to drop it, nv goes.
   ok(&dir, "$NV adopt . --undo --drop");
   assert!(!dir.join(".nv").exists());
   // `--drop` is said of an undo only.
   assert!(!sh(&other, "$NV adopt . --drop").status.success());
+}
+
+/// Eighty-fourth round: the undo asked only about the last state of each path, and only where Git
+/// had not committed the path since. An edit recorded by a mark, by a watcher before Git wrote over
+/// it, before Git moved back over a commit of the file, kept aside for a file Git let go of and
+/// then cleaned away, or kept by nv's own restore, went with `.nv`, unsaid; so did one Git held
+/// only as an object nothing names.
+#[test]
+fn taking_nv_out_names_every_recorded_state_that_only_nv_holds() {
+  let cases = [
+    ("mark", "echo PRECIOUS > a.txt && $NV mark . keep >/dev/null && git checkout -q -- a.txt"),
+    (
+      "recorded-after",
+      "echo PRECIOUS > a.txt && $NV snapshot . >/dev/null && git checkout -q -- a.txt && $NV snapshot . >/dev/null 2>&1; $NV mark . m >/dev/null",
+    ),
+    (
+      "moved-back",
+      "echo two > a.txt && git commit -qam two && echo PRECIOUS > a.txt && $NV snapshot . >/dev/null && git reset -q --hard HEAD~1",
+    ),
+    (
+      "kept-cleaned",
+      "git rm -q --cached a.txt && git commit -qm rm && $NV status . >/dev/null 2>&1; echo PRECIOUS > a.txt && $NV snapshot . >/dev/null 2>&1; git clean -qfd",
+    ),
+    ("restored-over", "echo two > a.txt && $NV snapshot . >/dev/null && echo PRECIOUS > a.txt && $NV restore . '~1' >/dev/null"),
+    ("unreachable", "echo PRECIOUS > a.txt && $NV snapshot . >/dev/null && git stash -q && git stash drop -q"),
+  ];
+  for (name, script) in cases {
+    let dir = adopted(&format!("undo-every-{name}"));
+    ok(&dir, script);
+    assert!(!ok(&dir, "cat a.txt 2>/dev/null || true").contains("PRECIOUS"), "{name}: the test writes it over");
+    let refused = sh(&dir, "$NV adopt . --undo");
+    let said = text(&refused);
+    assert!(!refused.status.success() && said.contains("a.txt"), "{name}: {said}");
+    assert!(dir.join(".nv").is_dir(), "{name}: refused, nv is still there: {said}");
+    // The way back it names brings the bytes back, beside the files.
+    let state = said.split_whitespace().find_map(|w| {
+      let w = w.trim_matches(|c: char| !c.is_ascii_hexdigit());
+      (w.len() == 64).then(|| w.to_string())
+    });
+    let state = state.unwrap_or_else(|| panic!("{name}: no state named: {said}"));
+    ok(&dir, &format!("$NV checkout .nv/store {state} ../undo-every-{name}-back >/dev/null"));
+    let back = dir.parent().unwrap().join(format!("undo-every-{name}-back"));
+    assert_eq!(std::fs::read_to_string(back.join("a.txt")).unwrap_or_default(), "PRECIOUS\n", "{name}: {said}");
+    let _ = std::fs::remove_dir_all(&back);
+  }
+}
+
+/// Eighty-fourth round: an undo killed after it had begun to remove `.nv` left a `.nv` no command
+/// could use, or one Git no longer left out. `.nv` goes into Git's directory first, whole, and
+/// what is left there is finished by the next undo or adopt.
+#[test]
+fn an_undo_killed_part_way_is_finished_by_the_next() {
+  let dir = adopted("undo-killed");
+  ok(&dir, "echo two >> a.txt && $NV snapshot . >/dev/null");
+  let _ = sh(&dir, "NV_DIE_AT=undo-moved $NV adopt . --undo");
+  assert!(!dir.join(".nv").exists(), "the move into Git's directory is the first change");
+  assert_eq!(ok(&dir, "git status --porcelain --untracked-files=all"), "M a.txt");
+  ok(&dir, "$NV adopt . --undo");
+  assert!(!dir.join(".git").join("nv-undoing").exists());
+  assert!(!ok(&dir, "cat .git/info/exclude").lines().any(|l| l.trim() == ".nv/"));
+  // Killed again, an adopt finishes the undo first and starts afresh.
+  ok(&dir, "$NV adopt . >/dev/null");
+  let _ = sh(&dir, "NV_DIE_AT=undo-moved $NV adopt . --undo");
+  ok(&dir, "$NV adopt . >/dev/null && $NV status . >/dev/null");
+  assert!(!dir.join(".git").join("nv-undoing").exists());
+  assert_eq!(ok(&dir, "git status --porcelain --untracked-files=all"), "M a.txt");
+}
+
+/// Eighty-fourth round: the commit where Git and nv last agreed, taken back by Git and pruned, with
+/// a commit of Git's made on top before nv looked: every command of nv's failed on "bad object".
+#[test]
+fn a_pruned_agreed_commit_does_not_stop_nv() {
+  let dir = adopted("pruned-agreed");
+  ok(&dir, "echo two >> a.txt && $NV commit . two >/dev/null");
+  ok(&dir, "git reset -q --hard HEAD~1 && git reflog expire --expire-unreachable=now --all && git gc -q --prune=now");
+  ok(&dir, "echo three >> d/x.txt && git commit -qam three && echo four >> d/x.txt");
+  ok(&dir, "$NV snapshot . >/dev/null && $NV mark . m >/dev/null && $NV check . >/dev/null");
+  ok(&dir, "$NV commit . four >/dev/null");
+  assert_eq!(ok(&dir, "git log --format=%s"), "four\nthree\nbase");
 }
 
 #[test]

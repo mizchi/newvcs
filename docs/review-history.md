@@ -8291,3 +8291,40 @@ a random tester and an oracle of its own, and the server given its address and n
     `docs/server.md`).
 
 Work was lost four times, and the eighty-third round is not counted as clean.
+
+## The eighty-fourth round
+
+Four reviewers on fba19fe, in the safe range: beside Git, many writers and snapshots each with
+a random tester and an oracle of its own, and the server given its address and nothing else.
+
+- **Beside Git**, against real Git in a twin directory:
+  - **Work lost.** `nv adopt <dir> --undo` asked only about the last state of each path, and
+    only where Git had not committed the path since. An edit held by a mark, one recorded again
+    as Git wrote it over (by a watcher, a snapshot, a mark or an empty commit), one Git moved
+    back over (`reset --hard`, `checkout -f`, `switch -f`, `rebase --abort`), a file Git let go
+    of, kept by nv and then cleaned away, and an edit kept by nv's own restore went with `.nv`,
+    unsaid. Every version any state recorded is now asked about, and the undo names each path
+    with the state that holds it (`taking_nv_out_names_every_recorded_state_that_only_nv_holds`).
+  - An object Git had and nothing of Git's named (a dropped stash, an autostash) was taken for
+    one Git keeps; `git gc` removes it. Only what a commit, a stash, a reflog or the index
+    reaches counts now (the same test).
+  - The undo killed part way left `.nv` that no command could use, or one Git no longer left
+    out. `.nv` goes into Git's directory first, in one rename, and the next undo or adopt
+    finishes what is left (`an_undo_killed_part_way_is_finished_by_the_next`).
+  - The commit where Git and nv last agreed, taken back by Git and pruned, with a commit of
+    Git's on top before nv looked: every command of nv's failed with "bad object", and only
+    `--undo --drop` got out (`a_pruned_agreed_commit_does_not_stop_nv`).
+  - The refusal advised `nv restore`, which refuses a file Git let go of; it now advises
+    `nv checkout .nv/store <state> <new dir>`, and names the state.
+- **Many writers**, against a model of the ref:
+  - A push not heard back from that landed on a newer tip, and a reset below the last of its
+    commits: the push was refused saying `nv sync` brings it back, and the sync took the commits
+    the workspace still stood on, on the ref under the server's ids, for commits made again, and
+    took the last one off the ref and the disk
+    (`a_reset_below_part_of_a_push_that_landed_on_a_newer_tip_is_brought_back_by_the_sync`).
+  - The same refusal advised `nv git revert`, which nv refuses where no Git is beside it (the
+    same test).
+- **Snapshots, restores and kills**: two messages (`smaller_things_a_reviewer_tripped_on`).
+- **The server, given its address and nothing else**: nothing new.
+
+Work was lost by the undo beside Git, and the eighty-fourth round is not counted as clean.
