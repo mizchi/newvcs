@@ -634,6 +634,57 @@ fn mirror(store: &mut Store, ws: &Workspace, was: Option<Id>) -> Result<PutBack>
 /// ref's commit with the files undone, and the next commit would take another writer's work off
 /// the ref (thirty-seventh round). What came is put back as the ref has it, and named; what was
 /// there is in the commit both agreed on. A file changed in any other way is the writer's edit.
+/// Where a commit of Git's took in a revert of what it stands on and nv put the files back on top
+/// of it: each path, and what it was put back as (`<mode>:<id>`, or `-` for no file).
+const REVERT_PUT_BACK: &str = "revert-put-back";
+
+/// Refuse a push while a revert nobody asked for, taken in by a commit of Git's, is on the line to
+/// be pushed and what put it back is not committed: pushed alone, it takes another writer's work
+/// off the ref until the next push. A path whose file is no longer as it was put back is the
+/// writer's to have kept the revert (`git checkout HEAD -- <path>`).
+pub fn refuse_revert_pending(store: &mut Store, ws: &Workspace) -> Result<()> {
+  let note = meta(&ws.root, REVERT_PUT_BACK);
+  let Ok(noted) = std::fs::read_to_string(&note) else { return Ok(()) };
+  let base = match ws.base {
+    Some(base) => root_of(store, &base)?,
+    None => None,
+  };
+  let mut pending = Vec::new();
+  for line in noted.lines() {
+    let Some((path, what)) = line.split_once(' ') else { continue };
+    let Some(path) = unhex(path) else { continue };
+    let want = match what.split_once(':') {
+      Some((mode, id)) => match (u32::from_str_radix(mode, 8), unhex(id).and_then(|b| Id::try_from(b.as_slice()).ok())) {
+        (Ok(mode), Some(id)) => Some((mode, id)),
+        _ => continue,
+      },
+      None => None,
+    };
+    let committed = match base {
+      Some(base) => crate::manifest::lookup(store, base, &path)?.map(|e| (e.mode, e.id)),
+      None => None,
+    };
+    if committed == want {
+      continue;
+    }
+    let disk = match workspace::content_at(&ws.root, &path) {
+      Ok(Some((mode, bytes))) => Some((mode, crate::store::object_id(crate::store::Kind::Blob, &bytes))),
+      _ => None,
+    };
+    if disk == want {
+      pending.push(String::from_utf8_lossy(&path).into_owned());
+    }
+  }
+  if pending.is_empty() {
+    let _ = std::fs::remove_file(&note);
+    return Ok(());
+  }
+  Err(format!(
+    "the push was refused: Git's commit took in a revert of what it stands on, which nv put back as changes not yet committed ({}). Pushed alone, it takes that work off the ref. `nv commit` them first, or `git checkout HEAD -- <path>` to keep the revert, and push again",
+    pending.join(", ")
+  ))
+}
+
 /// What bringing Git along did to the files a cut short arrival had written.
 #[derive(Default)]
 pub struct PutBack {
@@ -1866,7 +1917,10 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
         if kept.is_none()
           && let (Some(was), Some(theirs), Some(mine)) = (was, id, ws.base)
           && mine != was
-          && (went_back.is_some() || (holds(store, was, mine)? && holds(store, theirs, was)?))
+          // Gone back below that point, or beside it: to the workspace's own commit as it was
+          // before a sync put it on the ref's (eighty-third round: `before-sync` cut short after
+          // such a sync went to neither, and Git's commit took in a revert of the ref's).
+          && (went_back.is_some() || (!holds(store, mine, was)? && holds(store, theirs, was)?))
         {
           let base = root_of(store, ws.base)?;
           // As Git's index has them where Git is bringing something in (seventy-third round: a
@@ -1911,6 +1965,18 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
             let _ = ws.record(path.as_bytes());
           }
           if !reverted.is_empty() {
+            // Noted until it is committed: Git's commit alone, pushed, is the revert (eighty-third
+            // round: the push right after published it, and the ref held it until the next).
+            let mut noted = String::new();
+            for path in &reverted {
+              let entry = agreed.map_or(Ok(None), |at| crate::manifest::lookup(store, at, path.as_bytes()))?;
+              noted.push_str(&format!(
+                "{} {}\n",
+                hex(path.as_bytes()),
+                entry.map_or("-".to_string(), |e| format!("{:o}:{}", e.mode, hex(&e.id)))
+              ));
+            }
+            crate::write_whole(&meta(&root, REVERT_PUT_BACK), noted)?;
             took_back = Some((was, reverted));
           }
         }

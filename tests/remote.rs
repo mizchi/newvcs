@@ -14237,6 +14237,43 @@ fn git_cleaning_before_git_is_brought_along_lets_the_refs_removals_and_kinds_in(
   }
 }
 
+/// Eighty-third round, beside Git: `nv restore <dir> before-sync` killed before Git was brought
+/// along, after a sync that put the writer's own commit on the ref's. nv went back to the commit
+/// as it was before the sync, not below where the two last agreed, and Git's commit made then
+/// (`git commit -am`) took in the files nv wrote back: a revert of the other writer's commit,
+/// which the push published unsaid.
+#[test]
+fn a_git_commit_after_a_cut_before_sync_over_a_rebased_commit_does_not_revert_the_ref() {
+  let Some((root, url)) = shared_file("git-commit-cut-before-sync") else { return };
+  let mut ann = Peer::new(&root, "ann", &[], &url);
+  assert_eq!(script(&ann.dir, "printf 'l1\\nl2\\nl3\\n' > L && echo c > c").0, 0);
+  ann.commit("start");
+  ann.push().unwrap();
+  let (code, said) = script(
+    &root,
+    &format!(
+      "git clone -q repo c && cd c && git config user.name c && git config user.email c@example.com && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(script(&ann.dir, "sed -i s/l2/l2-theirs/ L && echo n > N").0, 0);
+  ann.commit("theirs");
+  ann.push().unwrap();
+  let (_, said) = script(
+    &root.join("c"),
+    "echo c-mine > c && git commit -qam mine && $NV sync . >/dev/null 2>&1; NV_DIE_AT=mirror-begun $NV restore . before-sync >/dev/null 2>&1; git commit -qam wip; $NV sync . 2>&1; $NV push . 2>&1",
+  );
+  // Git's commit alone is the revert: not pushed until what put it back is committed.
+  assert!(said.contains("the push was refused"), "{said}");
+  ann.sync().unwrap();
+  assert_eq!(ann.read("L").as_deref(), Some("l1\nl2-theirs\nl3\n"), "the other writer's line is off the ref: {said}");
+  let (_, said) = script(&root.join("c"), "$NV commit . after 2>&1; $NV push . 2>&1");
+  assert!(said.contains("pushed"), "{said}");
+  ann.sync().unwrap();
+  assert_eq!(ann.read("L").as_deref(), Some("l1\nl2-theirs\nl3\n"), "the other writer's line is off the ref: {said}");
+  assert_eq!(ann.read("N").as_deref(), Some("n\n"), "the other writer's file is off the ref: {said}");
+}
+
 /// Eighty-third round, beside Git: the same window, and the writer edits after Git's cleaning, so
 /// that the files are no longer byte for byte as Git had them. The edit stood on what Git had
 /// before the sync, and was taken for an edit of what the ref has: the commit after took the

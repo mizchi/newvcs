@@ -1198,6 +1198,7 @@ pub fn refuse_in_stopped_merge(ws: &Workspace, what: &str) -> Result<()> {
 
 pub fn push_as(store: &mut Store, ws: &mut Workspace, author: &str, flatten: bool) -> Result<Pushed> {
   refuse_in_stopped_merge(ws, "push")?;
+  crate::colocated::refuse_revert_pending(store, ws)?;
   let mut finished = None;
   let mut done = push_on(store, ws, author, flatten, false, &mut finished)?;
   // What an arrival cut short did when the push finished it is said with what the push did.
