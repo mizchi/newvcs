@@ -14,6 +14,7 @@ said=$(git branch - 2>&1); code=$?; printf '%s\n' "$said" | grep -v '^hint:'; ec
 git init -q -b 'a b' ../sub 2>&1; echo "init -b: $?"
 # A path that begins at the root is no path of a commit.
 git show HEAD:/a.txt 2>&1; echo "show: $?"
+git show HEAD:/tmp 2>&1; echo "show: $?"
 # Taking out of the index what is not in it.
 git restore --staged nonexist 2>&1; echo "restore --staged: $?"
 # Asked whether an object is there.

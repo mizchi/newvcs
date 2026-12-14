@@ -1,5 +1,10 @@
 # TODO
 
+## From the seventy-ninth round
+
+- A checkout killed right after it wrote an empty note that it is checking out leaves
+  `.<name>.nv-checkout-<pid>/` beside the new directory for good, as a fork killed early does.
+
 ## From the seventy-eighth round
 
 - A sync that finished one cut short says "it had brought everything" in some kill points where

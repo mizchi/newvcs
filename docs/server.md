@@ -189,7 +189,11 @@ before:
   the refusal sent it to). A withdrawal is of the ref it names: a sending
   to another ref, by the same commit, is that ref's to answer. It finds a
   commit only in the history the ref has, from the commit it was started
-  on: a commit below that start is answered as never landed. A push from
+  on: a commit below that start is answered as never landed. And it finds
+  the commit as it landed on that ref: a sending that landed on `dev`,
+  put on a newer tip there, and then promoted to `main` is answered
+  `withdrawn` by `main`, whose history has only the promoted commit, not
+  the one that was sent (seventy-ninth round). A push from
   a client that names no sending is never withdrawn, and is sent again as
   before.
 - **A commit put on a newer tip is put there unsigned**, as Git's rebase
@@ -533,7 +537,10 @@ in `nv team` (after the list).
 - **A ref only promotion moves**: `POST /<o>/<r>/rule/<ref>?rule=promoted`
   with the server's own key (`DELETE` takes the rule away). A push to it
   is refused (403) before its body is read, and again (403) in the step
-  that would write, whoever sends it, the server's own key included. A ref
+  that would write, whoever sends it, the server's own key included. A
+  push refused for the rule when its headers came stays refused, also when
+  the rule is taken away before its body has ended; it is sent again
+  (seventy-ninth round). A ref
   with no commit is not put under the rule (409): nothing could start it
   then, neither a push nor a pin (fifty-fifth round).
 - **Approved policies**: `POST /<o>/<r>/policy/<id>` with the server's

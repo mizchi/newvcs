@@ -1004,15 +1004,23 @@ impl Repo {
   /// it, and no part of it is empty or `.` (twenty-second round: `HEAD:d//a` was found as `d/a`).
   fn tree_path(&self, rev: &str, given: &str) -> Res<Vec<u8>> {
     let missing = || Fail { code: 128, message: format!("fatal: path '{given}' does not exist in '{rev}'") };
+    // Git asks the file system of the path as written, from the top: one that begins with `/` is
+    // looked for where it says (seventy-ninth round: a file `/a.txt` left at the root of the
+    // machine changed what Git said, and nv said otherwise).
+    let on_disk = || std::fs::symlink_metadata(self.ws.root.join(given)).is_ok();
     if given.starts_with('/') {
-      return Err(missing());
+      return Err(if on_disk() {
+        Fail { code: 128, message: format!("fatal: path '{given}' exists on disk, but not in '{rev}'") }
+      } else {
+        missing()
+      });
     }
     if given.starts_with("./") || given.starts_with("../") {
       self.inside(given).map_err(|f| if f.code == 128 { self.outside(given, false) } else { f })?;
     } else {
       let parts = given.strip_suffix('/').unwrap_or(given);
       if !parts.is_empty() && parts.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
-        return if std::fs::symlink_metadata(self.ws.root.join(given)).is_ok() {
+        return if on_disk() {
           Err(Fail { code: 128, message: format!("fatal: path '{given}' exists on disk, but not in '{rev}'") })
         } else {
           Err(missing())

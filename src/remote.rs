@@ -914,7 +914,11 @@ fn not_from_another_ref(store: &mut Store, ws: &Workspace, at: &Id, url: &str, n
   if above.is_empty() {
     return Ok(());
   }
-  let theirs: std::collections::HashSet<Id> = above.iter().copied().collect();
+  // Not a commit the workspace made itself, as its log says, wherever else it went since
+  // (seventy-ninth round: pushed to a new ref and brought back, the workspace's own commit was
+  // taken for one fetched from there, and every push and sync on the ref it came back to refused).
+  let made_here = ws.pushed_from_here();
+  let theirs: std::collections::HashSet<Id> = above.iter().copied().filter(|id| !made_here.contains(&hex(id))).collect();
   let current = (ws.remote.as_deref().unwrap_or_default(), ws.remote_ref.as_deref().unwrap_or_default());
   for (other_url, other, tip, _) in workspace::refs_seen(ws) {
     if (other_url.as_str(), other.as_str()) == current {
@@ -2396,6 +2400,9 @@ pub struct Synced {
   /// Files changed here and not committed that a sync cut short was to merge with the ref's, put
   /// back since as the workspace had committed them: the edit taken back, the ref's written.
   pub edit_taken_back: Vec<String>,
+  /// Files a sync cut short wrote, and that Git's own history commands since took in and back
+  /// again, with nothing of the writer's in them: the ref's written, as nobody's change undid it.
+  pub undone_by_git: Vec<String>,
 }
 
 impl Synced {
@@ -2429,6 +2436,7 @@ impl Synced {
     all.taken_back.extend(self.taken_back);
     all.put_back.extend(self.put_back);
     all.edit_taken_back.extend(self.edit_taken_back);
+    all.undone_by_git.extend(self.undone_by_git);
     all.ref_ahead = all.ref_ahead.max(self.ref_ahead);
     all
   }
@@ -3210,31 +3218,79 @@ fn edit_taken_back(
 /// recorded on the head (seventy-eighth round: killed there, the finish said only that it had
 /// brought everything, and the next push took the other writer's change off the ref).
 fn taken_back_after_arrival(store: &mut Store, ws: &mut Workspace, author: &str, done: &mut Synced) -> Result<()> {
-  let (Some(before), Some(base), Some(head)) = (workspace::Standing::kept(ws).and_then(|was| was.base), ws.base, ws.head) else {
+  let Some(was) = workspace::Standing::kept(ws) else { return Ok(()) };
+  let (Some(before), Some(base), Some(head)) = (was.base, ws.base, ws.head) else {
     return Ok(());
   };
   let committed = crate::commit::root_of(store, &before)?;
+  // Where the two last agreed before the sync: a path the workspace's own commits changed since
+  // is as committed because the writer settled it to its own side, not because it took an edit
+  // back (seventy-ninth round: the writer's committed line, settled as its own, was written over
+  // with the ref's, and the commit after dropped it).
+  let agreed = match was.pushed {
+    Some(id) => crate::commit::root_of(store, &id)?,
+    None => None,
+  };
   let now = crate::commit::root_of(store, &base)?;
+  let head_root = crate::commit::root_of(store, &head)?;
   let mut paths: Vec<Vec<u8>> = workspace::unsettled_listed(ws).into_iter().map(String::into_bytes).collect();
   paths.extend(done.stood_over.iter().chain(&done.put_back).map(|said| said.as_bytes().to_vec()));
+  // And each path the head has as the writer's on top of where the arrival went: a file of its
+  // own left standing where the ref removed it, made it a directory or changed its mode
+  // (seventy-ninth round: none of those was listed, and the push took the ref's change off).
+  for (path, _) in crate::manifest::diff(store, now, head_root)? {
+    paths.push(path);
+  }
   paths.sort();
   paths.dedup();
   let mut changes: Vec<Change> = Vec::new();
+  let mut handled: Vec<Vec<u8>> = Vec::new();
   for path in paths {
-    if !in_view(&ws.prefixes, &path, false) {
+    if !in_view(&ws.prefixes, &path, false) || handled.iter().any(|done| paths_conflict(done, &path)) {
       continue;
     }
-    let new = match now {
-      Some(root) => crate::manifest::lookup(store, root, &path)?,
-      None => None,
+    let lookup = |store: &mut Store, root: Option<Id>| match root {
+      Some(root) => crate::manifest::lookup(store, root, &path),
+      None => Ok(None),
     };
-    if let Some(placed) = edit_taken_back(store, ws, &path, None, committed, new)? {
-      let said = String::from_utf8_lossy(&path).into_owned();
-      done.stood_over.retain(|other| *other != said);
-      done.put_back.retain(|other| *other != said);
-      done.edit_taken_back.push(said);
-      changes.push((path, Some(placed.entry)));
+    let new = lookup(store, now)?;
+    let was = lookup(store, committed)?;
+    if was != lookup(store, agreed)? || new == was || was.is_some_and(|e| e.is_dir()) || file_above(&ws.root, &path) {
+      continue;
     }
+    match new {
+      Some(entry) if !entry.is_dir() => {
+        let Some(placed) = edit_taken_back(store, ws, &path, None, committed, new)? else { continue };
+        changes.push((path.clone(), Some(placed.entry)));
+      }
+      // Removed by the ref, or made a directory: the file the writer put back as it was is
+      // removed, and the ref's directory written in its place.
+      _ => {
+        if workspace::link_on_the_way(&ws.root, &path).is_some() || was.is_none() || !workspace::on_disk_as(store, ws, &path, was)? {
+          continue;
+        }
+        let file = ws.root.join(workspace::to_path(&path));
+        std::fs::remove_file(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+        // Opened against what was committed there, a file: its removal, and the directory's files.
+        for (under, entry) in crate::manifest::expand(store, committed, &[(path.clone(), new)])? {
+          match entry {
+            Some(entry) if !entry.is_dir() => {
+              let placed = workspace::place(store, &ws.root, &under, entry)?;
+              changes.push((under, Some(placed.entry)));
+            }
+            Some(_) => {}
+            None => changes.push((under, None)),
+          }
+        }
+      }
+    }
+    let said = String::from_utf8_lossy(&path).into_owned();
+    let named = |other: &String| *other == said || other.starts_with(&format!("{said} ("));
+    done.stood_over.retain(|other| !named(other));
+    done.stood_over_removed.retain(|other| !named(other));
+    done.put_back.retain(|other| !named(other));
+    done.edit_taken_back.push(said);
+    handled.push(path);
   }
   if !changes.is_empty() {
     let id = workspace::carry(store, head, changes, author)?;
@@ -3244,6 +3300,19 @@ fn taken_back_after_arrival(store: &mut Store, ws: &mut Workspace, author: &str,
     ws.save()?;
   }
   Ok(())
+}
+
+/// A file standing where one of the path's directories should be.
+fn file_above(root: &std::path::Path, path: &[u8]) -> bool {
+  let mut at = 0;
+  while let Some(slash) = path[at..].iter().position(|&b| b == b'/') {
+    at += slash;
+    if std::fs::symlink_metadata(root.join(workspace::to_path(&path[..at]))).is_ok_and(|meta| !meta.is_dir()) {
+      return true;
+    }
+    at += 1;
+  }
+  false
 }
 
 /// An arrival's note and what it wrote, gone together when it is done.
@@ -3847,6 +3916,83 @@ fn changed_since_looked(ws: &Workspace, index: &crate::index::Index, path: &[u8]
 /// open file, and when it last changed as the file system says.
 type Held = (Vec<u8>, std::fs::File, Option<workspace::Moment>);
 
+/// The paths a sync cut short wrote (`ws.cut_wrote` and what the arrival noted) that the
+/// workspace did nothing of its own to since: every commit of its own not pushed (`mine`), its
+/// head and its file on disk have each either what the path had where the two last agreed
+/// (`common`) or what the sync wrote. Git's own history commands over a cut sync make such
+/// versions: `git commit -a` took in what nv had half written, `git revert` or `git reset --soft`
+/// took it out again. None of that is the writer's: the ref's change stands, as it would had the
+/// sync not been cut short (seventy-ninth round: a commit of nothing but nv's write was dropped as
+/// the ref's commit made again, and its revert published on the ref's; a removal committed and
+/// reverted was published as the writer's file; a revert taken back to the index published).
+/// Only a path the sync wrote as the ref has it (`tip_root`) is one: a version merged with the
+/// writer's own work carries that work, and taking it for the sync's would drop it (seventy-ninth
+/// round, found by the suite: an uncommitted edit carried to where the ref moved its file was
+/// written over). Each with what the sync wrote, `None` for a removal.
+fn untouched_since_cut(
+  store: &mut Store,
+  ws: &Workspace,
+  common: Option<Id>,
+  mine: &[Id],
+  head_root: Option<Id>,
+  tip_root: Option<Id>,
+) -> Result<std::collections::HashMap<Vec<u8>, Option<Entry>>> {
+  let mut wrote = ws.cut_wrote.clone();
+  wrote.extend(arrived(ws));
+  let mut out = std::collections::HashMap::new();
+  if wrote.is_empty() {
+    return Ok(out);
+  }
+  let from = match common {
+    Some(id) => root_of(store, &id)?,
+    None => None,
+  };
+  let mut changes: Vec<Vec<Change>> = Vec::new();
+  for id in mine {
+    changes.push(Commit::load(store, id)?.changes);
+  }
+  let at = |store: &mut Store, root: Option<Id>, path: &[u8]| -> Result<Option<Entry>> {
+    match root {
+      Some(root) => crate::manifest::lookup(store, root, path),
+      None => Ok(None),
+    }
+  };
+  'paths: for (path, written) in wrote {
+    let written = written.map(|(mode, id)| Entry { mode, id });
+    let pre = at(store, from, &path)?;
+    if written.is_some_and(|e| e.is_dir()) || pre.is_some_and(|e| e.is_dir()) || pre == written {
+      continue;
+    }
+    if at(store, tip_root, &path)? != written {
+      continue;
+    }
+    let either = |e: Option<Entry>| e == pre || e == written;
+    for commit in &changes {
+      for (other, entry) in commit {
+        if *other == path {
+          if !either(*entry) {
+            continue 'paths;
+          }
+        } else if paths_conflict(other, &path) {
+          continue 'paths;
+        }
+      }
+    }
+    if !either(at(store, head_root, &path)?) || workspace::link_on_the_way(&ws.root, &path).is_some() {
+      continue;
+    }
+    let on_disk = match workspace::content_at(&ws.root, &path) {
+      Ok(Some((mode, bytes))) => Some(Entry { mode, id: crate::store::object_id(Kind::Blob, &bytes) }),
+      Ok(None) => None,
+      Err(_) => continue,
+    };
+    if either(on_disk) {
+      out.insert(path, written);
+    }
+  }
+  Ok(out)
+}
+
 fn arrive_from(
   store: &mut Store,
   ws: &mut Workspace,
@@ -3890,7 +4036,7 @@ fn arrive_from(
   // killed after it landed): the ref's commits since the common point, in order, that are these
   // commits again (the same message, the same changes) on whatever the server put them on. The
   // last of them is where the two agree now, and only what came after is this workspace's to merge.
-  let (mine_since, own_landed, strict_landed, refs) = {
+  let (mine_since, own_landed, strict_landed, refs, untouched) = {
     let walk = |store: &mut Store, from: Option<Id>| -> Result<Vec<Id>> {
       let mut out = Vec::new();
       let mut at = from;
@@ -3905,6 +4051,9 @@ fn arrive_from(
       Ok(out)
     };
     let (mine, refs) = (walk(store, ws.base)?, walk(store, Some(tip))?);
+    let head_root = root(store, ws.head)?;
+    let tip_root = root(store, Some(tip))?;
+    let untouched = untouched_since_cut(store, ws, common, &mine, head_root, tip_root)?;
     let key = |store: &mut Store, id: &Id| -> Result<(Vec<u8>, Vec<Change>)> {
       let commit = Commit::load(store, id)?;
       Ok((commit.rest, commit.changes))
@@ -3932,7 +4081,10 @@ fn arrive_from(
             })
           || settled_from(store, url, own, &candidate)?
           || replayed_from(store, url, own, &candidate)?;
-        if its_own || (!wanted.1.is_empty() && changes == wanted.1) {
+        // Not where all it changed is what a sync cut short wrote, left as it wrote it: that is
+        // a commit of Git's of nv's half-written files, and no change of the workspace's own.
+        let made_of_the_cut = !wanted.1.is_empty() && wanted.1.iter().all(|(path, entry)| untouched.get(path) == Some(entry));
+        if its_own || (!wanted.1.is_empty() && changes == wanted.1 && !made_of_the_cut) {
           matched = Some((*own, candidate));
           count += 1;
           if its_own {
@@ -3943,7 +4095,7 @@ fn arrive_from(
       }
       break;
     }
-    (mine, matched.map(|(own, on_ref)| (own, on_ref, count)), strict, refs)
+    (mine, matched.map(|(own, on_ref)| (own, on_ref, count)), strict, refs, untouched)
   };
   // A merge among this workspace's commits that brought in commits of the ref (Git's own `git pull
   // --no-rebase` beside nv): made again on the tip as its changes against its first parent, it
@@ -4108,6 +4260,12 @@ fn arrive_from(
   // What the files have become since the last commit made here: kept apart from that commit all
   // the way through. Merged with theirs as if it were committed, it would come out committed.
   let mut unpublished = diff_keeping(store, base_root, head_root, &whole)?;
+  // What a sync cut short wrote and nothing of the workspace's own changed since is not its
+  // change, committed or not: the ref's is written.
+  if !untouched.is_empty() {
+    published.retain(|(path, _)| !untouched.contains_key(path));
+    unpublished.retain(|(path, _)| !untouched.contains_key(path));
+  }
   // The commits made here and not yet on the ref.
   let still_mine = mine_since - own_landed.map_or(0, |(_, _, count)| count);
   let chain = |_: &mut Store| -> Result<usize> { Ok(still_mine) };
@@ -5206,62 +5364,92 @@ fn arrive_from(
       if wrote.contains_key(&path)
         && let Ok(disk) = &disk
       {
-        match outcome.remove(&path) {
-          // Left for a person, as it was or edited since: still to be settled, and with the
-          // markers it was written with. Put back as committed, it is the edit taken back.
-          Some(Outcome::Both(..)) if let Some(placed) = edit_taken_back(store, ws, &path, Some(on_disk), base_root, new)? => {
-            index.insert(path.clone(), crate::index::Indexed { size: 0, mtime: 0, ctime: 0, ..placed });
-            done.edit_taken_back.push(name(&path));
-          }
-          Some(Outcome::Both(..)) => {
-            match new {
-              Some(new) => index.insert(path.clone(), crate::index::Indexed { entry: new, size: 0, mtime: 0, ctime: 0 }),
-              None => index.remove(&path),
+        // Taken in and back again by Git's own commands since, as the sync wrote it and as it
+        // was: put as the ref has it, and said.
+        let disk_entry = disk.as_ref().map(|(mode, bytes)| Entry { mode: *mode, id: crate::store::object_id(Kind::Blob, bytes) });
+        if untouched.contains_key(&path) && disk_entry != new && new.is_none_or(|e| !e.is_dir()) {
+          outcome.remove(&path);
+          match new {
+            Some(new) => {
+              let placed = workspace::place(store, &ws.root, &path, new)?;
+              index.insert(path.clone(), crate::index::Indexed { size: 0, mtime: 0, ctime: 0, ..placed });
             }
-            if let Some(length) = wrote_markers.get(&path) {
-              given.insert(path.clone(), *length);
-            }
-            done.conflicts.push(name(&path));
-          }
-          // A file it wrote over a change of the writer's (merged with it, or put back where the
-          // writer had removed it), written since as the workspace had committed it: the change
-          // taken back, as with a file left with both versions.
-          // The writer's removal, put back by the try cut short, is in what it noted to say: the
-          // head had the file still.
-          _ if let Some(placed) = edit_taken_back(
-            store,
-            ws,
-            &path,
-            Some(if removal_put_back.contains(&name(&path)) { None } else { on_disk }),
-            base_root,
-            new,
-          )? =>
-          {
-            index.insert(path.clone(), crate::index::Indexed { size: 0, mtime: 0, ctime: 0, ..placed });
-            let said = name(&path);
-            done.put_back.retain(|other| *other != said);
-            done.edit_taken_back.push(said);
-          }
-          _ => {
-            let ours = match disk {
-              Some((mode, bytes)) => Some(Entry { mode: *mode, id: store.put(Kind::Blob, bytes, on_disk.map(|e| e.id))? }),
-              None => None,
-            };
-            // The index has what the arrival wrote, as it would had it not been cut short; the
-            // time is in doubt, so the file is read once more (eighth pass: left at what the file
-            // was before, a file the arrival wrote was a change nobody made).
-            match wrote.get(&path).copied().flatten() {
-              Some((mode, id)) => {
-                index.insert(path.clone(), crate::index::Indexed { entry: Entry { mode, id }, size: 0, mtime: 0, ctime: 0 })
-              }
-              None => index.remove(&path),
-            }
-            if ours != new {
-              pending.push((path.clone(), ours));
+            None => {
+              let file = ws.root.join(workspace::to_path(&path));
+              std::fs::remove_file(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+              index.remove(&path);
             }
           }
+          let said = name(&path);
+          done.put_back.retain(|other| *other != said);
+          done.stood_over.retain(|other| *other != said);
+          done.undone_by_git.push(said);
+          continue;
         }
-        continue;
+        // Merged now with both versions where the arrival wrote no markers: the file is not
+        // what the arrival left for a person, and both versions are written now, as a sync
+        // begun now writes them (seventy-ninth round: the writer had committed a whole file of
+        // its own over what the arrival wrote cleanly, and the finish took that for the
+        // arrival's markers, settled; the ref's version was written over it).
+        let late_clash = matches!(outcome.get(&path), Some(Outcome::Both(..))) && !wrote_markers.contains_key(&path);
+        if !late_clash {
+          match outcome.remove(&path) {
+            // Left for a person, as it was or edited since: still to be settled, and with the
+            // markers it was written with. Put back as committed, it is the edit taken back.
+            Some(Outcome::Both(..)) if let Some(placed) = edit_taken_back(store, ws, &path, Some(on_disk), base_root, new)? => {
+              index.insert(path.clone(), crate::index::Indexed { size: 0, mtime: 0, ctime: 0, ..placed });
+              done.edit_taken_back.push(name(&path));
+            }
+            Some(Outcome::Both(..)) => {
+              match new {
+                Some(new) => index.insert(path.clone(), crate::index::Indexed { entry: new, size: 0, mtime: 0, ctime: 0 }),
+                None => index.remove(&path),
+              }
+              if let Some(length) = wrote_markers.get(&path) {
+                given.insert(path.clone(), *length);
+              }
+              done.conflicts.push(name(&path));
+            }
+            // A file it wrote over a change of the writer's (merged with it, or put back where the
+            // writer had removed it), written since as the workspace had committed it: the change
+            // taken back, as with a file left with both versions.
+            // The writer's removal, put back by the try cut short, is in what it noted to say: the
+            // head had the file still.
+            _ if let Some(placed) = edit_taken_back(
+              store,
+              ws,
+              &path,
+              Some(if removal_put_back.contains(&name(&path)) { None } else { on_disk }),
+              base_root,
+              new,
+            )? =>
+            {
+              index.insert(path.clone(), crate::index::Indexed { size: 0, mtime: 0, ctime: 0, ..placed });
+              let said = name(&path);
+              done.put_back.retain(|other| *other != said);
+              done.edit_taken_back.push(said);
+            }
+            _ => {
+              let ours = match disk {
+                Some((mode, bytes)) => Some(Entry { mode: *mode, id: store.put(Kind::Blob, bytes, on_disk.map(|e| e.id))? }),
+                None => None,
+              };
+              // The index has what the arrival wrote, as it would had it not been cut short; the
+              // time is in doubt, so the file is read once more (eighth pass: left at what the file
+              // was before, a file the arrival wrote was a change nobody made).
+              match wrote.get(&path).copied().flatten() {
+                Some((mode, id)) => {
+                  index.insert(path.clone(), crate::index::Indexed { entry: Entry { mode, id }, size: 0, mtime: 0, ctime: 0 })
+                }
+                None => index.remove(&path),
+              }
+              if ours != new {
+                pending.push((path.clone(), ours));
+              }
+            }
+          }
+          continue;
+        }
       }
       if let (Ok(disk), Some(target)) = (disk, target) {
         let disk_id = disk.as_ref().map(|(mode, bytes)| (*mode, crate::store::object_id(Kind::Blob, bytes)));

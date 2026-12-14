@@ -8052,3 +8052,46 @@ server, on a local server.
   among 6,000 are written down (`docs/server.md`, `docs/limitations.md`).
 
 Work was lost four times, and the seventy-eighth is not counted as clean.
+
+## The seventy-ninth round
+
+Four reviewers on e2353b2, in the safe range: beside Git, many writers and snapshots each with
+a random tester and an oracle of its own, and the server given its address and nothing else.
+
+- **Beside Git**, against real Git in a twin directory:
+  - **Work lost.** After a sync cut short, Git's history over what the sync wrote took the
+    ref's change back on the next push: a `git commit` of only the file the sync wrote and its
+    `git revert`, the same for a file the sync removed, and a revert taken off with `git reset
+    --soft HEAD~1`. A path the sync cut short wrote, which every commit of the writer's, the
+    head and the disk hold as it was before or as the sync wrote it, is no change of the
+    writer's, and the ref's version is written
+    (`git_history_over_a_cut_sync_does_not_take_the_refs_change_back`).
+  - **Work lost.** A whole file committed with Git over a sync cut short, where the ref had
+    changed it too, was taken for the sync's own write and overwritten. It now stands as a
+    clash with both versions in the file, as Git's rebase leaves it
+    (`a_whole_file_committed_with_git_over_a_cut_sync_is_kept`).
+- **Snapshots, restores and kills**, against a model of what each state should hold:
+  - **Work lost**, brought by the seventy-eighth round's fix: an own commit settled as the
+    writer's own version after a sync cut short was taken for an edit taken back, and the
+    ref's version written over it (`an_own_commit_settled_as_its_own_after_a_cut_sync_is_kept`).
+  - **Work lost.** A removal, a directory or a mode taken back between two cut syncs kept the
+    writer's version as a change; only a file's content had been seen as taken back
+    (`a_change_taken_back_after_a_cut_sync_lets_the_refs_removal_directory_or_mode_in`).
+  - A path both put back and stood over after two cut syncs was named twice with opposite
+    advice; it is named once (`a_path_put_back_after_two_cut_syncs_is_named_once`).
+- **Many writers**, against a model of the ref: a workspace's own commit pushed to a new ref
+  and then followed back to the ref it came from was taken as a commit fetched from the other
+  ref, and the push refused (`a_workspaces_own_commit_pushed_to_a_new_ref_goes_back_with_it`).
+- **The server, given its address and nothing else**: nothing wrong; how a withdrawal answers
+  for a sending that was promoted, and a push refused for the rule just before it was taken
+  away, are written down (`docs/server.md`).
+
+- **Found by the suite** while the fixes were checked: the first form of the fix above took a
+  path the cut sync wrote as untouched when the sync had written the writer's own edit into it
+  (an edit carried to where the ref moved its file), and wrote the ref's version over the edit.
+  A path is taken as untouched only where the sync wrote it as the ref has it
+  (`a_sync_carrying_edits_to_a_moved_file_killed_on_the_way_is_finished`). And `nv git show
+  HEAD:/<path>` said the path was not in the commit where Git, finding it on disk at the root of
+  the machine, says it exists on disk; nv looks there too (case 27).
+
+Work was lost four times, and the seventy-ninth is not counted as clean.

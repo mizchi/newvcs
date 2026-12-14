@@ -2494,6 +2494,13 @@ fn caught_up(store: &mut Store, ws: &mut Workspace) -> Result<remote::Synced> {
 }
 
 fn describe(s: &remote::Synced, root: &Path) -> String {
+  // A path named both as put back as the ref has it and as left as the writer's: one of the two is
+  // what is on disk, and only that one is said (seventy-ninth round: the two told the writer to do
+  // opposite things of one file). A regular file there is the ref's, put back.
+  let both: Vec<&String> = s.put_back.iter().filter(|p| s.stood_over.contains(p)).collect();
+  let is_file = |path: &String| std::fs::symlink_metadata(root.join(path)).is_ok_and(|meta| meta.is_file());
+  let put_back: Vec<String> = s.put_back.iter().filter(|p| !both.contains(p) || is_file(p)).cloned().collect();
+  let stood_over: Vec<String> = s.stood_over.iter().filter(|p| !both.contains(p) || !is_file(p)).cloned().collect();
   let nothing = s.commits == 0
     && s.written == 0
     && s.removed == 0
@@ -2508,6 +2515,7 @@ fn describe(s: &remote::Synced, root: &Path) -> String {
     && s.written_late.is_empty()
     && s.put_back.is_empty()
     && s.edit_taken_back.is_empty()
+    && s.undone_by_git.is_empty()
     && s.taken_back.is_empty();
   if nothing && s.conflicts.is_empty() && s.cancelled == 0 && s.superseded == 0 && s.folded <= 1 && s.before.is_none() {
     return if s.finished {
@@ -2606,16 +2614,22 @@ fn describe(s: &remote::Synced, root: &Path) -> String {
       s.cancelled
     ));
   }
-  if !s.put_back.is_empty() {
+  if !put_back.is_empty() {
     text.push_str(&format!(
       "\nremoved here since the sync was cut short, and changed on the ref: {}. Put back as the ref has it: remove it again to remove it, with what the ref brought",
-      s.put_back.join(", ")
+      put_back.join(", ")
     ));
   }
   if !s.edit_taken_back.is_empty() {
     text.push_str(&format!(
       "\nchanged here and not committed, and taken back since the sync was cut short to what was committed: {}. That is no change of yours there, so the ref's change is written (what was there is the committed version)",
       s.edit_taken_back.join(", ")
+    ));
+  }
+  if !s.undone_by_git.is_empty() {
+    text.push_str(&format!(
+      "\nwritten by the sync cut short, and taken back since to what it was before (by an edit, or by Git's commands that took it in and out again), with nothing of yours left in it: {}. That is no change of yours there, so the ref's change is written",
+      s.undone_by_git.join(", ")
     ));
   }
   if !s.taken_back.is_empty() {
@@ -2643,15 +2657,15 @@ fn describe(s: &remote::Synced, root: &Path) -> String {
       s.unstaged.join(", ")
     ));
   }
-  if !s.stood_over.is_empty() {
+  if !stood_over.is_empty() {
     text.push_str(&format!(
-      "\nchanged here while the sync was cut short, and not to be merged with what the ref brought: {}. Each is left as it is on disk, a change not committed on top of the ref's: commit it to keep it, or `nv git restore <path>` (`git restore <path>` beside Git) to take the ref's, where a directory or a link of yours that stands at the path is moved away first",
-      s.stood_over.join(", ")
+      "\nchanged here while the sync was cut short, and not to be merged with what the ref brought: {}. Each is left as it is on disk, a change not committed on top of the ref's: commit it to keep it, or `nv git restore <path>` (`git restore <path>` beside Git) to take the ref's, where a directory or a link of yours that stands at the path, or a file of yours where one of its directories should be, is moved away first",
+      stood_over.join(", ")
     ));
   }
   if !s.saved_while_writing.is_empty() {
     text.push_str(&format!(
-      "\nsaved here while the sync wrote, and not to be merged with what the ref brought: {}. Each is left as it is on disk, a change not committed on top of the ref's: commit it to keep it, or `nv git restore <path>` (`git restore <path>` beside Git) to take the ref's, where a directory or a link of yours that stands at the path is moved away first",
+      "\nsaved here while the sync wrote, and not to be merged with what the ref brought: {}. Each is left as it is on disk, a change not committed on top of the ref's: commit it to keep it, or `nv git restore <path>` (`git restore <path>` beside Git) to take the ref's, where a directory or a link of yours that stands at the path, or a file of yours where one of its directories should be, is moved away first",
       s.saved_while_writing.join(", ")
     ));
   }
