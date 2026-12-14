@@ -8495,3 +8495,63 @@ random.
 
 Work was lost beside Git and in the snapshots, and the eighty-seventh round is not counted as
 clean.
+
+## The eighty-eighth round
+
+Four reviewers on e1b1a69, in the safe range. Beside Git: about 75 runs of 21 Git commands in
+the restore and sync windows against three Git twins each, 30 undo seeds (1,200 steps, 23
+kills, 56 undos), last round's repros 19 times. Many writers: 109 seeds, 56,620 commands, 808
+kills, 7,456 pushes, 3,994 syncs. Snapshots: 1,096 seeds, about 1.02 million commands, 9,657
+kills and about 2,000 more at chosen system calls, 26,421 restores, 375 forks. The server:
+about 6,800 requests of new probes and fuzzers, and about 10,000 of the older ones again. The
+local server stopped answering for about 25 minutes in the middle of the round (the server's
+finding below), and what ran in that time was set aside.
+
+- **Beside Git**, against real Git in a twin directory:
+  - **Work lost.** `git mv` or `git rm` of a path while a sync wrote the ref's version of it
+    took the other writer's version off the ref with the next commit: the sync put the ref's
+    entry back into Git's index without a word, and the file was not on disk. A path staged
+    anew in a sync's window is now unstaged and kept as a state, and the sync names it, as it
+    does for what was staged before it began
+    (`beside_git_a_path_staged_anew_in_a_syncs_window_is_kept_and_said`).
+  - **Work lost.** A version staged with `git add` in that window, and then edited on disk, was
+    dropped from Git's index: the same test keeps it, and the state it is kept in writes it out.
+  - **Work lost.** `nv adopt <dir> --undo` took a version Git holds only as a clean filter made
+    it for the version itself, and let go of the only copy of what was recorded. A filtered
+    version counts as Git's only where Git's smudge of it gives back the recorded bytes
+    (`taking_nv_out_refuses_where_git_has_only_what_a_filter_made_of_a_version`). A CRLF file
+    under `text=auto` is not this: nv records it as Git does.
+  - A sparse checkout set in a sync's window is undone for a path the sync writes. Not fixed;
+    in `TODO.md`.
+- **Snapshots, restores and kills**:
+  - **Work lost.** A commit reset away came back when the command that made it was killed
+    between writing the workspace and noting the commit done, or when the workspace was left
+    by an older build. The note is written before the workspace moves on
+    (`a_commit_reset_away_does_not_come_back`, for `--soft`, `--mixed` and `--hard`).
+  - **Work lost.** `nv commit` with no Git beside it let go of a version only `nv git add` had
+    staged when the files had moved on since. It is kept as a state, and the command names it
+    (`nothing_to_commit_keeps_what_was_only_staged`).
+  - A restore beside Git skipped a file Git had never tracked when anything else changed in
+    Git's index while it wrote. Only a file Git's HEAD has, or one Git is merging, is left as
+    Git left it (`a_restore_writes_a_file_git_never_tracked_while_gits_index_changes`).
+  - Not fixed, in `TODO.md`: a restore to a mark of another branch moves HEAD and not the
+    branch; a killed `nv git reset` leaves the branch behind HEAD, unsaid; `nv watch --start`
+    writes into a `.nv` that is not nv's; `switch` over an untracked directory in other words
+    than Git's; a restore onto a commit reset away says nothing of it.
+- **Many writers**, against a model of the ref: nothing lost. Not fixed, in `TODO.md`: after
+  `reset --hard` to a commit of the workspace's own as it was made, push and sync send the
+  writer to each other; a commit that copies the ref's file puts back a line another writer
+  removed since, where Git's rebase drops it as applied; a merge refusal names `nv sync` where
+  the workspace follows another ref.
+- **The server, given its address and nothing else**: a push from behind that clashed on many
+  paths cost the paths times the changes since its base, and held every repository while it
+  did: 11 s for 8,000 paths, and the 90,000 paths of an older probe held the local server for
+  about 25 minutes, where the last round answered in 10.9 s. The clash of a path under another
+  spelling was one statement with an OR of every spelling on its way, which SQLite answered by
+  reading every row the ref had changed. Each spelling is its own lookup by the key now
+  (`a push from behind that clashes on many paths asks of each path by its own key`, in
+  `server/test/repo.test.ts`): 8,000 paths in 1.0 s, and the 90,000 in 9.7 s, on the local
+  server (workerd, 4-core Linux VM).
+
+Work was lost beside Git and in the snapshots, and the eighty-eighth round is not counted as
+clean.

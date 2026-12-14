@@ -3531,6 +3531,37 @@ pub fn staged_entries_in_git(store: &mut Store, root: &Path, paths: &[Vec<u8>]) 
   Ok(paths.iter().map(|path| (path.clone(), found.remove(path).flatten())).collect())
 }
 
+/// Whether Git's index has at `path`, or below it, something other than Git's HEAD: staged and not
+/// committed. Not where HEAD is unborn, nor where the path is unmerged (Git is in a merge of it).
+pub fn staged_apart_in_git(root: &Path, path: &[u8]) -> Result<bool> {
+  use std::os::unix::ffi::OsStrExt;
+  if unmerged_in_git(root, path)? {
+    return Ok(false);
+  }
+  let mut joined = path.to_vec();
+  joined.push(0);
+  let named = literally(&joined);
+  let named = named.split(|&b| b == 0).find(|p| !p.is_empty()).unwrap_or(path);
+  let out = looking(git(root))
+    .args(["diff-index", "--cached", "--quiet", "HEAD", "--"])
+    .arg(std::ffi::OsStr::from_bytes(named))
+    .output()
+    .map_err(|e| format!("cannot run git: {e}"))?;
+  match out.status.code() {
+    Some(0) => Ok(false),
+    Some(1) => Ok(true),
+    // No HEAD to compare with: nothing committed to stand apart from.
+    _ => Ok(false),
+  }
+}
+
+/// Whether Git's commit `oid` has a file or directory at `path`.
+pub fn in_git_commit(root: &Path, oid: &str, path: &[u8]) -> Result<bool> {
+  let spec = format!("{oid}:{}", String::from_utf8_lossy(path));
+  let out = looking(git(root)).args(["cat-file", "-e", &spec]).output().map_err(|e| format!("cannot run git: {e}"))?;
+  Ok(out.status.success())
+}
+
 /// Whether Git's index has `path` unmerged: a merge, cherry-pick or the like stopped with it.
 pub fn unmerged_in_git(root: &Path, path: &[u8]) -> Result<bool> {
   use std::os::unix::ffi::OsStrExt;
@@ -5616,8 +5647,15 @@ fn only_nv_holds(root: &Path) -> Result<Vec<(String, Id)>> {
       if filtered.contains(&path) {
         let named = String::from_utf8_lossy(&path).into_owned();
         let oid = ask_git(root, &["hash-object", "--path", &named, "--stdin"], &bytes, "git hash-object")?;
-        wanted.push((path.clone(), String::from_utf8_lossy(&oid).trim().to_string(), state));
-        continue;
+        let oid = String::from_utf8_lossy(&oid).trim().to_string();
+        // Git has the version only where what it gives back of that object at that path is the
+        // version: a filter that does not keep the bytes (one that scrubs a word) leaves Git with
+        // something else (eighty-eighth round: taken for the version, the only copy was taken).
+        let back = ask_git_given(root, &["cat-file", "--filters", &format!("--path={named}"), &oid], b"")?;
+        if back.as_deref() == Some(bytes.as_slice()) {
+          wanted.push((path.clone(), oid, state));
+          continue;
+        }
       }
       let mut h = Sha1::new();
       h.update(format!("blob {}\0", bytes.len()).as_bytes());
@@ -5709,6 +5747,13 @@ fn only_nv_holds(root: &Path) -> Result<Vec<(String, Id)>> {
 static GIT_ASKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn ask_git(root: &Path, args: &[&str], input: &[u8], what: &str) -> Result<Vec<u8>> {
+  ask_git_given(root, args, input)?
+    .ok_or_else(|| format!("{what} could not say which of the files nv recorded Git has: nothing was touched"))
+}
+
+/// What Git answers, or nothing where it does not answer (an object it does not have).
+fn ask_git_given(root: &Path, args: &[&str], input: &[u8]) -> Result<Option<Vec<u8>>> {
+  let what = format!("git {}", args.first().copied().unwrap_or_default());
   // Outside the workspace: an undo that is refused leaves `.nv` as it found it, times and all
   // (eighty-sixth round).
   let _ = root;
@@ -5722,15 +5767,12 @@ fn ask_git(root: &Path, args: &[&str], input: &[u8], what: &str) -> Result<Vec<u
   let ran = crate::limits::run(
     git(root).args(args).stdin(stdin).stdout(stdout).stderr(std::process::Stdio::null()),
     crate::limits::command(),
-    what,
+    &what,
   );
   let answered = std::fs::read(&answer).unwrap_or_default();
   let _ = std::fs::remove_file(&ask);
   let _ = std::fs::remove_file(&answer);
-  if !ran?.success() {
-    return Err(format!("{what} could not say which of the files nv recorded Git has: nothing was touched"));
-  }
-  Ok(answered)
+  Ok(ran?.success().then_some(answered))
 }
 
 /// Where `.nv` goes, whole, when nv is taken out: into Git's directory, so that a kill after the

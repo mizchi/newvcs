@@ -556,10 +556,14 @@ export class Repo extends DurableObject<Env> {
       }
       for (let from = 0; from === 0 || from < dirs.length; from += (PARAMS_MAX - 3) >> 1) {
         const part = dirs.slice(from, from + ((PARAMS_MAX - 3) >> 1));
-        const twins = part.map((_, i) => ` OR (folded = ?${2 * i + 4} AND path != ?${2 * i + 5})`).join("");
+        // Each spelling a lookup of its own by the key: one OR of them was answered by reading every
+        // row the ref had changed (eighty-eighth round: 8,000 clashing paths behind 8,000 changes
+        // took 11 s, and every repository waited).
+        const one = (folded: string, other: string) => `EXISTS (SELECT 1 FROM changed_folded WHERE ref = ?1 AND folded = ${folded} AND seq > ?2${other})`;
+        const terms = [...(from === 0 ? [one("?3", "")] : []), ...part.map((_, i) => one(`?${2 * i + 4}`, ` AND path != ?${2 * i + 5}`))];
         const found = sql
           .exec(
-            `SELECT 1 FROM changed_folded WHERE ref = ?1 AND seq > ?2 AND (${from === 0 ? "folded = ?3" : "0"}${twins}) LIMIT 1`,
+            `SELECT 1 WHERE ${terms.join(" OR ")}`,
             ref,
             since,
             folded(path),

@@ -1,5 +1,27 @@
 # TODO
 
+## From the eighty-eighth round
+
+- Beside Git, `git sparse-checkout set` run in a sync's window is undone for a path the sync
+  writes: the file is written and the skip-worktree bit cleared. Nothing is lost.
+- A restore to a mark made on another branch, or before `nv git commit --amend`, moves HEAD and
+  leaves the branch where it was; the next `nv commit` moves the branch onto the mark's commit.
+- `nv git reset` killed once the workspace moved leaves "On branch main" with HEAD not the
+  branch's commit, and nothing says so; `nv status` and `nv git log` do not put it right.
+- `nv watch --start` writes `watch.expected` and `watch.log` into a `.nv` that is not nv's, where
+  every other command refuses it without writing.
+- `nv git switch` over an untracked directory is refused in other words than Git's ("Updating the
+  following directories would lose untracked files in them").
+- A restore that puts HEAD back on a commit `nv git reset --hard` took away does not say so.
+- After `nv git reset --hard` to a commit of the workspace's own as it was made (not as it landed
+  on a newer tip), push names `nv sync` and sync refuses as "started from other commits", each
+  sending to the other; `nv remote <dir> <url> <ref>` gets out, and neither names it.
+- A commit of a file made exactly as the ref had it after another writer's commit, synced after
+  that writer removed a line again, puts the line back: the three-way merge takes the copy for a
+  change of this workspace's. `git pull --rebase` drops such a commit as already applied.
+- `nv git merge <branch>` refused with "`nv sync` takes in what the ref has" where the workspace
+  follows another ref than the branch's: the sync does not lead out.
+
 ## From the eighty-seventh round
 
 - A server keeping a repository from before this round fills `changed_folded` from `changed`

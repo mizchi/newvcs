@@ -1240,6 +1240,10 @@ fn run(args: &[String]) -> Result<()> {
       let committer = signature(&ws, "COMMITTER")?;
       let rest = format!("author {author}\ncommitter {committer}\n\n{}\n", message.trim_end()).into_bytes();
       let based = ws.base;
+      // What `nv git` staged and neither the files nor what is recorded have is kept as a state
+      // before the commit spends the staging, and said (eighty-eighth round: a version staged and
+      // then edited on disk was let go by the commit of the files, unsaid).
+      let kept_staged = workspace::keep_staged(&mut store, &ws, AUTHOR)?;
       match workspace::commit_saying(&mut store, &mut ws, AUTHOR, rest, look(3))? {
         Some(id) => {
           workspace::take_branch_along(&mut store, &ws, based)?;
@@ -1247,6 +1251,14 @@ fn run(args: &[String]) -> Result<()> {
           let _ = std::fs::remove_file(ws.root.join(".nv").join("git-staged"));
           newvcs::colocated::published(&mut store, &ws)?;
           println!("{} in {:.0} ms", hex(&id), ms(started));
+          if let Some(kept) = kept_staged {
+            println!(
+              "what `nv git` had staged and the files no longer have is let go, and kept as {} (not published): `nv checkout {} {} <new-dir>` writes it out",
+              hex(&kept),
+              ws.store.display(),
+              hex(&kept)
+            );
+          }
         }
         // Committed already, by the runner behind writes (`[commit] each`): say so, and how to
         // give that commit the message this one was given.
@@ -1279,7 +1291,7 @@ fn run(args: &[String]) -> Result<()> {
         // What was staged and nowhere else is kept as a state before it goes, and said (eighty-seventh
         // round: a version staged and then put back on disk was in no state).
         None => {
-          let kept = workspace::keep_staged(&mut store, &ws, AUTHOR)?;
+          let kept = kept_staged;
           let _ = std::fs::remove_file(ws.root.join(".nv").join("git-staged"));
           match kept {
             Some(kept) => println!(

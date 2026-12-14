@@ -182,6 +182,51 @@ function counted<T>(r: object, run: () => T): { out: T; total: number; by: Map<s
   }
 }
 
+/// The plans SQLite makes for the statements `run` asks of the tables of what changed on a ref.
+function plansOf<T>(r: object, run: () => T): { out: T; plans: string[] } {
+  const inner = (r as { inner: object }).inner;
+  const sql = (inner as { ctx: { storage: { sql: { exec: (...a: unknown[]) => unknown } } } }).ctx.storage.sql;
+  const db = dbs.get(inner)!;
+  const exec = sql.exec;
+  const plans: string[] = [];
+  sql.exec = (...args: unknown[]) => {
+    const query = String(args[0]);
+    if (/^\s*SELECT/i.test(query) && /\bchanged(_folded)?\b/.test(query)) {
+      const values = args.slice(1).map((v) => (v instanceof ArrayBuffer ? new Uint8Array(v) : v));
+      for (const row of db.prepare(`EXPLAIN QUERY PLAN ${query}`).all(...(values as never[])) as { detail: string }[]) plans.push(row.detail);
+    }
+    return exec.apply(sql, args);
+  };
+  try {
+    return { out: run(), plans };
+  } finally {
+    sql.exec = exec;
+  }
+}
+
+test("a push from behind that clashes on many paths asks of each path by its own key", () => {
+  // Eighty-eighth round: the clash of a path and of the directories on its way under another
+  // spelling was one statement with an OR of them, which SQLite answered by reading every row the
+  // ref had changed: 8,000 clashing paths behind 8,000 changes took 11 s, and every other
+  // repository waited for it.
+  const r = repo();
+  const id = new Uint8Array(32).fill(7);
+  const placed = { id, pack: new Uint8Array(32).fill(200), at: 0, length: 10 };
+  const paths = Array.from({ length: 200 }, (_, i) => `d${i % 20}/f${i}`);
+  const commit = (parent: Uint8Array | null, message: string, mode = 0o100644) =>
+    encode({ parents: parent ? [parent] : [], rest: said(message), changes: paths.map((p) => ({ path: text(p), entry: { mode, id } })) });
+  const c1 = commit(null, "c1");
+  assert.equal(r.push("main", [c1], null, [placed]).status, "updated");
+  const c2 = commit(idOf(c1), "c2", 0o100755);
+  assert.equal(r.push("main", [c2], 0, [placed]).status, "updated");
+  const behind = encode({ parents: [idOf(c1)], rest: said("b"), changes: paths.map((p) => ({ path: text(p), entry: { mode: 0o100644, id: new Uint8Array(32).fill(9) } })) });
+  const placed9 = { ...placed, id: new Uint8Array(32).fill(9) };
+  const { out, plans } = plansOf(r, () => r.push("main", [behind], 0, [placed9]));
+  assert.equal(out.status, "conflict");
+  const byRefAlone = plans.filter((p) => (/^SCAN/.test(p) && p !== "SCAN CONSTANT ROW") || /\(ref=\?\)$/.test(p));
+  assert.deepEqual(byRefAlone, [], plans.join("\n"));
+});
+
 test("a push of one file to a ref with nothing set whole asks only what it needs", () => {
   const r = repo();
   const content = (n: number) => {

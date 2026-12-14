@@ -6025,6 +6025,31 @@ fn arrive_from(
     }
     // The look at this file done, and nothing written over it yet.
     crate::workspace::placing(&ws.root, "arrive-placing")?;
+    // Staged anew with Git while the sync wrote, of a path the ref changed, and not committed:
+    // before the sync it would have been refused; now it is too late, and it is done as when it
+    // is too late to refuse. What was staged is kept as a state at once, before Git's index takes
+    // the ref's version, and said; the ref's version is written (eighty-eighth round: a move or a
+    // new version staged in the window was dropped from Git's index unsaid, and a move left the
+    // ref's version in Git's index with no file, for the next commit to take off the ref).
+    let staged_in_window = !resuming
+      && gits_index_was.is_some()
+      && crate::colocated::gits_index_stamp(&ws.root) != gits_index_was
+      && crate::colocated::staged_apart_in_git(&ws.root, &path)?;
+    if staged_in_window {
+      let entry = crate::colocated::staged_entries_in_git(store, &ws.root, std::slice::from_ref(&path))?.pop().and_then(|(_, e)| e);
+      let parents = match done.unstaged_kept {
+        Some(kept) => vec![kept],
+        None => ws.head.into_iter().collect(),
+      };
+      let kept = Commit { parents, rest: rest_of_staged(author), changes: vec![(path.clone(), entry)] }.store(store)?;
+      root_of(store, &kept)?;
+      store.flush()?;
+      ws.log("unstaged", &kept)?;
+      done.unstaged_kept = Some(kept);
+      if !done.unstaged.contains(&name(&path)) {
+        done.unstaged.push(name(&path));
+      }
+    }
     match outcome.remove(&path) {
       // Both versions between markers, on disk and not recorded: theirs is what the workspace is on.
       Some(Outcome::Both(text, mode)) => {
@@ -6111,6 +6136,7 @@ fn arrive_from(
     // is the workspace's, on top of what arrives (eighty-seventh round: written, a file Git
     // removed came back; put back as Git's commit has it, one Git left was removed).
     if gits_index_was.is_some()
+      && !staged_in_window
       && on_disk.is_some_and(|e| !e.is_dir())
       && crate::colocated::gits_index_stamp(&ws.root) != gits_index_was
       && crate::colocated::staged_entries_in_git(store, &ws.root, std::slice::from_ref(&path))?

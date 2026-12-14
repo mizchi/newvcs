@@ -690,6 +690,17 @@ impl Workspace {
         _ => Ok(()),
       }
     };
+    // Moved off the commit the log names last, that commit is done, whether or not the note was
+    // written when the workspace moved onto it: noted first (eighty-eighth round: killed between
+    // the workspace's file and the note, or made by a build before the note, a commit reset away
+    // was finished again by the next command, and published).
+    if let Ok(was) = std::fs::read_to_string(self.root.join(META).join("workspace"))
+      && let Some(was) =
+        was.lines().find_map(|line| line.strip_prefix("base ")).and_then(|id| unhex(id.trim())).and_then(|b| Id::try_from(b).ok())
+      && self.base != Some(was)
+    {
+      note_done(&Some(was))?;
+    }
     if durable {
       // And a copy, for the machine that goes down with the file renamed into place and its bytes
       // not on the disk (APFS, and POSIX, promise nothing of the order): the workspace as it was
@@ -7759,7 +7770,17 @@ fn restore_noted_as(
       // left it on disk or took it away, it is Git's now, and the restore does not write it
       // (eighty-seventh round: written back, a file Git removed came back, and the next commit
       // took Git's removal back). The state restored to still has it.
-      if index_moved && staged.is_none() && index.get(&path).is_some() {
+      // Only a file Git had: one Git never tracked is no file Git stopped tracking (eighty-eighth
+      // round: a file only nv recorded was left unwritten when Git's index changed for another,
+      // as `git status` changes it).
+      let unmerged = index_moved && staged.is_none() && crate::colocated::unmerged_in_git(&ws.root, &path)?;
+      let git_had = |path: &[u8]| -> Result<bool> {
+        match git_was.as_ref().and_then(|(_, oid)| oid.as_deref()) {
+          Some(oid) => crate::colocated::in_git_commit(&ws.root, oid, path),
+          None => Ok(false),
+        }
+      };
+      if index_moved && staged.is_none() && index.get(&path).is_some() && (unmerged || git_had(&path)?) {
         if let Some(entry) = entry {
           placed.add(path.clone(), Indexed { entry, size: 0, mtime: 0, ctime: 0 });
         } else {
@@ -7767,7 +7788,7 @@ fn restore_noted_as(
         }
         // Or Git is merging it, with conflicts (a merge, a squash, a cherry-pick stopped): no
         // entry to keep either, and the file is Git's merge.
-        let why = if crate::colocated::unmerged_in_git(&ws.root, &path)? {
+        let why = if unmerged {
           "Git is merging it, with conflicts, since the restore looked"
         } else {
           "Git stopped tracking it while the restore ran"

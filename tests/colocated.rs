@@ -388,6 +388,37 @@ fn taking_nv_out_asks_git_as_git_keeps_files() {
   assert!(out.status.success(), "{}", text(&out));
 }
 
+/// Eighty-eighth round: the undo took a version for one Git has where Git has what a clean filter
+/// made of it, and the filter does not keep the bytes (a filter that scrubs a word, as is done to
+/// keep secrets out of commits): no checkout gives it back, and the undo took the only copy. Git
+/// has a version only where what Git gives back is its bytes. (Line endings Git converts are
+/// recorded by nv as Git keeps them: nothing of nv's goes there.)
+#[test]
+fn taking_nv_out_refuses_where_git_has_only_what_a_filter_made_of_a_version() {
+  for (n, (setup, v1, v2, v3)) in [(
+    "git config filter.scrub.clean 'sed s/SECRET/xxxxxx/' && git config filter.scrub.smudge cat && echo 'f filter=scrub' > .gitattributes",
+    "k=SECRET1\\n",
+    "k=SECRET2\\n",
+    "k=SECRET3\\n",
+  )]
+  .iter()
+  .enumerate()
+  {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("colocated-undo-lossy-{n}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    ok(
+      &dir,
+      &format!("git init -q -b main . && {setup} && printf '{v1}' > f && git add -A && git commit -qm init && $NV adopt . >/dev/null"),
+    );
+    ok(&dir, &format!("printf '{v2}' > f && $NV snapshot . >/dev/null && git commit -qam v2 && printf '{v3}' > f"));
+    let out = sh(&dir, "$NV adopt . --undo");
+    assert!(!out.status.success(), "{setup}: the undo took the only copy of v2: {}", text(&out));
+    assert!(text(&out).contains("Nothing was touched") || text(&out).contains("f"), "{setup}: {}", text(&out));
+    assert!(dir.join(".nv").exists(), "{setup}");
+  }
+}
+
 /// Eighty-sixth round: adopt took a `.nv` of the writer's own that had a directory `store` in
 /// it, and a directory that was an nv workspace of its own (an `nv clone` with Git put beside it)
 /// for an adoption cut short; and an undo refused for what only nv holds wrote to the store it
@@ -2656,6 +2687,22 @@ fn a_file_git_stops_tracking_while_a_restore_writes_stays_on_disk() {
       ok(&dir, "$NV commit . after >/dev/null 2>&1; true");
       assert!(!sh(&dir, "git cat-file -e HEAD:a.txt").status.success(), "{op}: the next commit took Git's removal back");
     }
+  }
+}
+
+/// Eighty-eighth round: a file Git never tracked, recorded by nv, was left unwritten by a restore
+/// in whose window Git's index changed for something else (`git add` of another file, or only
+/// `git status` refreshing it), and the restore said Git had stopped tracking it. A file Git did
+/// not have when the restore began is no file Git stopped tracking.
+#[test]
+fn a_restore_writes_a_file_git_never_tracked_while_gits_index_changes() {
+  for (n, op) in ["git add other", "git status --short >/dev/null"].iter().enumerate() {
+    let dir = adopted(&format!("restore-window-never-tracked-{n}"));
+    ok(&dir, "echo o > other && echo u1 > u && $NV mark . k0 >/dev/null && echo u2 > u && echo a2 > a.txt && $NV snapshot . >/dev/null");
+    let out = sh(&dir, &format!("NV_PAUSE_AT=restore-placing $NV restore . k0 2>&1 & nv=$!; sleep 1; {op}; wait $nv"));
+    assert!(out.status.success(), "{op}: {}", text(&out));
+    assert_eq!(ok(&dir, "cat u"), "u1", "{op}: {}", text(&out));
+    assert!(!text(&out).contains("stopped tracking"), "{op}: {}", text(&out));
   }
 }
 

@@ -7608,6 +7608,50 @@ fn beside_git_a_file_git_stops_tracking_during_a_sync_stays_as_git_left_it() {
   }
 }
 
+/// Eighty-eighth round: a path the ref changed, staged anew with Git while a sync wrote, with no
+/// commit of Git's. Moved (`git mv`), the sync said nothing, Git's index had the ref's version
+/// with no file, and the next commit took the other writer's edit off the ref; staged as another
+/// version and edited again, the staged version was dropped from Git's index unsaid and was in no
+/// state. Before the sync the same is refused; in its window it is too late, and it is done as
+/// when it is too late to refuse: what was staged is kept as a state, said, and the ref's version
+/// is written.
+#[test]
+fn beside_git_a_path_staged_anew_in_a_syncs_window_is_kept_and_said() {
+  for (n, op) in ["git mv a.txt a2.txt", "echo G3 > a.txt && git add a.txt && echo G4 > a.txt"].iter().enumerate() {
+    let Some((root, url)) = shared_file(&format!("git-stage-mid-sync-{n}")) else { return };
+    let (code, said) = script(
+      &root,
+      &format!(
+        "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && cd ../c && echo theirs > a.txt && $NV commit . theirs >/dev/null && $NV push . >/dev/null && cd ../d && ( (NV_NO_WATCH=1 NV_PAUSE_AT=arrive-placing $NV sync . > ../sync.out 2>&1; echo end >> ../sync.out) & ) && sleep 1 && {op} && while ! grep -q '^end$' ../sync.out; do sleep 1; done && cat ../sync.out && echo a=$(cat a.txt 2>/dev/null || echo GONE) && echo staged=$(git show :a.txt 2>/dev/null || echo NONE)"
+      ),
+    );
+    assert_eq!(code, 0, "{op}: {said}");
+    assert!(
+      said.contains("a=theirs\n") && said.contains("staged=theirs\n"),
+      "{op}: the ref's version is not where Git and nv have it: {said}"
+    );
+    assert!(said.contains("unstaged") && said.contains("a.txt"), "{op}: not said: {said}");
+    if n == 1 {
+      let kept = said.split("what was staged of them is kept as ").nth(1).map(|rest| rest[..64].to_string()).expect(&said);
+      let (code, back) = script(&root, &format!("cd d && $NV checkout .nv/store {kept} ../back >/dev/null && cat ../back/a.txt"));
+      assert_eq!(code, 0, "{back}");
+      assert_eq!(back.trim(), "G3", "the staged version is not in the state: {said}");
+    } else {
+      // The move stands as staged: the file moved to has what it had.
+      let (code, moved) = script(&root, "cd d && cat a2.txt && git show :a2.txt");
+      assert_eq!(code, 0, "{moved}");
+      assert_eq!(moved, "one\none\n", "{said}");
+      // Committed and pushed, the other writer's edit is still on the ref.
+      let (code, pushed) = script(
+        &root,
+        "cd d && $NV commit . moved >/dev/null && $NV push . >/dev/null && cd ../c && $NV sync . >/dev/null 2>&1 && echo a=$(cat a.txt)",
+      );
+      assert_eq!(code, 0, "{pushed}");
+      assert!(pushed.contains("a=theirs\n"), "the other writer's edit was taken off the ref: {pushed}");
+    }
+  }
+}
+
 /// Seventy-second round: in a sync's window Git ran a cherry-pick of two whose first step moved
 /// HEAD and whose second stopped on another file, with a file the ref had changed staged clean.
 /// The sync's end put the file "back as Git's commit has it", HEAD's, over the version the second

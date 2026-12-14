@@ -506,6 +506,19 @@ fn a_commit_reset_away_does_not_come_back() {
     "mkdir w && cd w && $NV git init -q -b main . && echo a > a && $NV commit . c1 >/dev/null && echo b1 > b && $NV snapshot . >/dev/null && $NV git add b && $NV git commit -q -m c2 && $NV git switch -q -c side HEAD~1 && $NV status . >/dev/null 2>&1; true",
   );
   assert_eq!(ok(&dir.join("w"), "$NV git log --format=%s side | tr '\\n' ' '"), "c1");
+  // Eighty-eighth round: the note that a commit finished is written after the workspace's file,
+  // and a kill between the two (or a workspace whose last commit was made by a build before the
+  // note) has the commit with no note: reset away, it came back. Moved off, it is noted.
+  for reset in ["--soft", "--mixed", "--hard"] {
+    let dir = fresh(&format!("reset-away-unnoted{reset}"));
+    ok(
+      &dir,
+      &format!(
+        "mkdir w && cd w && $NV git init -q -b main . && echo a > a && $NV commit . c1 >/dev/null && echo TOKEN > secret && $NV snapshot . >/dev/null && $NV git add secret && $NV git commit -q -m 'add secret' && rm .nv/commit-done && $NV git reset -q {reset} HEAD~1 && rm -f secret && $NV status . >/dev/null 2>&1; true"
+      ),
+    );
+    assert_eq!(ok(&dir.join("w"), "$NV git log --format=%s | tr '\\n' ' '"), "c1", "{reset}");
+  }
 }
 
 /// Eighty-seventh round: `nv commit` that found nothing to commit let go of what `nv git` had
@@ -522,6 +535,21 @@ fn nothing_to_commit_keeps_what_was_only_staged() {
     said.split_whitespace().find(|w| w.len() == 64 && w.chars().all(|c| c.is_ascii_hexdigit())).unwrap_or_else(|| panic!("{said}"));
   ok(&dir, &format!("$NV checkout w/.nv/store {kept} out >/dev/null"));
   assert_eq!(ok(&dir, "cat out/a"), "STAGED-ONLY", "{said}");
+  // Eighty-eighth round: and a commit made of the files, with a version staged that the files no
+  // longer have, let go of it unsaid.
+  let dir = fresh("commit-over-staged");
+  let said = ok(
+    &dir,
+    "mkdir w && cd w && $NV git init -q -b main . && echo v1 > a && $NV commit . c1 >/dev/null && echo v2 > a && $NV git add a && echo v3 > a && $NV commit . c2",
+  );
+  let kept = said
+    .split_whitespace()
+    .filter(|w| w.len() == 64 && w.chars().all(|c| c.is_ascii_hexdigit()))
+    .nth(1)
+    .unwrap_or_else(|| panic!("the staged version is not said to be kept: {said}"));
+  ok(&dir, &format!("$NV checkout w/.nv/store {kept} out >/dev/null"));
+  assert_eq!(ok(&dir, "cat out/a"), "v2", "{said}");
+  assert_eq!(ok(&dir, "$NV git -C w show HEAD:a"), "v3");
 }
 
 /// Eighty-seventh round: `nv git commit --amend` where the commit amended would change nothing
