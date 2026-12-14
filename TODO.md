@@ -1,5 +1,14 @@
 # TODO
 
+## From the eighty-third round
+
+- Beside Git, `nv adopt . --undo` drops what only nv holds (an edit recorded and then written over
+  by `git checkout -- <path>`, a file nv said it kept and named the way to get back) and exits 0
+  saying "what nv had recorded is gone", naming none of it. Name what only nv holds, and refuse
+  unless asked to drop it.
+- After a push not heard back from and a reset below part of it, `nv pending` lists the commits
+  the ref has as not pushed, until the sync that the refused push names.
+
 ## From the eighty-second round
 
 - Links spelled lazily (eighty-first round) are spelled all at once by the push that reaches below

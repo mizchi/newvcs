@@ -4430,6 +4430,7 @@ fn arrive_from(
     }
     copied
   };
+  let made_again = mine_since.iter().any(|id| !refs.contains(id));
   let mine_since = mine_since.len();
   // What this workspace has to put on the tip starts after the last of those; and what they
   // changed, the ref has from this workspace, not from anyone else.
@@ -4465,7 +4466,12 @@ fn arrive_from(
     Some((_, on_ref, _)) => refs.iter().position(|id| *id == on_ref).map_or(refs.len(), |at| at + 1),
     None => 0,
   };
-  if ws.base != common && landed_upto < refs.len() {
+  // And only where something was made again: commits of the workspace's own that are all the very
+  // commits the ref has are no commits made again, whatever they leave out (eighty-third round: a
+  // reset below the second of two pushed commits not heard back from, with nothing committed
+  // since, took the first for one made again, and the sync the push named to bring the second back
+  // took it off the ref instead).
+  if ws.base != common && landed_upto < refs.len() && made_again {
     let made_here = ws.pushed_from_here();
     let own = |id: &Id| made_here.contains(&hex(id.as_slice()));
     if let Some(last) = refs.iter().rposition(own).filter(|last| *last >= landed_upto) {

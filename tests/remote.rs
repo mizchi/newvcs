@@ -11139,6 +11139,28 @@ fn commits_made_again_after_a_reset_take_back_what_they_leave_out_and_say_so() {
   }
 }
 
+/// Eighty-third round: two commits pushed and not heard back from, and a reset below the second
+/// alone, with nothing committed since. The push is refused, saying `nv sync` brings the second
+/// back; the sync took the first, still the very commit on the ref, for one made again, made it
+/// again on top, and took the second off the ref under its name. Nothing was made again: the sync
+/// brings the second back, and the ref keeps both, once each.
+#[test]
+fn a_reset_below_part_of_a_push_not_heard_back_from_is_brought_back_by_the_sync() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("below-part-unheard");
+  let (_, said) = run(
+    "w1",
+    "perl -pi -e 's/^2$/X1/' a.txt && $NV commit . X1 >/dev/null && perl -pi -e 's/^5$/X2/' a.txt && $NV commit . X2 >/dev/null && NV_DIE_AT=push-unheard $NV push . >/dev/null 2>&1; $NV git reset -q --hard HEAD~1 && $NV push . 2>&1; $NV sync . 2>&1; $NV push . 2>&1; grep -c X2 a.txt",
+  );
+  assert!(!said.contains("taken back on the ref"), "nothing was made again: {said}");
+  let (_, log) = run("w2", "$NV sync . >/dev/null && grep -c '^X' a.txt; $NV git log --format=%s");
+  assert_eq!(log.lines().next(), Some("2"), "X2 is not on the ref: {said}\n{log}");
+  assert_eq!(log.lines().filter(|l| *l == "X1").count(), 1, "X1 is on the ref other than once: {said}\n{log}");
+}
+
 /// In a view, `origin/<ref>` after a fetch is a name Git's commands take: `nv git log` fetches
 /// what Git's ids of the fetched commits need, as it does for the workspace's own (thirty-third
 /// round: `nv git log origin/main` died with "blob … is not in the store", exit 128).
