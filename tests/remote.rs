@@ -7652,6 +7652,57 @@ fn beside_git_a_path_staged_anew_in_a_syncs_window_is_kept_and_said() {
   }
 }
 
+/// Eighty-ninth round: a version staged with Git in a sync's window by roads round 88's check did
+/// not meet: staged at a path the sync had not reached and edited again (the edit took the path
+/// down the merging road), or staged at a path the sync had written already. Either way Git's
+/// index took the ref's version and the staged version was in no state. And `git stash` in the
+/// window took what the sync wrote for the writer's change; a `git mv` or `git rm` after it staged
+/// the removal of a path the ref changed, and the next commit took the other writer's change off
+/// the ref, unsaid. What Git has staged of a path the ref changed, other than what Git and nv
+/// last agreed on and what the ref has, is kept as a state before Git's index is brought along,
+/// and said; a path such a removal took off the disk gets the ref's version back.
+#[test]
+fn beside_git_what_is_staged_in_a_syncs_window_is_kept_whenever_it_was_staged() {
+  let cases = [
+    ("b.txt", "printf 'G3\\n' > b.txt && git add b.txt && printf 'G4\\n' > b.txt"),
+    (
+      "a.txt",
+      "while ! grep -q theirs a.txt; do sleep 0.1; done && git update-index --cacheinfo 100644,$(printf 'G3\\n' | git hash-object -w --stdin),a.txt",
+    ),
+    ("", "while ! grep -q theirs a.txt; do sleep 0.1; done && git stash push -q && git mv a.txt a2.txt"),
+    ("", "while ! grep -q theirs a.txt; do sleep 0.1; done && git stash push -q && git rm -q a.txt"),
+  ];
+  for (n, (staged, op)) in cases.iter().enumerate() {
+    let Some((root, url)) = shared_file(&format!("git-stage-window-{n}")) else { return };
+    let (code, said) = script(
+      &root,
+      &format!(
+        "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && echo b0 > b.txt && git add b.txt && $NV commit . b >/dev/null && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && cd ../c && echo theirs > a.txt && echo RB > b.txt && $NV commit . theirs >/dev/null && $NV push . >/dev/null && cd ../d && ( (NV_NO_WATCH=1 NV_PAUSE_AT=arrive-placing $NV sync . > ../sync.out 2>&1; echo end >> ../sync.out) & ) && sleep 1 && {op} && while ! grep -q '^end$' ../sync.out; do sleep 1; done && cat ../sync.out && echo a=$(cat a.txt 2>/dev/null || echo GONE) && echo staged=$(git show :a.txt 2>/dev/null || echo NONE)"
+      ),
+    );
+    assert_eq!(code, 0, "{op}: {said}");
+    assert!(said.contains("what was staged of them is kept as "), "{op}: not said: {said}");
+    if !staged.is_empty() {
+      let kept = said.split("what was staged of them is kept as ").nth(1).map(|rest| rest[..64].to_string()).expect(&said);
+      let (code, back) = script(&root, &format!("cd d && $NV checkout .nv/store {kept} ../back >/dev/null && cat ../back/{staged}"));
+      assert_eq!(code, 0, "{op}: {back}");
+      assert_eq!(back.trim(), "G3", "{op}: the staged version is not in the state: {said}");
+      continue;
+    }
+    assert!(
+      said.contains("a=theirs\n") && said.contains("staged=theirs\n"),
+      "{op}: the ref's version is not where Git and nv have it: {said}"
+    );
+    // Committed and pushed, the other writer's edit is still on the ref.
+    let (code, pushed) = script(
+      &root,
+      "cd d && ($NV commit . after >/dev/null 2>&1; true) && $NV push . >/dev/null && cd ../c && $NV sync . >/dev/null 2>&1 && echo a=$(cat a.txt)",
+    );
+    assert_eq!(code, 0, "{op}: {pushed}");
+    assert!(pushed.contains("a=theirs\n"), "{op}: the other writer's edit was taken off the ref: {pushed}");
+  }
+}
+
 /// Seventy-second round: in a sync's window Git ran a cherry-pick of two whose first step moved
 /// HEAD and whose second stopped on another file, with a file the ref had changed staged clean.
 /// The sync's end put the file "back as Git's commit has it", HEAD's, over the version the second

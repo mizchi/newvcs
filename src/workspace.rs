@@ -9541,7 +9541,26 @@ fn commit_killed_finished(store: &mut Store, ws: &mut Workspace) -> Result<()> {
     Some(head) => root_of(store, &head)?,
     None => None,
   };
-  if root_of(store, &made)? != head {
+  // Or the snapshots a look in Git's terms set aside, as `nv git commit` sets them aside before
+  // it commits: where nothing has moved since, the commit was made of them. Finished only by nv's
+  // own commands, which take them up again, it was HEAD behind the back of every `nv git` command
+  // after the kill, and the next push published a commit the writer had seen undone (eighty-ninth
+  // round: the file unstaged and removed, then committed and published all the same).
+  let noted = ws.root.join(META).join("folded");
+  let set_aside = match std::fs::read_to_string(&noted) {
+    Ok(text) if ws.head == ws.base => {
+      let mut words = text.split_whitespace();
+      let id = |word: Option<&str>| word.and_then(unhex).and_then(|bytes| Id::try_from(bytes).ok());
+      let (aside, from) = (id(words.next()), words.next().map(|word| if word == "-" { None } else { id(Some(word)) }));
+      match (aside, from) {
+        (Some(aside), Some(from)) if from == ws.base && store.contains(&aside) => Some(root_of(store, &aside)?),
+        _ => None,
+      }
+    }
+    _ => None,
+  };
+  let made_root = root_of(store, &made)?;
+  if made_root != head && Some(made_root) != set_aside {
     return Ok(());
   }
   // Made of everything recorded, it took in what was staged: spent, as the commit would have
@@ -9550,8 +9569,28 @@ fn commit_killed_finished(store: &mut Store, ws: &mut Workspace) -> Result<()> {
   if !crate::checks::committed_by_runner(&ws.root, &made) {
     spend_staging(ws)?;
   }
+  // Set aside, the snapshots' files left the index with them: they come back as the commit has
+  // them, the index first, as `unfold` takes them up (the files did not move).
+  if set_aside.is_some() && made_root != head {
+    let mut index = ws.load_index();
+    for (path, entry) in crate::manifest::diff(store, head, made_root)? {
+      if !crate::manifest::in_view(&ws.prefixes, &path, true) {
+        continue;
+      }
+      match entry {
+        Some(entry) => index.insert(path, Indexed { entry, size: 0, mtime: 0, ctime: 0 }),
+        None => index.remove(&path),
+      }
+    }
+    index.save()?;
+  }
   (ws.base, ws.head) = (Some(made), Some(made));
-  ws.save()
+  ws.save()?;
+  // What was set aside is in the commit now: nothing is to be taken up again.
+  if set_aside.is_some() {
+    let _ = std::fs::remove_file(&noted);
+  }
+  Ok(())
 }
 
 /// What `nv git` staged that neither the files nor the head have, kept as a state of its own and
@@ -9840,6 +9879,7 @@ pub fn commit_entries_as(
     root_of(store, &id)?;
   }
   ws.log_commits(store, &[id])?;
+  crate::limits::die_at("commit-staged-logged");
   // The files do not move with the head here: killed between the head and the index, the index
   // would say the commit before's entries of files that are the commit's, and they would be put
   // back as that commit's (seventeenth round). What the index is to say is noted first, and taken

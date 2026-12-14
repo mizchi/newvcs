@@ -3782,7 +3782,7 @@ fn index_follows_head(store: &mut Store, ws: &Workspace, keep: &std::collections
 }
 
 /// The header of the state that keeps what was staged of paths a catching-up unstaged.
-fn rest_of_staged(author: &str) -> Vec<u8> {
+pub(crate) fn rest_of_staged(author: &str) -> Vec<u8> {
   let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
   format!("author {author} {now} +0000\ncommitter {author} {now} +0000\n\nwhat was staged, unstaged by a catching-up\n").into_bytes()
 }
@@ -6027,29 +6027,16 @@ fn arrive_from(
     crate::workspace::placing(&ws.root, "arrive-placing")?;
     // Staged anew with Git while the sync wrote, of a path the ref changed, and not committed:
     // before the sync it would have been refused; now it is too late, and it is done as when it
-    // is too late to refuse. What was staged is kept as a state at once, before Git's index takes
-    // the ref's version, and said; the ref's version is written (eighty-eighth round: a move or a
-    // new version staged in the window was dropped from Git's index unsaid, and a move left the
-    // ref's version in Git's index with no file, for the next commit to take off the ref).
+    // is too late to refuse. The ref's version is written; what was staged is kept as a state
+    // before Git's index takes the ref's version, and said, as Git is brought along, whenever in
+    // the window it was staged (eighty-eighth round: a move or a new version staged in the window
+    // was dropped from Git's index unsaid, and a move left the ref's version in Git's index with
+    // no file, for the next commit to take off the ref; eighty-ninth: staged at a path the sync
+    // had written, or at one taken down another road here, the same).
     let staged_in_window = !resuming
       && gits_index_was.is_some()
       && crate::colocated::gits_index_stamp(&ws.root) != gits_index_was
       && crate::colocated::staged_apart_in_git(&ws.root, &path)?;
-    if staged_in_window {
-      let entry = crate::colocated::staged_entries_in_git(store, &ws.root, std::slice::from_ref(&path))?.pop().and_then(|(_, e)| e);
-      let parents = match done.unstaged_kept {
-        Some(kept) => vec![kept],
-        None => ws.head.into_iter().collect(),
-      };
-      let kept = Commit { parents, rest: rest_of_staged(author), changes: vec![(path.clone(), entry)] }.store(store)?;
-      root_of(store, &kept)?;
-      store.flush()?;
-      ws.log("unstaged", &kept)?;
-      done.unstaged_kept = Some(kept);
-      if !done.unstaged.contains(&name(&path)) {
-        done.unstaged.push(name(&path));
-      }
-    }
     match outcome.remove(&path) {
       // Both versions between markers, on disk and not recorded: theirs is what the workspace is on.
       Some(Outcome::Both(text, mode)) => {

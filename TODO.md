@@ -1,5 +1,28 @@
 # TODO
 
+## From the eighty-ninth round
+
+- Beside Git, `git rm --cached a; mkdir a; git add a/x` in a sync's window, where the ref changed
+  `a`: the directory stands on disk, what was staged under it is kept as a state, and the next
+  commit takes the ref's `a` off the ref. Before the sync the same is refused.
+- Beside Git, two files swapped with `git mv` in the first pause of a sync: the state kept has
+  only one of them.
+- A writer that made again a commit it had pushed (`reset --hard HEAD~1`, then a new commit) and
+  then follows a new ref begun above it is refused by push and sync for good, as "started from
+  other commits", though its own commits are in the ref's history. `nv remote <dir> <url> <old
+  ref>`, sync, push, then back to the new ref gets out; nothing names it.
+- A push that begins a ref another writer began between the look and the push is told "the
+  server does not have the commit this push would begin the ref on, though it said it had". The
+  next push says it right. Nothing is lost.
+- A commit made and reset away by a build before the eighty-eighth round is put back by this
+  build's first command: the fix of that round keeps it away only where this build noted it.
+- `nv restore` lets go of a version only `nv git add` had staged and that is neither on disk nor
+  in the head, and keeps it in no state; `nv commit` keeps such a version. `docs/limitations.md`
+  says the restore lets go of the staging, not that the version is then nowhere.
+- `nv git commit` killed after its log line is finished by the next command, `nv git` or nv's
+  own, only where it was made of the snapshots as they were: one made of a staging that differs
+  from them is never finished, and the log names a commit that is in no history.
+
 ## From the eighty-eighth round
 
 - Beside Git, `git sparse-checkout set` run in a sync's window is undone for a path the sync

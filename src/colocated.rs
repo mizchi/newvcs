@@ -359,6 +359,13 @@ fn wait_for_steps_git(root: &Path) -> Result<()> {
 /// where only its command line can be read.
 fn steps_git(root: &Path, pid: i32) -> bool {
   if let Ok(environ) = std::fs::read(format!("/proc/{pid}/environ")) {
+    // A process that is there and shows no environment is between two programs (the step's
+    // `git` given as a script that `exec`s Git), or has ended and not been reaped: the first is
+    // still the step's, and is waited for (eighty-ninth round: taken for another's, the wait
+    // ended, the index copy went, and Git committed an empty index, which removed every file).
+    if environ.is_empty() {
+      return !ended_unreaped(pid);
+    }
     let Ok(dir) = std::fs::canonicalize(root) else { return false };
     let wanted = [b"NV_PUBLISHING=".as_slice(), dir.as_os_str().as_encoded_bytes()].concat();
     return environ.split(|&b| b == 0).any(|entry| entry == wanted.as_slice());
@@ -495,6 +502,14 @@ fn clear_index_copies(nv_dir: &Path) {
   }
 }
 
+/// Whether the process of this id has ended and waits to be reaped, where the system says (Linux).
+fn ended_unreaped(pid: i32) -> bool {
+  std::fs::read_to_string(format!("/proc/{pid}/stat"))
+    .ok()
+    .and_then(|stat| stat.rsplit_once(')').map(|(_, rest)| rest.trim_start().starts_with(['Z', 'X'])))
+    .unwrap_or(true)
+}
+
 /// Whether the process of this id has ended.
 fn gone(pid: i32) -> bool {
   // SAFETY: signal 0 sends nothing; it asks whether the process is there.
@@ -578,18 +593,29 @@ fn mirror(store: &mut Store, ws: &Workspace, was: Option<Id>) -> Result<PutBack>
   // is where it was with the new commit staged, and the next command, finding nv ahead of Git,
   // does all of it again.
   let (oid, _) = crate::git::export(store, &head, &ws.root, "refs/nv/mirroring")?;
-  let put_back = put_back_undone(store, ws, was, head)?;
+  let mut put_back = put_back_undone(store, ws, was, head)?;
+  let mut lines = Vec::new();
   match was.filter(|was| *was != head) {
     // Told path by path what changed since the two agreed: Git need not compare two trees to find out.
     Some(was) => {
       let (from, to) = (root_of(store, &was)?, root_of(store, &head)?);
       let changed = crate::manifest::diff(store, from, to)?;
+      // What Git has staged of these paths since the two agreed is kept before Git's index takes
+      // nv's version of them, and said.
+      let apart = keep_staged_apart(store, ws, from, &changed)?;
+      put_back.unstaged = apart.names;
+      put_back.unstaged_kept = apart.kept;
+      // What a path held below it, as a directory staged in its place, goes with it.
+      for path in &apart.below {
+        lines.extend_from_slice(format!("0 {}\t", "0".repeat(40)).as_bytes());
+        lines.extend_from_slice(path);
+        lines.push(0);
+      }
       // What Git is told to leave as it is stays so: a path's record replaced loses it, and an
       // edit Git did not see would then be committed (sixtieth round). Read before, given again
       // after; killed in between, the flag is lost (`docs/limitations.md`).
       let paths: Vec<Vec<u8>> = changed.iter().filter(|(_, entry)| entry.is_some()).map(|(path, _)| path.clone()).collect();
       let flagged = let_be_of(&ws.root, &paths)?;
-      let mut lines = Vec::new();
       for (path, entry) in changed {
         let (mode, oid) = match entry {
           Some(entry) if entry.mode == crate::manifest::MODE_GITLINK => (entry.mode, hex(&entry.id[..20])),
@@ -640,6 +666,162 @@ fn mirror(store: &mut Store, ws: &Workspace, was: Option<Id>) -> Result<PutBack>
   let (branch, _) = git_head(&ws.root);
   write_point(&ws.root, &Point { git: Some(hex(&oid)), branch, nv: Some(head) })?;
   Ok(put_back)
+}
+
+/// What Git had staged of the paths nv changed since the two last agreed that is neither what they
+/// agreed on nor what nv has now: staged while nv wrote, in a window where it was too late to
+/// refuse. Brought along, Git's index would take nv's version and drop it unsaid; and a removal
+/// staged there (a `git mv`, a `git rm`, after a `git stash` took what nv wrote for the writer's
+/// change) would be committed next, and take another writer's change off the ref (eighty-ninth
+/// round: staged at a path the catching up had written already, or at one it had not reached and
+/// that was edited again, the staged version was in no state). What was staged is kept as a
+/// state; a file the removal took off the disk has nv's version again, as a removal staged before
+/// the catching up wrote has.
+#[derive(Default)]
+struct StagedApart {
+  /// The paths, as they are said.
+  names: Vec<String>,
+  /// The state that keeps what was staged of them.
+  kept: Option<Id>,
+  /// Entries Git's index had below one of the paths, a directory staged in place of its file: to
+  /// be taken out of Git's index with it.
+  below: Vec<Vec<u8>>,
+}
+
+fn keep_staged_apart(store: &mut Store, ws: &Workspace, from: Option<Id>, changed: &[(Vec<u8>, Option<Entry>)]) -> Result<StagedApart> {
+  use std::os::unix::ffi::OsStrExt;
+  type Form = Option<(u32, String)>;
+  /// A path as Git had it where the two agreed, as nv has it now, as Git's index has it, what the
+  /// index has below it, and whether Git is in the middle of it (unmerged) or it is a submodule.
+  #[derive(Default)]
+  struct Side {
+    was: Form,
+    now: Form,
+    staged: Form,
+    below: Vec<Vec<u8>>,
+    left: bool,
+  }
+  let plain = |entry: &Option<Entry>| entry.is_none_or(|e| !e.is_dir() && e.mode != crate::manifest::MODE_GITLINK);
+  // Each path a file, or none, on both sides: as Git would have it where the two agreed, and now.
+  let mut sides: std::collections::HashMap<Vec<u8>, Side> = std::collections::HashMap::new();
+  for (path, entry) in changed {
+    let was = match from {
+      Some(from) => crate::manifest::lookup(store, from, path)?,
+      None => None,
+    };
+    if !plain(&was) || !plain(entry) {
+      continue;
+    }
+    let mut form = |entry: Option<Entry>| -> Result<Form> {
+      Ok(match entry {
+        Some(entry) => Some((entry.mode, hex(&crate::git::git_blob_of(store, &entry.id, &mut |_, _| Ok(()))?))),
+        None => None,
+      })
+    };
+    let (was, now) = (form(was)?, form(*entry)?);
+    sides.insert(path.clone(), Side { was, now, ..Side::default() });
+  }
+  if sides.is_empty() {
+    return Ok(StagedApart::default());
+  }
+  let paths: Vec<Vec<u8>> = sides.keys().cloned().collect();
+  for some in paths.chunks(512) {
+    let mut joined = Vec::new();
+    for path in some {
+      joined.extend_from_slice(path);
+      joined.push(0);
+    }
+    let named: Vec<std::ffi::OsString> =
+      literally(&joined).split(|&b| b == 0).filter(|p| !p.is_empty()).map(|p| std::ffi::OsStr::from_bytes(p).to_os_string()).collect();
+    let out =
+      looking(git(&ws.root)).args(["ls-files", "-s", "-z", "--"]).args(&named).output().map_err(|e| format!("cannot run git: {e}"))?;
+    if !out.status.success() {
+      return Err(format!("git ls-files failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    for line in out.stdout.split(|&b| b == 0).filter(|line| !line.is_empty()) {
+      let Some(tab) = line.iter().position(|&b| b == b'\t') else { continue };
+      let (head, path) = (&line[..tab], &line[tab + 1..]);
+      let mut fields = head.split(|&b| b == b' ');
+      let (Some(mode), Some(oid), Some(stage)) = (fields.next(), fields.next(), fields.next()) else { continue };
+      let Some(mode) = std::str::from_utf8(mode).ok().and_then(|m| u32::from_str_radix(m, 8).ok()) else { continue };
+      if let Some(side) = sides.get_mut(path) {
+        // Unmerged, or a submodule: Git's own to settle, and left to it.
+        if stage != b"0" || mode == crate::manifest::MODE_GITLINK {
+          side.left = true;
+        } else {
+          side.staged = Some((mode, String::from_utf8_lossy(oid).into_owned()));
+        }
+        continue;
+      }
+      let above = path.iter().enumerate().filter(|(_, b)| **b == b'/').map(|(i, _)| &path[..i]).find(|above| sides.contains_key(*above));
+      if let Some(above) = above.map(<[u8]>::to_vec) {
+        let side = sides.get_mut(&above).expect("there");
+        if stage != b"0" || mode == crate::manifest::MODE_GITLINK {
+          side.left = true;
+        } else {
+          side.below.push(path.to_vec());
+        }
+      }
+    }
+  }
+  // Each path, what was below it, and whether Git had it staged as no file at all.
+  let mut apart: Vec<(Vec<u8>, Vec<Vec<u8>>, bool)> = sides
+    .into_iter()
+    .filter(|(_, side)| !side.left && (!side.below.is_empty() || (side.staged != side.was && side.staged != side.now)))
+    .map(|(path, side)| {
+      let removed = side.staged.is_none() && side.below.is_empty();
+      (path, side.below, removed)
+    })
+    .collect();
+  if apart.is_empty() {
+    return Ok(StagedApart::default());
+  }
+  apart.sort();
+  let mut asked: Vec<Vec<u8>> = Vec::new();
+  for (path, below, _) in &apart {
+    asked.push(path.clone());
+    asked.extend(below.iter().cloned());
+  }
+  asked.sort();
+  let staged = staged_entries_in_git(store, &ws.root, &asked)?;
+  // Against the state the workspace stands on: a change that would be no change is left out.
+  let standing = match ws.head {
+    Some(head) => root_of(store, &head)?,
+    None => None,
+  };
+  let mut changes = Vec::new();
+  for (path, entry) in staged {
+    let there = match standing {
+      Some(root) => crate::manifest::lookup(store, root, &path)?,
+      None => None,
+    };
+    if there != entry && !(entry.is_none() && there.is_none()) {
+      changes.push((path, entry));
+    }
+  }
+  let kept = if changes.is_empty() {
+    ws.head
+  } else {
+    let id = Commit { parents: ws.head.into_iter().collect(), rest: crate::remote::rest_of_staged(crate::AUTHOR), changes }.store(store)?;
+    root_of(store, &id)?;
+    store.durable()?;
+    ws.log("unstaged", &id)?;
+    Some(id)
+  };
+  // A removal staged took the file off the disk: nv's version is put back, and the removal is in
+  // the state. Only where nothing stands there, and nothing on the way to it is a link.
+  for (path, _, removed) in &apart {
+    let Some(now) = changed.iter().find(|(p, _)| p == path).and_then(|(_, e)| *e) else { continue };
+    let absent = std::fs::symlink_metadata(ws.root.join(workspace::to_path(path))).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    if *removed && absent && workspace::link_on_the_way(&ws.root, path).is_none() {
+      workspace::place(store, &ws.root, path, now)?;
+    }
+  }
+  Ok(StagedApart {
+    names: apart.iter().map(|(path, _, _)| String::from_utf8_lossy(path).into_owned()).collect(),
+    kept,
+    below: apart.into_iter().flat_map(|(_, below, _)| below).collect(),
+  })
 }
 
 /// Before Git is brought along to what nv caught up with: a file the catching up wrote that is
@@ -711,6 +893,11 @@ pub struct PutBack {
   pub clashed: Vec<String>,
   /// Edited on top of what Git had before where the ref removed them: the edit stands.
   pub stood: Vec<String>,
+  /// Staged with Git while nv wrote them, apart from what Git and nv last agreed on and from what
+  /// nv has: unstaged as Git was brought along.
+  pub unstaged: Vec<String>,
+  /// The state that keeps what was staged of them.
+  pub unstaged_kept: Option<Id>,
 }
 
 impl PutBack {
@@ -738,6 +925,13 @@ impl PutBack {
       said.push_str(&format!(
         ". Edited on top of what Git had before the sync that was cut short, though the ref removed them: {} stand as edits not committed, and a commit puts them back on the ref",
         self.stood.join(", ")
+      ));
+    }
+    if !self.unstaged.is_empty() {
+      let kept = self.unstaged_kept.map(|id| format!("; what was staged of them is kept as {}", hex(&id))).unwrap_or_default();
+      said.push_str(&format!(
+        ". Staged with Git while nv wrote them, and unstaged as Git was brought along, for Git's index to have what nv has: {}. A file such a staging removed has nv's version on disk again{kept}",
+        self.unstaged.join(", ")
       ));
     }
     said

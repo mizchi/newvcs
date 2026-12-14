@@ -4594,6 +4594,32 @@ fn a_commit_killed_after_its_log_line_is_finished_by_the_next_command() {
   assert_eq!(ok(&w, "$NV git show --name-only --format= HEAD~1"), "b");
 }
 
+/// Eighty-ninth round: `nv git commit` of what was staged, killed after its log line and before
+/// the workspace named it. It sets the snapshots aside first, so no `nv git` command after it
+/// finished it, and they all showed the commit before as HEAD; the writer unstaged the file and
+/// removed it, and the next command of nv's own took the snapshots up again, found the commit's
+/// files there, and made it HEAD, unsaid; the next commit and push published it. What `nv git`
+/// shows of history after the kill is what history is.
+#[test]
+fn a_killed_commit_in_gits_terms_is_finished_where_git_looks_or_never() {
+  for undo in ["rm -q --cached secret", "reset -q", "restore --staged secret"] {
+    let dir = fresh(&format!("git-commit-killed-logged-{}", undo.split(' ').next().unwrap()));
+    ok(&dir, "mkdir w && cd w && $NV git init -q -b main . && echo a > a && $NV commit . c1 >/dev/null");
+    let w = dir.join("w");
+    let killed = sh_with(
+      &w,
+      "echo TOKEN > secret && $NV snapshot . >/dev/null && $NV git add secret && NV_DIE_AT=commit-staged-logged $NV git commit -qm 'add secret'",
+      "",
+    );
+    assert!(!killed.status.success(), "{}", text(&killed));
+    let seen = ok(&w, "$NV git log --format=%s");
+    ok(&w, &format!("$NV git {undo} && rm -f secret && $NV status . >/dev/null && $NV status . >/dev/null"));
+    assert_eq!(ok(&w, "$NV git log --format=%s"), seen, "{undo}: history moved behind the writer's back");
+    ok(&w, "echo a2 > a && $NV commit . edit >/dev/null");
+    assert_eq!(ok(&w, "$NV git log --format=%s"), format!("edit\n{seen}"), "{undo}");
+  }
+}
+
 /// Fifty-first round: a restore that had kept what was on disk and written some files, and then
 /// could not write one (an immutable file here; a full disk or an I/O error elsewhere), stopped
 /// with "cannot write" and exit 2, and named the state that kept the files it had written over

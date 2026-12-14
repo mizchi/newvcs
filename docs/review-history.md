@@ -8555,3 +8555,62 @@ finding below), and what ran in that time was set aside.
 
 Work was lost beside Git and in the snapshots, and the eighty-eighth round is not counted as
 clean.
+
+## The eighty-ninth round
+
+Four reviewers on 63dc252, in the safe range. Beside Git: 140 seeds of a random tester against
+a Git twin (1,622 nv commands, 847 Git commands, 41 kills), about 100 scripted runs of Git
+commands in the sync and restore windows, and last round's repros 11 times. Many writers: 160
+seeds, 79,555 commands, 982 kills, 10,543 pushes, 5,806 syncs, 1,537 hops to new refs, and a
+matrix of 48 ways of beginning a new ref. Snapshots: about 287,000 commands, 20,400 kills and
+11,131 more at chosen system calls, 20,400 restores, 6,500 checkouts, 3,500 forks. The server:
+about 4,500 requests to about 250 repositories. The session's disk filled for about 12 minutes
+in the middle of the round and the local server stopped with it; what ran in that time was set
+aside and run again.
+
+- **Beside Git**, against real Git in a twin directory:
+  - **Work lost.** A version staged with Git in a sync's window was still dropped from Git's
+    index unsaid where the sync met the path by another road than the one the last round
+    fixed: staged at a path the sync had written already, or at one it had not reached and
+    that was edited again on disk. What Git has staged of a path nv changed, other than what
+    the two last agreed on and what nv has now, is kept as a state as Git is brought along,
+    before Git's index takes nv's version, and said
+    (`beside_git_what_is_staged_in_a_syncs_window_is_kept_whenever_it_was_staged`). The check
+    the last round made as the sync wrote each path is now made there, once, for every path.
+  - **Work lost.** `git stash` in a sync's window took what the sync wrote for the writer's
+    change; a `git mv` or `git rm` after it staged the removal of a path the ref changed, and
+    the next commit took the other writer's change off the ref. The same test: the removal is
+    kept as a state, and the ref's version is put back on disk and in Git's index.
+  - Not fixed, in `TODO.md`: a file made a directory and staged in the window; two files
+    swapped in the first pause.
+- **Snapshots, restores and kills**:
+  - **Work lost.** `nv git commit` killed after its log line and before the workspace named it
+    was finished by no `nv git` command, which all showed the commit before as HEAD: it had set
+    the snapshots aside first. The writer unstaged and removed the file, and the next command
+    of nv's own took the snapshots up again, made the commit HEAD unsaid, and the next push
+    published it. Such a commit is finished where the snapshots were set aside, by the first
+    command after the kill, `nv git` or nv's own, as a killed `nv commit` is
+    (`a_killed_commit_in_gits_terms_is_finished_where_git_looks_or_never`).
+  - Not fixed, in `TODO.md`: a commit made and reset away by an older build comes back under
+    this one; a restore lets go of a version only `nv git add` had staged.
+- **Many writers**, against a model of the ref: nothing lost. Not fixed, in `TODO.md`: a writer
+  that made again a commit it had pushed is stuck on a new ref begun above it; a ref begun by
+  another writer in a push's window is answered with a false reason.
+- **The server, given its address and nothing else**: a push that sets a directory whole could
+  carry contents no path of it names, as many as the directory has files, and the server stored
+  them. A push now carries the files of the directory by name, counted from the trees it sets,
+  and is refused before any content is hashed where it carries more
+  (`a push that sets a directory whole carries only the files of it, by name, refused before
+  any is hashed`, in `server/test/worker.test.ts`). The cost of each part of a directory set
+  whole is in `docs/limitations.md`.
+
+The full check of the fixes found one more, older than the round: about one run in six of
+`the Git a step killed before it noted it is waited for` ended with Git committing an empty index,
+which removed every file. The wait for the Git a killed step started took it for another process
+when its environment read empty, which it does for the moment a script given as `git` `exec`s
+Git; the wait ended, the index copy was removed, and Git committed what was left. A live process
+that shows no environment is now waited for unless the system says it has ended. The test passed
+12 times of 12 after, and a loop of the same steps 120 times of 120 (1 in 80 before).
+
+Work was lost beside Git and in the snapshots, and the eighty-ninth round is not counted as
+clean.
