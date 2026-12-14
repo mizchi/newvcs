@@ -1185,9 +1185,17 @@ export class Repo extends DurableObject<Env> {
       // Of a change to a directory and one below it in the same commit, the one below came after.
       if (row && (!best || row.seq >= best.seq)) best = { n, ...row };
     }
+    // A path set below a file since makes that file a directory without the commit saying so, and
+    // what was below may have gone again since (eighty-fifth round: a ref started on such a commit
+    // held the file once the ref it came from had changed something below it later).
+    const setBelow = (after: number) =>
+      sql.exec("SELECT 1 FROM path_index WHERE ref = ? AND path > ? AND path < ? AND seq > ? AND seq <= ? LIMIT 1", ref, `${path}/`, `${path}0`, after, seq).toArray().length > 0;
     if (!best) {
       const [started] = sql.exec<{ origin: string; seq: number }>("SELECT origin, seq FROM ref_origin WHERE ref = ?", ref).toArray();
-      if (started && depth < 64) return this.entryOf(started.origin, path, started.seq, depth + 1);
+      if (started && depth < 64) {
+        const there = this.entryOf(started.origin, path, started.seq, depth + 1);
+        return there && there.mode !== MODE_DIR && setBelow(-1) ? null : there;
+      }
       // A ref started on nothing has its whole history in the index; one started on a commit
       // before where it started was noted does not.
       return sql.exec("SELECT 1 FROM history WHERE ref = ? AND seq = 0", ref).toArray().length === 0 ? null : undefined;
@@ -1200,7 +1208,7 @@ export class Repo extends DurableObject<Env> {
       if (!row) return null;
       entry = { mode: row.dir === 1 ? MODE_DIR : row.dir === 2 ? MODE_GITLINK : 0o100644, id: new Uint8Array(row.child), set: false };
     }
-    return entry;
+    return entry.mode !== MODE_DIR && setBelow(best.seq) ? null : entry;
   }
 
   /// The entry `path` had at position `seq` of the ref, as far as the index knows: `undefined`

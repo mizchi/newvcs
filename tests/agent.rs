@@ -91,6 +91,35 @@ fn files(dir: &Path) -> String {
   ok(dir, "for f in $(find . -type f -not -path './.nv/*' -not -path './.git/*' | sort); do printf '%s=%s ' \"$f\" \"$(cat \"$f\")\"; done")
 }
 
+/// Eighty-fifth round: a file the last commit has, removed and recorded so, then left out by a rule
+/// and written again (a build). To Git it is tracked all along (its index has it), and `nv commit`
+/// publishes it as changed; `nv status` and `nv since` said it was removed, and `--unrecorded`
+/// said nothing was waiting. What the looks say is what the commit publishes.
+#[test]
+fn a_tracked_file_written_again_where_the_rules_leave_it_out_is_said_as_the_commit_takes_it() {
+  let dir = workspace("tracked-left-out-again");
+  ok(&dir, "echo v1 > v.o && $NV git add v.o && $NV git commit -q -m v");
+  ok(&dir, "rm v.o && printf '*.o\\n' > .gitignore && $NV snapshot . >/dev/null && echo BUILD > v.o");
+  let status = ok(&dir, "$NV status . 2>/dev/null");
+  assert!(status.lines().any(|l| l == "M v.o"), "{status}");
+  let unrecorded = ok(&dir, "$NV status . --unrecorded 2>/dev/null");
+  assert!(unrecorded.lines().any(|l| l.ends_with(" v.o")), "{unrecorded}");
+  let since = ok(&dir, "$NV since . base 2>/dev/null");
+  assert!(since.lines().any(|l| l == "M v.o"), "{since}");
+  ok(&dir, "$NV commit . m >/dev/null");
+  assert_eq!(ok(&dir, "$NV git show HEAD:v.o"), "BUILD");
+}
+
+/// Eighty-fifth round: a fork named a directory inside a workspace failed on a lock file it could
+/// not open. It says which workspace the directory is in, and makes nothing.
+#[test]
+fn a_fork_of_a_directory_inside_a_workspace_names_the_workspace() {
+  let dir = workspace("fork-of-inside");
+  let (code, said) = code_of(&dir, "$NV fork d ../fork-of-inside-copy");
+  assert!(code != 0 && said.contains("inside") && !said.contains("os error"), "{said}");
+  assert!(!dir.with_file_name("agent-fork-of-inside-copy").exists() && !dir.join("../fork-of-inside-copy").exists());
+}
+
 #[test]
 fn a_recorded_state_can_be_gone_back_to_and_nothing_is_lost_by_going() {
   let dir = workspace("restore");

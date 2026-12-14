@@ -654,7 +654,7 @@ all of Git has it by keeping Git in the directory.
 well: the history of the commit Git is on is imported, the files are left
 alone, and one line (`.nv/`) is added to `.git/info/exclude`. Nothing else
 of Git's is touched, and `nv adopt <dir> --undo` takes nv out again.
-An undo refuses, naming each path and the newest state that holds it, if
+An undo refuses, naming each path and every state that holds it, if
 any version of a file that a state of the workspace recorded (a snapshot,
 a mark, what a restore kept, what was set aside, a commit) is neither in
 the files nor anything Git can reach: a commit, a stash, a reflog or the
@@ -672,6 +672,25 @@ rename, then puts `.git/info/exclude` back as it was found and removes what
 nv recorded. Killed after the rename, nothing of nv's is in the files Git
 sees, and the next `nv adopt <dir>` or `nv adopt <dir> --undo` finishes
 the undo; until then the exclude file may still have nv's line.
+
+An undo also refuses, `--drop` or not, and touches nothing:
+
+- while another workspace stands on the store in `.nv` (one made by
+  `nv checkout .nv/store <state> <dir>`, as the refusal above advises, or by
+  `nv fork`): the undo names it, and goes ahead once it is removed. A
+  workspace made by a build older than this one is not on the list the
+  store keeps, and is not found;
+- while a command of nv's was cut short in the middle of writing files (a
+  restore, a sync): the next command of nv's finishes it, and the undo
+  then goes ahead. A commit cut short with nv's `index.lock` left behind is
+  finished by the undo itself, which removes the lock;
+- where `.git` is on another file system than the files, as `.nv` cannot
+  be moved into it in one rename; the refusal says how to take nv out by
+  hand.
+
+`nv adopt` refuses a directory that already has a `.nv` of its own, one
+Git tracks or has staged, or one with files and no store of nv's in it:
+taking nv out removes that directory whole.
 
 `.nv/` holds an empty Git repository of its own (`.nv/.git`: a `HEAD`, no
 commit), made by `nv adopt` and, for a directory adopted before nv did

@@ -8328,3 +8328,57 @@ a random tester and an oracle of its own, and the server given its address and n
 - **The server, given its address and nothing else**: nothing new.
 
 Work was lost by the undo beside Git, and the eighty-fourth round is not counted as clean.
+
+## The eighty-fifth round
+
+Four reviewers on 003880d, in the safe range: beside Git, many writers and snapshots each with
+a random tester and an oracle of its own, and the server given its address and nothing else.
+Beside Git: 3,145 seeds, 37,897 nv commands and 40,318 Git commands, 5,720 kills, 4,213 undos.
+Many writers: 182 seeds, 84,771 commands, 11,551 pushes, 1,957 kills. Snapshots: about 748,000
+commands and 29,900 kills. The server: about 35,000 requests.
+
+- **Beside Git**, against real Git in a twin directory:
+  - **Work lost.** `nv adopt <dir> --undo` removed a store another workspace stood on: one made
+    by `nv checkout .nv/store <state> <dir>`, which the undo's own refusal advised. That
+    workspace's snapshots and commits went, and every command there failed. A workspace made on
+    a store is now noted in the store, and the undo refuses, `--drop` or not, while one stands
+    on it (`taking_nv_out_keeps_a_store_another_workspace_stands_on`).
+  - **Work lost.** A `.nv` directory that was there before `nv adopt`, tracked by Git or not,
+    was taken for nv's own, and the undo removed it whole. Adopt now refuses it
+    (`a_directory_named_nv_that_was_there_first_is_not_taken_for_nvs`).
+  - An uncommitted edit that clashed with the ref was merged twice by the sync: markers inside
+    markers, and a note about a sync cut short that never was; `restore before-sync` then gave
+    back the markers. What is still as the index has it, and a clash already written, is not
+    merged again (`an_uncommitted_edit_beside_git_that_clashes_with_the_ref_is_merged_once`).
+  - The undo after a sync cut short went ahead and left the ref's changes as uncommitted edits
+    of the user's; after a commit cut short it left nv's `index.lock`. The undo now refuses
+    while a command is cut short, and removes a lock of its own
+    (`taking_nv_out_after_a_command_was_cut_short_leaves_git_as_it_should_be`).
+  - The refusal named only the newest state for each path, and an older draft went with
+    `--drop` after every named state was written out. Every state is named now
+    (`taking_nv_out_names_each_state_that_holds_a_version_only_nv_has`).
+  - With `.git` on another file system, the undo failed after stopping the watcher. It refuses
+    first now and says how to take nv out by hand (not tested: no second file system here).
+  - `--undo --drop --drop` was taken; an option given twice is refused.
+- **Many writers**, against a model of the ref: a push to begin a ref, withdrawn by a later push
+  whose answer was lost and then brought back, said for ever that it was sent again and not
+  settled, and nothing landed. The server's "withdrawn" settles the note now, and the push goes
+  on (`a_push_to_begin_a_ref_whose_withdrawal_was_not_heard_is_not_stuck`).
+- **Snapshots, restores and kills**:
+  - A tracked file removed, then left out by a rule, then written again by a build: `status`
+    and `since` said `D`, `--unrecorded` said nothing, and the commit took the build's file.
+    As a snapshot is a change not yet committed, the commit is what `git commit -a` does with
+    the same files; the looks now say `M`, as the commit takes it
+    (`a_tracked_file_written_again_where_the_rules_leave_it_out_is_said_as_the_commit_takes_it`).
+  - `nv fork <workspace>/sub <new>` failed with a raw error; it names the workspace
+    (`a_fork_of_a_directory_inside_a_workspace_names_the_workspace`).
+  - One loss in 380 seeds of a writer saving into a directory a cut restore was making
+    (race85 seed 1069) did not come back in 1,620 targeted runs, and is not confirmed.
+- **The server, given its address and nothing else**:
+  - A ref started on a commit that had removed the last path below a directory that was once a
+    file held the old file, once the ref it came from changed anything below that directory
+    again (`a ref started on a commit holds no file a path set below it since took away`).
+  - A directory named twice in one adoption was refused as "round in a circle"; it is refused
+    as named twice (`test/hostile.ts`).
+
+Work was lost by the undo beside Git, and the eighty-fifth round is not counted as clean.

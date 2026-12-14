@@ -769,6 +769,7 @@ fn put_back_undone(store: &mut Store, ws: &Workspace, was: Option<Id>, head: Id)
     None => None,
   };
   let mut put_back = PutBack::default();
+  let index = ws.load_index();
   // The edits found, as they were on disk, kept before anything is written over them.
   let mut kept: Vec<Found> = Vec::new();
   let changes = crate::manifest::diff(store, from, to)?;
@@ -850,6 +851,18 @@ fn put_back_undone(store: &mut Store, ws: &Workspace, was: Option<Id>, head: Id)
     let Some(old) = old.filter(|old| old.mode != crate::manifest::MODE_LINK && new.mode != crate::manifest::MODE_LINK) else { continue };
     let Ok(Some((mode, bytes))) = workspace::content_at(&ws.root, &path) else { continue };
     if mode == crate::manifest::MODE_LINK || crate::store::object_id(crate::store::Kind::Blob, &bytes) == new.id {
+      continue;
+    }
+    // A file this catching up left with both versions, as it wrote it, is its own merge of an edit
+    // not committed, not an edit of what Git had (eighty-fifth round: merged again, it was written
+    // with markers inside markers, said of edits made before "the sync that was cut short").
+    if !settles && clashed.contains(&path) && crate::drivers::holds_a_marker(&ws.root, &path, &bytes) {
+      continue;
+    }
+    // Nor is a file still as nv last wrote or noted it, by the file system's word: Git's cleaning
+    // has not been at it (eighty-fifth round: `restore before-sync` wrote the edit back, and it was
+    // merged with the catching up it went back over, markers and all).
+    if workspace::still_as_indexed(ws, &index, &path) {
       continue;
     }
     let (Some(base), Some(theirs)) = (store.get(&old.id)?, store.get(&new.id)?) else { continue };
@@ -5291,6 +5304,7 @@ pub fn adopt(root: &Path) -> Result<String> {
         .into(),
     );
   }
+  refuse_others_nv(root)?;
   // First of all, Git is told not to see nv's directory: whatever happens next, `git add -A` must not take it.
   let exclude = root.join(".git").join("info").join("exclude");
   let listed = std::fs::read_to_string(&exclude).unwrap_or_default();
@@ -5361,6 +5375,41 @@ pub fn adopt(root: &Path) -> Result<String> {
     Some(stands) => format!("{adopted}\n{}", standing_said(stands)),
     None => adopted,
   })
+}
+
+/// A `.nv` here that is not nv's, or one Git has files in, is refused before anything is written
+/// (eighty-fifth round: a directory of the writer's own by that name had nv's store written into
+/// it, and taking nv out took it away whole). nv's own, from an adoption cut short, is a directory
+/// with nothing in it yet or with nv's store in it.
+fn refuse_others_nv(root: &Path) -> Result<()> {
+  let dir = root.join(".nv");
+  let refuse = |what: String| -> Result<()> {
+    Err(format!(
+      "{} {what}. nv keeps what it records in `.nv`, and taking nv out takes that directory away whole. Nothing was touched.\nMove it elsewhere (and out of Git: `git rm -r --cached .nv`), then `nv adopt` again.",
+      dir.display()
+    ))
+  };
+  let tracked = run_git(root, &["--literal-pathspecs", "ls-files", "--", ".nv"])?;
+  if !tracked.is_empty() {
+    let first = tracked.lines().next().unwrap_or_default();
+    return refuse(format!("has files Git tracks or has staged ({first} among them)"));
+  }
+  match std::fs::symlink_metadata(&dir) {
+    Err(_) => Ok(()),
+    Ok(meta) if !meta.is_dir() => refuse("is there and is not a directory of nv's".into()),
+    Ok(_) => {
+      let names: Vec<std::ffi::OsString> = std::fs::read_dir(&dir)
+        .map_err(|e| format!("cannot list {}: {e}", dir.display()))?
+        .flatten()
+        .map(|entry| entry.file_name())
+        .collect();
+      if names.is_empty() || names.iter().any(|n| n == "store") && dir.join("store").is_dir() {
+        Ok(())
+      } else {
+        refuse(format!("is there with files of its own ({} among them), and is not nv's", names[0].to_string_lossy()))
+      }
+    }
+  }
 }
 
 /// Every version of a file that a state of this workspace recorded (a snapshot, a mark, what a
@@ -5493,21 +5542,17 @@ fn only_nv_holds(root: &Path) -> Result<Vec<(String, Id)>> {
     }
     only.extend(asked);
   }
-  // One line for each path: the newest state that holds a version only nv has.
-  let mut newest: std::collections::BTreeMap<Vec<u8>, Id> = Default::default();
+  // Each path with every state that holds a version of it only nv has, newest first (eighty-fifth
+  // round: only the newest was named, and an older version written over went with `.nv`).
   let order: std::collections::HashMap<Id, usize> = ws
     .operations()
     .into_iter()
     .enumerate()
     .filter_map(|(n, (_, _, id))| Some((Id::try_from(crate::unhex(&id)?.as_slice()).ok()?, n)))
     .collect();
-  for (path, _, state) in only {
-    let slot = newest.entry(path).or_insert(state);
-    if order.get(&state) > order.get(slot) {
-      *slot = state;
-    }
-  }
-  Ok(newest.into_iter().map(|(path, state)| (String::from_utf8_lossy(&path).into_owned(), state)).collect())
+  let named: std::collections::BTreeSet<(Vec<u8>, std::cmp::Reverse<usize>, Id)> =
+    only.into_iter().map(|(path, _, state)| (path, std::cmp::Reverse(order.get(&state).copied().unwrap_or(0)), state)).collect();
+  Ok(named.into_iter().map(|(path, _, state)| (String::from_utf8_lossy(&path).into_owned(), state)).collect())
 }
 
 /// Run Git with `input` on its standard input, and give back what it wrote: through files of nv's
@@ -5607,6 +5652,26 @@ pub fn unadopt(root: &Path, drop_held: bool) -> Result<String> {
   if !shared(root) || !meta(root, "workspace").is_file() {
     return Err(format!("{} is not a Git repository that nv was added to", root.display()));
   }
+  // What a command of nv's cut short left of its own in Git's way is taken away first, as the
+  // next command of nv's would (eighty-fifth round: Git's index stayed locked, with nothing of
+  // nv's left to unlock it).
+  locked(root)?;
+  let ws = Workspace::open(root)?;
+  // Files a sync or a restore was cut short writing are half one state and half another: the next
+  // command of nv's finishes that, or gives it up. Taken out now, nv would leave them to Git as
+  // edits of the writer's own (eighty-fifth round).
+  workspace::interrupted(&ws).map_err(|e| format!("{e}\nnv is not taken out while that is so. Nothing was touched."))?;
+  // A workspace made on this store from outside stands on it (eighty-fifth round: `nv checkout
+  // .nv/store <state> <dir>`, as the refusal below advises, and the undo took the store from
+  // under it). `--drop` does not let go of what is another workspace's.
+  let others = workspace::standing_on(&ws.store, root);
+  if !others.is_empty() {
+    let named: Vec<String> = others.iter().map(|p| p.display().to_string()).collect();
+    return Err(format!(
+      "these workspaces stand on the store nv keeps here, and would lose it: {}. Nothing was touched.\nTake from them what is wanted and remove them (their `.nv` is enough), then take nv out.",
+      named.join(", ")
+    ));
+  }
   // What nv alone holds is named, and kept, until the writer says to drop it (eighty-third and
   // eighty-fourth rounds).
   let refuse = |only: Vec<(String, Id)>| -> Result<()> {
@@ -5619,12 +5684,25 @@ pub fn unadopt(root: &Path, drop_held: bool) -> Result<String> {
       named.push(format!("and {} more", only.len() - shown));
     }
     Err(format!(
-      "nv holds the only copy of what it recorded of these files, which neither the files here nor anything Git keeps have: {}. Nothing was touched.\n`nv checkout .nv/store <state> <new dir>` writes a state out beside the files, to take from it what is wanted; `nv adopt <dir> --undo --drop` takes nv out all the same, and they go with it.",
+      "nv holds the only copy of what it recorded of these files, which neither the files here nor anything Git keeps have: {}. Nothing was touched.\n`nv checkout .nv/store <state> <new dir>` writes a state out in a directory outside this one, to take from it what is wanted (remove that directory after, or nv stays: it stands on this store); `nv adopt <dir> --undo --drop` takes nv out all the same, and they go with it.",
       named.join(", ")
     ))
   };
   if !drop_held {
     refuse(only_nv_holds(root)?)?;
+  }
+  // `.nv` goes into Git's directory in one step, which a file system does not take across to
+  // another: said before anything is stopped or moved (eighty-fifth round: the watcher was stopped
+  // and the move failed, with no way out).
+  {
+    use std::os::unix::fs::MetadataExt;
+    let device = |path: &Path| std::fs::metadata(path).map(|meta| meta.dev()).ok();
+    if device(&root.join(".nv")) != device(&root.join(".git")) {
+      return Err(format!(
+        "{}'s `.git` is on another file system than its files, and nv is taken out by moving `.nv` into `.git` whole, which cannot cross file systems. Nothing was touched.\nTo take nv out by hand: `nv watch {0} --stop`, remove `{0}/.nv`, and take the line `{EXCLUDED}` out of .git/info/exclude.",
+        root.display()
+      ));
+    }
   }
   // The command holds the workspace: no watcher records a state between the answer and the move.
   let _ = crate::watch::forget(root);

@@ -1791,6 +1791,8 @@ export default {
             return { id, key, tree: had.has(key) ? knownTree(bytes) : scanTree(bytes) };
           });
           const given = new Set(trees.map((t) => t.key));
+          // Each once: one named twice is not a circle (eighty-fifth round: it was said to be one).
+          if (given.size !== trees.length) return json({ error: "a directory is named more than once in these" }, 400);
           const byId = new Map(trees.map((t) => [t.key, t]));
           // No path below these longer than a file system takes, those handed over before
           // included: the longest below each, worked out from the bottom up without recursion.

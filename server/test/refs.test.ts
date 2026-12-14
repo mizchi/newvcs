@@ -380,6 +380,36 @@ test("a ref started on a commit that set a file where it removed what was below 
   }
 });
 
+// Eighty-fifth round: a file `x`, then a path below it (which makes `x` a directory without the
+// commit saying so), then commit C removed what was below: C has no `x`. Once the ref it came from
+// changed something below `x` after C, a ref started on C held the file `x` again: its removal
+// landed as nothing, and `X` was refused beside it. So within a ref started on a commit, and
+// inside a directory set whole.
+test("a ref started on a commit holds no file a path set below it since took away", async () => {
+  for (const [what, below, later] of [
+    ["later below x", "x/x/Y", "x/b"],
+    ["later x/b at depth 1", "x/Y", "x/b"],
+  ] as const) {
+    const repo = fresh();
+    const t0 = await landed(repo, "main", [commit(null, [["x", "x\n"], ["k", "k\n"]])], ["x\n", "k\n"]);
+    const t1 = await landed(repo, "main", [commit(t0, [[below, "y\n"]])], ["y\n"]);
+    const c = await landed(repo, "main", [commit(t1, [[below, null]])], []);
+    await landed(repo, "main", [commit(c, [[later, "b\n"]])], ["b\n"]);
+    await refused(repo, "f1", [commit(c, [["x", null]])], [], /x/, `${what}: the removal of an \`x\` C does not have`);
+    await landed(repo, "f2", [commit(c, [["X", "X\n"]])], ["X\n"]);
+    await landed(repo, "f3", [commit(c, [["X/q", "q\n"]])], ["q\n"]);
+  }
+  // A ref started on a commit where `x` is a file, that then sets a path below it: a ref started
+  // on its commit has no file `x`.
+  const repo = fresh();
+  const t0 = await landed(repo, "main", [commit(null, [["x", "x\n"]])], ["x\n"]);
+  const o1 = await landed(repo, "o", [commit(t0, [["x/b", "b\n"]])], ["b\n"]);
+  const o2 = await landed(repo, "o", [commit(o1, [["x/b", null]])], []);
+  await landed(repo, "o", [commit(o2, [["x/c", "c\n"]])], ["c\n"]);
+  await refused(repo, "h1", [commit(o2, [["x", null]])], [], /x/, "the removal of an `x` the started ref's commit does not have");
+  await landed(repo, "h2", [commit(o2, [["X", "X\n"]])], ["X\n"]);
+});
+
 test("a union merge on the server costs what its paths and commits are, not their square", async () => {
   // Fifty-seventh round: each union path of each commit was looked for among all of them, and
   // 1,000 paths of two lines a side took 20 s, three commits of them 54 s, holding every other

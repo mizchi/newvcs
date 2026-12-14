@@ -5742,6 +5742,39 @@ fn git_moved_on_after_a_sync_was_killed_is_followed_with_what_the_sync_never_fet
   }
 }
 
+#[test]
+fn an_uncommitted_edit_beside_git_that_clashes_with_the_ref_is_merged_once() {
+  // Eighty-fifth round: beside Git, an edit not committed of a line another writer changed on the
+  // ref. The sync merged it and left both versions; bringing Git along took that file for an edit
+  // of Git's old one and merged it again, with markers inside markers, said of "the edits made on
+  // Git's files from before the sync"; and `restore before-sync` gave back the markers, not the edit.
+  let Some((root, url)) = shared_file("clash-uncommitted-beside-git") else { return };
+  let mut ann = Peer::new(&root, "ann", &[], &url);
+  ann.write("m", "1\n2\n3\n");
+  ann.commit("m");
+  ann.push().unwrap();
+  let (code, said) = script(
+    &root,
+    &format!(
+      "git clone -q repo c && cd c && git config user.name c && git config user.email c@example.com && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  ann.write("m", "A1\n2\n3\n");
+  ann.commit("a1");
+  ann.push().unwrap();
+  let c = root.join("c");
+  std::fs::write(c.join("m"), "PRECIOUS\n2\n3\n").unwrap();
+  let (_, said) = script(&c, "$NV sync . 2>&1");
+  let m = std::fs::read_to_string(c.join("m")).unwrap();
+  assert_eq!(m.matches("<<<<<<<").count(), 1, "{said}\n{m}");
+  assert!(m.contains("PRECIOUS") && m.contains("A1"), "{m}");
+  assert!(!said.contains("from before the sync"), "{said}");
+  let (code, said) = script(&c, "$NV restore . before-sync 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(std::fs::read_to_string(c.join("m")).unwrap(), "PRECIOUS\n2\n3\n", "{said}");
+}
+
 /// mizchi/newvcs#98: a worker pushes to `dev`, a supervisor pins a commit of it for `main`, a
 /// checker runs the checks of the approved policy (main's `nv.toml`, never the candidate's) on
 /// that exact commit in a clean checkout, and the supervisor promotes it. A later push to `dev`
@@ -13080,6 +13113,26 @@ fn a_push_not_sent_whose_commit_a_sync_put_on_a_newer_tip_does_not_say_it_was_ta
   assert!(said.contains("put on a newer tip by a sync"), "{said}");
   let (_, ref_has) = run("w2", "$NV sync . >/dev/null 2>&1; $NV git log --format=%s");
   assert_eq!(ref_has.lines().filter(|l| *l == "aa").count(), 1, "{ref_has}");
+}
+
+/// Eighty-fifth round: a push to begin a ref, cut before it was heard back from; the commit taken
+/// back, and the push that withdrew it killed before the answer came; the commit brought back. Every
+/// push after sent the withdrawn sending again, was answered "withdrawn", and said it had been sent
+/// again and not settled: the ref was never begun.
+#[test]
+fn a_push_to_begin_a_ref_whose_withdrawal_was_not_heard_is_not_stuck() {
+  let Some((root, url)) = shared_file("withdrawn-unheard") else { return };
+  let (code, said) = script(
+    &root,
+    &format!(
+      "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && $NV clone {url} main p >/dev/null 2>&1 && cd p && $NV remote . {url} feat >/dev/null 2>&1 && echo F1 > f1.txt && $NV commit . F1 >/dev/null && (NV_DIE_AT=push-noted $NV push . >/dev/null 2>&1; true) && f1=$($NV git rev-parse HEAD) && $NV git reset -q --hard HEAD~1 && (NV_DIE_AT=withdraw-sent $NV push . >/dev/null 2>&1; true) && $NV git reset -q --hard $f1"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  let (code, pushed) = script(&root.join("p"), "$NV push . 2>&1");
+  assert_eq!(code, 0, "{pushed}");
+  let (code, said) = script(&root, &format!("$NV clone {url} feat o >/dev/null 2>&1 && cat o/f1.txt"));
+  assert_eq!((code, said.trim()), (0, "F1"), "{pushed}");
 }
 
 /// A workspace made to follow a ref not there yet goes back to a commit of its own: the history

@@ -1,5 +1,19 @@
 # TODO
 
+## From the eighty-fifth round
+
+- `.nv/` in `.git/info/exclude` is not anchored, so a directory named `.nv` deeper in the tree
+  is left out of Git while nv is beside it: `git add -A` misses `sub/.nv/config`.
+- Workspaces made on a store by a build before this one are not on the store's list, and an
+  undo does not see them.
+- The undo's refusal where `.git` is on another file system is not tested: no second file
+  system was at hand.
+- A cut restore finished while a writer saved into the directory it was making lost one save
+  once (race85 seed 1069, 1 in 380); 1,620 targeted runs did not bring it back.
+- Snapshots: a refused name such as `g\` does not say the backslash is why; `checkpoint-x` is
+  taken as a mark's name; `W/.nv` is taken as a directory of the workspace.
+- `r81p0/p1-advice-nonlast.sh` still reports its advice message gone (`k-message-gone`).
+
 ## From the eighty-fourth round
 
 - `nv adopt <dir> --undo` names a version a state recorded and then edited again before Git's

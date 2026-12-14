@@ -902,7 +902,14 @@ fn run(args: &[String]) -> Result<()> {
       } else {
         Default::default()
       };
-      let found: Vec<workspace::Difference> = found.into_iter().filter(|(path, _, _)| !untracked.contains(path)).collect();
+      let mut found: Vec<workspace::Difference> = found.into_iter().filter(|(path, _, _)| !untracked.contains(path)).collect();
+      // A file Git tracks all along, written again where the rules leave it out: the next snapshot
+      // takes it in, and the commit publishes it (eighty-fifth round: said removed).
+      if ws.head != ws.base {
+        let mut store = Store::open(&ws.store)?;
+        let back = workspace::tracked_though_left_out(&mut store, &ws, &found)?;
+        found.extend(back);
+      }
       if !unrecorded && ws.head != ws.base {
         let mut store = Store::open(&ws.store)?;
         let mut root = |id: Option<newvcs::Id>| id.map_or(Ok(None), |id| newvcs::commit::root_of(&mut store, &id));
@@ -2345,6 +2352,18 @@ fn run(args: &[String]) -> Result<()> {
       }
     }
     "fork" => {
+      // A directory inside a workspace is not one to fork (eighty-fifth round: it failed on a lock
+      // file it could not open).
+      if !Path::new(arg(1)?).join(".nv").join("workspace").is_file()
+        && let Some(top) = workspace::top_of(Path::new(arg(1)?))
+      {
+        return Err(format!(
+          "{} is inside the workspace {}, and a fork is of a whole workspace: `nv fork {} <new dir>`. Nothing was made",
+          arg(1)?,
+          top.display(),
+          top.display()
+        ));
+      }
       let watched = newvcs::watch::expected(Path::new(arg(1)?));
       let safe = newvcs::safe::on()?;
       workspace::fork_checked(Path::new(arg(1)?), Path::new(arg(2)?), &|ws| if safe { fork_outside_the_safe_range(ws) } else { Ok(()) })?;
@@ -2371,6 +2390,9 @@ fn run(args: &[String]) -> Result<()> {
       let name = if arg(3)?.starts_with("refs/") { arg(3)?.to_string() } else { format!("refs/heads/{}", arg(3)?) };
       let (oid, written) = git::export(&mut store, &base, Path::new(arg(2)?), &name)?;
       println!("{} at {} ({written} git objects written) in {:.0} ms", arg(3)?, hex(&oid), ms(started));
+    }
+    "adopt" if (2..args.len()).any(|i| args[i + 1..].contains(&args[i])) => {
+      return Err("nv adopt: an option is given twice: nothing was touched".into());
     }
     "adopt" if args[2..].iter().any(|a| a == "--undo") => {
       println!("{}", newvcs::colocated::unadopt(Path::new(arg(1)?), args[2..].iter().any(|a| a == "--drop"))?)

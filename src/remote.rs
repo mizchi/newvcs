@@ -1460,7 +1460,10 @@ fn push_on(
       );
     }
     known = find_place(store, ws, &url, &name)?;
-    if !known {
+    // Withdrawn or refused, nothing of it landed, and the ref is still to begin: the push goes on
+    // with what the workspace has now (eighty-fifth round: it stopped here, saying nothing was
+    // pushed, until the next push).
+    if !known && done.updated + done.rebased + done.found > 0 {
       return Ok(done);
     }
   }
@@ -1926,7 +1929,10 @@ fn ask_again(store: &mut Store, ws: &mut Workspace, url: &str, name: &str, known
     // Sent without the history it carried, it is not the push as it was sent: refused on its
     // base, it says nothing of whether that push landed, and the note stays (the review above).
     Some("unknown-base") if left_out => {}
-    Some("conflict" | "unknown-base") => {
+    // Withdrawn, the sending never lands, as a refusal (eighty-fifth round: the answer to the
+    // withdrawal was lost, the commit brought back, and every push sent the withdrawn sending again,
+    // and said it was not settled; a ref to begin was never begun).
+    Some("conflict" | "unknown-base" | "withdrawn") => {
       let _ = std::fs::remove_file(workspace::unheard(ws));
     }
     // Landed now, or found landed: where the workspace stands is asked for once more, and the push
@@ -2166,6 +2172,7 @@ fn line_holds(store: &mut Store, from: Option<Id>, until: Option<Id>, wanted: Id
 /// server that does not know the question is answered as before: the push is sent again.
 fn withdrawn(url: &str, name: &str, last: &Id, sending: &str) -> Result<bool> {
   let (status, answer) = send(("POST", &format!("{url}/withdraw/{name}?sent={}&sending={sending}", hex(last))), None)?;
+  crate::limits::die_at("withdraw-sent");
   if status == 404 || status == 405 {
     return Ok(false);
   }

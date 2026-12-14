@@ -2987,6 +2987,7 @@ pub fn checkout(store: &mut Store, commit: Id, target: &Path, prefixes: Vec<Vec<
     Index::create(&target.join(META), entries.into_iter().map(|(path, i)| (path, vouch(i.entry, i.size, i.mtime, now, now))).collect())?;
     note_here(target)?;
     let store_dir = std::fs::canonicalize(&store.dir).map_err(|e| e.to_string())?;
+    note_standing(&store_dir, target)?;
     let ws = Workspace {
       published: Default::default(),
       fell_back: false,
@@ -3147,6 +3148,7 @@ pub fn checkout(store: &mut Store, commit: Id, target: &Path, prefixes: Vec<Vec<
   note_here(target)?;
   crate::limits::die_at("checkout-indexed");
   let store_dir = std::fs::canonicalize(&store.dir).map_err(|e| e.to_string())?;
+  note_standing(&store_dir, target)?;
   let ws = Workspace {
     published: Default::default(),
     fell_back: false,
@@ -4627,6 +4629,48 @@ fn ctimes_here(ws: &Workspace) -> (Ctimes, bool) {
 /// What a fork's note of which directory its index is about says.
 const FORKED: &str = "a copy";
 
+/// The file in a store that lists the workspaces made on it from outside it, each path ended by a
+/// NUL: a directory nv is taken out of reads it, so as not to take a store from under another
+/// workspace (eighty-fifth round). Only added to, at its end.
+const STANDING_ON: &str = "workspaces";
+
+/// Note in the store that the workspace at `root` stands on it, where the store is not its own.
+fn note_standing(store_dir: &Path, root: &Path) -> Result<()> {
+  use std::io::Write;
+  let root = std::fs::canonicalize(root).map_err(|e| e.to_string())?;
+  if store_dir == root.join(META).join("store") {
+    return Ok(());
+  }
+  let list = store_dir.join(STANDING_ON);
+  let mut line = std::os::unix::ffi::OsStringExt::into_vec(root.into_os_string());
+  line.push(0);
+  std::fs::OpenOptions::new()
+    .create(true)
+    .append(true)
+    .open(&list)
+    .and_then(|mut file| file.write_all(&line))
+    .map_err(|e| format!("cannot write {}: {e}", list.display()))
+}
+
+/// The workspaces other than the one at `but` that stand on the store at `store_dir` (as its
+/// list has them, and as each still says).
+pub(crate) fn standing_on(store_dir: &Path, but: &Path) -> Vec<PathBuf> {
+  let Ok(store_dir) = std::fs::canonicalize(store_dir) else { return Vec::new() };
+  let but = std::fs::canonicalize(but).unwrap_or_else(|_| but.to_path_buf());
+  let listed = std::fs::read(store_dir.join(STANDING_ON)).unwrap_or_default();
+  let mut found: Vec<PathBuf> = Vec::new();
+  for path in listed.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+    let path = PathBuf::from(<std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(path.to_vec()));
+    if path == but || found.contains(&path) || !path.join(META).join("workspace").is_file() {
+      continue;
+    }
+    if Workspace::open(&path).is_ok_and(|ws| std::fs::canonicalize(&ws.store).is_ok_and(|s| s == store_dir)) {
+      found.push(path);
+    }
+  }
+  found
+}
+
 /// Say that the index just written is about the files of this directory: nv wrote them all.
 fn note_here(root: &Path) -> Result<()> {
   let (noted, here) = noted_at(root);
@@ -5433,7 +5477,7 @@ fn snapshot_on(store: &mut Store, ws: &mut Workspace, author: &str, look: Look, 
 /// index; here they are taken in as written again (a reviewer of the twenty-eighth round: a file
 /// `git add -f` had tracked, removed and written again, was in no state, and a restore did not
 /// give it back). Only what changed since the commit is looked at.
-fn tracked_though_left_out(store: &mut Store, ws: &Workspace, found: &[Difference]) -> Result<Vec<Difference>> {
+pub fn tracked_though_left_out(store: &mut Store, ws: &Workspace, found: &[Difference]) -> Result<Vec<Difference>> {
   if ws.head == ws.base {
     return Ok(Vec::new());
   }
@@ -9295,7 +9339,11 @@ pub fn since(store: &mut Store, ws: &Workspace, state: Id, look: Look) -> Result
   // With what stands where a directory of a reported path was, as a snapshot takes it (sixty-fifth
   // round: `since --recorded` listed the reported removal alone).
   let made = if look == Look::Everywhere { Vec::new() } else { ws.reported_made_files() };
-  let found = status_also(ws, look, &made)?.0;
+  let mut found = status_also(ws, look, &made)?.0;
+  // A file Git tracks all along, written again where the rules leave it out, as a snapshot takes
+  // it in (eighty-fifth round: said removed, and published as changed).
+  let back = tracked_though_left_out(store, ws, &found)?;
+  found.extend(back);
   // What a snapshot added that Git does not track and the rules now leave out is gone from what the
   // next snapshot records, and so from here (thirty-ninth round: it was unchanged until a snapshot
   // let go of it, and removed after, with no file touched).

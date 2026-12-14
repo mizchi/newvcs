@@ -153,6 +153,10 @@ assert.equal((await adopt(tree([0o104755, text("m"), blobIdOf(payload)]))).statu
 assert.deepEqual(await tip(), (await tip()));
 // A directory's id given to a file, and a file's to a directory: refused, and the ref can still be synced.
 const ok = tree([0o100644, text("in.txt"), blobIdOf(good)]);
+// One directory named twice: refused as that, not as a circle (eighty-fifth round).
+const named2 = await adopt(ok, ok);
+assert.equal(named2.status, 400);
+assert.match(((await named2.json()) as { error: string }).error, /more than once/);
 assert.equal((await adopt(ok)).status, 200);
 const now = await tip();
 assert.equal((await push("main", commit(now.tip, [{ path: text("f.txt"), entry: { mode: 0o100644, id: treeId(ok) } }]))).status, 400);

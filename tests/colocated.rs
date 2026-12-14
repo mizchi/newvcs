@@ -185,6 +185,27 @@ fn taking_nv_out_names_every_recorded_state_that_only_nv_holds() {
   }
 }
 
+/// Eighty-fifth round: the refusal named one state for each path, the newest; an earlier version
+/// Git also wrote over was in an older state only, and following the advice left it nowhere.
+#[test]
+fn taking_nv_out_names_each_state_that_holds_a_version_only_nv_has() {
+  let dir = adopted("undo-each-version");
+  ok(&dir, "echo FIRST > a.txt && $NV snapshot . >/dev/null && git checkout -q -- a.txt");
+  ok(&dir, "echo SECOND > a.txt && $NV snapshot . >/dev/null && git checkout -q -- a.txt");
+  let said = text(&sh(&dir, "$NV adopt . --undo"));
+  let states: Vec<String> =
+    said.split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_ascii_hexdigit()).to_string()).filter(|w| w.len() == 64).collect();
+  let mut found = Vec::new();
+  for (n, state) in states.iter().enumerate() {
+    let back = dir.with_file_name(format!("colocated-undo-each-version-{n}"));
+    let _ = std::fs::remove_dir_all(&back);
+    ok(&dir, &format!("$NV checkout .nv/store {state} {} >/dev/null", back.display()));
+    found.push(std::fs::read_to_string(back.join("a.txt")).unwrap_or_default());
+    let _ = std::fs::remove_dir_all(&back);
+  }
+  assert!(found.contains(&"FIRST\n".to_string()) && found.contains(&"SECOND\n".to_string()), "{found:?}: {said}");
+}
+
 /// Eighty-fourth round: an undo killed after it had begun to remove `.nv` left a `.nv` no command
 /// could use, or one Git no longer left out. `.nv` goes into Git's directory first, whole, and
 /// what is left there is finished by the next undo or adopt.
@@ -217,6 +238,92 @@ fn a_pruned_agreed_commit_does_not_stop_nv() {
   ok(&dir, "$NV snapshot . >/dev/null && $NV mark . m >/dev/null && $NV check . >/dev/null");
   ok(&dir, "$NV commit . four >/dev/null");
   assert_eq!(ok(&dir, "git log --format=%s"), "four\nthree\nbase");
+}
+
+/// Eighty-fifth round: a workspace made on the adopted directory's store (`nv checkout .nv/store
+/// <state> <dir>`, as the undo's own refusal advises) stood on a store the undo took away, with
+/// what it had recorded and committed. The undo names it and is refused, `--drop` or not; once
+/// that workspace is gone, nv goes.
+#[test]
+fn taking_nv_out_keeps_a_store_another_workspace_stands_on() {
+  let dir = adopted("undo-shared-store");
+  let two = dir.with_file_name("colocated-undo-shared-store-two");
+  let _ = std::fs::remove_dir_all(&two);
+  let head = ok(&dir, "awk '/^head/{print $2}' .nv/workspace");
+  ok(&dir, &format!("$NV checkout .nv/store {head} {} >/dev/null", two.display()));
+  ok(&two, "echo two >> a.txt && $NV commit . two >/dev/null && echo three >> a.txt && $NV snapshot . >/dev/null");
+  let named = two.canonicalize().unwrap().display().to_string();
+  for undo in ["--undo", "--undo --drop"] {
+    let out = sh(&dir, &format!("$NV adopt . {undo}"));
+    assert!(!out.status.success() && text(&out).contains(&named), "{undo}: {}", text(&out));
+    assert!(dir.join(".nv").join("store").is_dir(), "{undo}");
+  }
+  ok(&two, "$NV log . >/dev/null && $NV status . >/dev/null && $NV commit . three >/dev/null");
+  // One inside the tree stands on it too.
+  let st = ok(&dir, "awk '/^head/{print $2}' .nv/workspace");
+  ok(&dir, &format!("$NV checkout .nv/store {st} rescued >/dev/null"));
+  let out = sh(&dir, "$NV adopt . --undo");
+  assert!(!out.status.success() && text(&out).contains("rescued"), "{}", text(&out));
+  std::fs::remove_dir_all(&two).unwrap();
+  std::fs::remove_dir_all(dir.join("rescued")).unwrap();
+  ok(&dir, "$NV adopt . --undo");
+  assert!(!dir.join(".nv").exists());
+  // An option said twice is a command given wrongly.
+  let again = adopted("undo-twice");
+  assert!(!sh(&again, "$NV adopt . --undo --drop --drop").status.success());
+  assert!(again.join(".nv").exists());
+}
+
+/// Eighty-fifth round: a directory `.nv` of the writer's own, tracked by Git or not, was taken for
+/// nv's: nv wrote its store beside the writer's files, and the undo took the directory away whole.
+/// It is refused, before anything is written.
+#[test]
+fn a_directory_named_nv_that_was_there_first_is_not_taken_for_nvs() {
+  for how in ["tracked", "untracked", "staged"] {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("colocated-dotnv-{how}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    ok(&dir, "git init -q -b main . && echo n > n && mkdir .nv && echo FIRST > .nv/notes.txt");
+    match how {
+      "tracked" => ok(&dir, "git add -A && git commit -qm init && echo MINE > .nv/notes.txt"),
+      "untracked" => ok(&dir, "git add n && git commit -qm init && echo MINE > .nv/notes.txt"),
+      _ => ok(&dir, "git add n && git commit -qm init && git add -f .nv && rm -r .nv"),
+    };
+    let out = sh(&dir, "$NV adopt .");
+    assert!(!out.status.success() && text(&out).contains(".nv"), "{how}: {}", text(&out));
+    assert!(text(&out).contains("Nothing was touched"), "{how}: {}", text(&out));
+    if how != "staged" {
+      assert_eq!(ok(&dir, "ls -A .nv"), "notes.txt", "{how}");
+      assert_eq!(ok(&dir, "cat .nv/notes.txt"), "MINE", "{how}");
+    } else {
+      assert!(!dir.join(".nv").exists(), "{how}");
+    }
+    assert!(!ok(&dir, "cat .git/info/exclude 2>/dev/null || true").lines().any(|l| l.trim() == ".nv/"), "{how}");
+  }
+}
+
+/// Eighty-fifth round: nv taken out after a command of its own was cut short. A commit killed while
+/// it prepared left Git's index locked, which the next command of nv's takes away: the undo went
+/// ahead and left it, with nothing of nv's left to. A restore or a sync cut short while it wrote
+/// files left them half one state and half another, which the next command of nv's finishes or
+/// gives up: the undo went ahead and left them as Git's uncommitted edits. Git's lock is taken
+/// away first; a cut write is refused, `--drop` or not.
+#[test]
+fn taking_nv_out_after_a_command_was_cut_short_leaves_git_as_it_should_be() {
+  let dir = adopted("undo-after-cut-commit");
+  let _ = sh(&dir, "echo two >> a.txt && NV_DIE_AT=publishing-copied $NV commit . two");
+  assert!(dir.join(".git").join("index.lock").exists(), "the commit was cut with Git's index held");
+  ok(&dir, "$NV adopt . --undo");
+  assert!(!dir.join(".git").join("index.lock").exists());
+  ok(&dir, "git add a.txt");
+  let cut = adopted("undo-after-cut-restore");
+  ok(&cut, "echo two >> a.txt && $NV snapshot . >/dev/null && echo three >> a.txt && $NV snapshot . >/dev/null");
+  let _ = sh(&cut, "NV_DIE_AT=restore-written $NV restore . '~1'");
+  for undo in ["--undo", "--undo --drop"] {
+    let out = sh(&cut, &format!("$NV adopt . {undo}"));
+    assert!(!out.status.success() && text(&out).contains("cut short"), "{undo}: {}", text(&out));
+    assert!(cut.join(".nv").join("store").is_dir(), "{undo}");
+  }
 }
 
 #[test]
