@@ -1724,6 +1724,10 @@ fn smaller_things_a_reviewer_tripped_on() {
     ("$NV remote . http://localhost:1/only-one main", "http://host/<owner>/<repo>"),
     ("$NV help frobnicate", "is not a command"),
     ("$NV mark . before-sync", "cannot be a name"),
+    // Eighty-fourth round: refused in words that say why.
+    ("$NV mark . ..", "may not begin with `.`"),
+    ("$NV mark . .", "may not begin with `.`"),
+    ("$NV record . .", "names the whole workspace"),
   ] {
     let out = sh_with(&dir, command, "");
     assert!(!out.status.success() && text(&out).contains(complaint), "`{command}`: {}", text(&out));

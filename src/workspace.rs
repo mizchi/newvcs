@@ -909,7 +909,15 @@ impl Workspace {
         parts.push(part);
       }
     }
-    if parts.is_empty() || SKIPPED.iter().any(|skipped| parts[0] == skipped.as_bytes()) {
+    // The workspace's top is not a path a writer reports: one that does not know what it wrote
+    // looks at everything (eighty-fourth round: refused in words that did not say what to do).
+    if parts.is_empty() {
+      return Err(format!(
+        "`{}` names the whole workspace, not a path in it: a writer that does not know what it wrote runs `nv snapshot <dir>`, which looks at every file",
+        String::from_utf8_lossy(path)
+      ));
+    }
+    if SKIPPED.iter().any(|skipped| parts[0] == skipped.as_bytes()) {
       return Err(refused());
     }
     // A directory on the way that is a link leads somewhere else, perhaps out of the workspace.
@@ -9148,7 +9156,7 @@ pub fn mark_name(name: &str) -> Result<()> {
   }
   if !plain || ["base", "pushed", "before-sync", BEFORE_UNDO].iter().any(|kept| kept.eq_ignore_ascii_case(name)) {
     return Err(format!(
-      "`{name}` cannot be a name: letters, digits, `-`, `_` and `.` only, and not `base`, `pushed`, `before-sync` or `{BEFORE_UNDO}`"
+      "`{name}` cannot be a name: letters, digits, `-`, `_` and `.` only, up to 64, and it may not begin with `.`; nor `base`, `pushed`, `before-sync` or `{BEFORE_UNDO}`"
     ));
   }
   Ok(())
