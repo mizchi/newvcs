@@ -1720,6 +1720,34 @@ export class Repo extends DurableObject<Env> {
     return { links: [...found.values()], walked };
   }
 
+  /// What a push that sets these directories whole may carry beside what its commits name: the
+  /// files of the distinct directories below them, each directory once however many paths hold it
+  /// (eighty-ninth round: counted once per path, one link to 3,000 directories of the same tree of
+  /// 64 files made room for 192,000 contents nothing named). `files` is how many there are; `not`,
+  /// those of `ids` that are not one of them.
+  filesBelow(dirs: Uint8Array[], ids: Uint8Array[] = []): { files: number; not: Uint8Array[] } {
+    this.schema();
+    const sql = this.ctx.storage.sql;
+    const wanted = new Map(ids.map((id) => [hex(id), id]));
+    const seen = new Set<string>();
+    const todo = [...dirs];
+    let files = 0;
+    while (todo.length > 0) {
+      const dir = todo.pop()!;
+      if (seen.has(hex(dir))) continue;
+      seen.add(hex(dir));
+      for (const row of sql.exec<{ child: ArrayBuffer; dir: number }>("SELECT child, dir FROM tree_entries WHERE tree = ?", dir).toArray()) {
+        const child = new Uint8Array(row.child);
+        if (row.dir === 1) todo.push(child);
+        else {
+          files++;
+          wanted.delete(hex(child));
+        }
+      }
+    }
+    return { files, not: [...wanted.values()] };
+  }
+
   /// Note directories whose links below were all found sound.
   linksSound(dirs: Uint8Array[]): void {
     this.schema();

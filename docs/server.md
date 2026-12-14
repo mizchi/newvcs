@@ -997,14 +997,19 @@ What the fifteenth round's server reviewer asked to have written down:
   commit's header and message of 1 MiB; past either the push is refused
   (413) and nothing of it is taken. Its contents are the ones its
   commits name, what its statement names to merge with, and the files
-  the repository could not find below a directory it sets whole: more
-  frames than those come to are refused (413) before any is hashed, and
-  where it sets no directory whole, a content none of them names is
-  refused (400) before anything is written to the bucket. Before (thirty-
-  ninth round), a push of one path carried 200,000 tiny contents nothing
-  named, in 2.6 MB: each was hashed and kept, readable by id, while
-  another repository's requests waited 6.2 s; 420,000 failed in the
-  runtime after 4.7 s, its pack written. Within the body's 32 MiB, one commit
+  the files below a directory it sets whole: more frames than those come
+  to, the files of each distinct directory below counted once, are
+  refused (413) before any is hashed, and a content none of them names
+  is refused (400) before anything is written to the bucket. Before
+  (thirty-ninth round), a push of one path carried 200,000 tiny contents
+  nothing named, in 2.6 MB: each was hashed and kept, readable by id,
+  while another repository's requests waited 6.2 s; 420,000 failed in
+  the runtime after 4.7 s, its pack written. And beside a directory set
+  whole (eighty-ninth round), the room was the files below it counted
+  once for each path, and what filled it was not held to their names:
+  one link to 3,000 directories of the same 64 files carried 190,000
+  contents nothing named, hashed and kept in 4.1 s while another
+  repository waited; it is refused in 0.19 s now. Within the body's 32 MiB, one commit
   of 300,000 paths, or of a message of 30 MiB, held the server for 34 to
   40 s and 14 to 19 s, every other request waiting behind it (thirty-second
   round; **A push holds the server for as long as its paths**, below).

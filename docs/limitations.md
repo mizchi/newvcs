@@ -1234,6 +1234,12 @@
     on `cf dev` (4.5 s during 16 MiB, 13 s during 31 MiB), longer than
     any part takes, as in the twenty-eighth round, for a reason not found;
     on `cf dev` the Worker and every object share one process.
+  - A part is 4 MiB or 65,536 directories (`ADOPT_PART_TREES`), and costs
+    about 0.13 ms a directory: 50,000 directories of one file each, 2.5 MB
+    and so one part, took 6.7 s, and another repository's `refs` waited
+    5.9 s on `cf dev` (100,000: 13.2 s and 12.0 s; eighty-ninth round). A
+    smaller part would hold the repository less long at a time and the
+    adoption longer as a whole (0.25 s a part); it is left as it is.
   - A large commit costs the Worker about its own size several times
     while it is answered: one commit of a 30 MiB message, answered by
     `since` as 60 MiB of JSON, took `workerd` (the object included) 121

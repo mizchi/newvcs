@@ -1091,3 +1091,36 @@ test("a push of many directories set whole reads what the ref holds set whole by
     [],
   );
 });
+
+test("a push that sets a directory whole carries only the files of it, by name, refused before any is hashed", async () => {
+  // Eighty-ninth round: what a push may carry beside what its commits name was counted as the
+  // files below each directory it sets, once per path, and not held to their names: one link to
+  // a tree of 3,000 directories, each the same tree of 64 files, made room for 192,000 contents
+  // nothing named; 190,000 of them were hashed and kept, readable by id, while every other
+  // repository waited 4 s.
+  const { ask } = server();
+  const files = Array.from({ length: 4 }, (_, i) => text(`file ${i}\n`));
+  const leaf = tree(files.map((f, i) => [`f${i}`, 0o100644, blobIdOf(f)] as [string, number, Uint8Array]));
+  const top = tree(Array.from({ length: 50 }, (_, i) => [`d${i}`, 0o40000, treeId(leaf)] as [string, number, Uint8Array]));
+  assert.equal((await ask("/o/w/adopt/trees", { method: "POST", body: frame(top, leaf) })).status, 200);
+  const setting = (extra: [string, Uint8Array][] = []) =>
+    encode({
+      parents: [],
+      rest: said("set"),
+      changes: [{ path: text("lib"), entry: { mode: 0o40000, id: treeId(top) } }, ...extra.map(([path, bytes]) => ({ path: text(path), entry: { mode: 0o100644, id: blobIdOf(bytes) } }))],
+    } satisfies Commit);
+  // Many nothing names, past the four files the directory holds: refused by count, unread.
+  const strays = Array.from({ length: 150 }, (_, i) => text(`stray ${i}\n`));
+  const many = await ask("/o/w/push/main?after=0", { method: "POST", body: frame(setting(), ...files, ...strays) });
+  assert.equal(many.status, 413, await many.clone().text());
+  assert.match(((await many.json()) as { error: string }).error, /contents its commits name/);
+  // One, within the count of what the push may carry: refused by name.
+  const one = await ask("/o/w/push/main?after=0", { method: "POST", body: frame(setting([["a", text("a\n")]]), text("a\n"), files[0]!, text("stray\n")) });
+  assert.equal(one.status, 400, await one.clone().text());
+  assert.match(((await one.json()) as { error: string }).error, /no commit of the push names/);
+  assert.equal((await ask(`/o/w/objects/${hex(blobIdOf(text("stray\n")))}`)).status, 404);
+  assert.equal((await ask("/o/w/refs/main")).status, 404);
+  // The files of the directory, and what the commit names: taken.
+  const taken = await ask("/o/w/push/main?after=0", { method: "POST", body: frame(setting([["a", text("a\n")]]), text("a\n"), ...files) });
+  assert.equal(taken.status, 200, await taken.clone().text());
+});

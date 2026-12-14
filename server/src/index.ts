@@ -1627,7 +1627,11 @@ export default {
           const sums = dirs.length > 0 ? await repo.sumsOf(dirs) : new Map<string, { files: number }>();
           const setWhole = dirs.reduce((n, id) => n + (sums.get(hex(id))?.files ?? 0), 0);
           const carried = all.length - count - (stated ? 1 : 0);
-          if (carried > files.length + statedIds.size + Math.min(setWhole, MAX_FILES)) {
+          // The files below what it sets whole count once each, not once for each path that holds
+          // them (eighty-ninth round), and are asked of only where the push carries more than it
+          // names.
+          const room = carried > files.length + statedIds.size && dirs.length > 0 ? (await repo.filesBelow(dirs)).files : 0;
+          if (carried > files.length + statedIds.size + room) {
             return json({ error: `a push carries only the contents its commits name (${(files.length + statedIds.size).toLocaleString("en-US")} here, and the files of the directories it sets whole), and this one carries ${carried.toLocaleString("en-US")}` }, 413);
           }
           // A name is a promise about the content, so the name is worked out here, not taken:
@@ -1661,13 +1665,14 @@ export default {
           // only as it lands (a name beside one the ref has) is asked there, once.
           {
             const sentIds = new Set(contents.map((c) => hex(c.id)));
-            // Every one named, where no directory is set whole: what is below one is the
-            // repository's to find, and is counted above.
-            if (dirs.length === 0) {
+            // Every one named: by a commit, by the statement, or as a file of a directory set
+            // whole (eighty-ninth round: beside a directory set whole, any content was taken, and
+            // kept readable by its id).
+            {
               const named = new Set(files.map(hex));
-              if (contents.some((c) => !named.has(hex(c.id)) && !statedIds.has(hex(c.id)))) {
-                return json({ error: "the push carries a content no commit of the push names, nor its statement of union paths" }, 400);
-              }
+              const unnamed = contents.filter((c) => !named.has(hex(c.id)) && !statedIds.has(hex(c.id))).map((c) => c.id);
+              const stray = unnamed.length === 0 ? false : dirs.length === 0 || (await repo.filesBelow(dirs, unnamed)).not.length > 0;
+              if (stray) return json({ error: "the push carries a content no commit of the push names, nor its statement of union paths, nor a directory it sets whole" }, 400);
             }
             const unsent = new Map<string, Uint8Array>();
             for (const id of files) {
