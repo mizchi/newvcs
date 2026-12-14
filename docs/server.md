@@ -1277,7 +1277,12 @@ What the fifteenth round's server reviewer asked to have written down:
   the second level and 19.6 s at the fourteenth (`cf dev`), holding every
   repository's requests that long. A ref started on an older commit of a
   ref that was itself started on an older one is the costly case; a ref
-  started on a ref's tip costs the tree once. This is in "Not done". A ref is not started on a
+  started on a ref's tip costs the tree once. And it is not only the tree's: what the ref it
+  came from changed below a path it moved since is replayed change by change, and paths at depth
+  cost their depth (eighty-third round, `cf dev`: 7.5 s where 100,000 changes below `A` came
+  before the commit and `A` was made a file after it, the commit's tree being 3 files; 5.7 s
+  for one file changed 64,000 times before it; 17.7 s for 2,000 files at depth 100 edited after
+  it; a start refused with 400 pays it again). This is in "Not done". A ref is not started on a
   commit the repository was not given: that push is refused as
   `unknown-base` (409), as a push to a ref that never was at its base is,
   and the client gives the ref the history it stands on first (below).

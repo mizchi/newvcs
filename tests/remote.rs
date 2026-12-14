@@ -14236,3 +14236,48 @@ fn git_cleaning_before_git_is_brought_along_lets_the_refs_removals_and_kinds_in(
     assert_eq!(now, want, "{theirs}, {clean}: the other writer's L is not on the ref: {said}");
   }
 }
+
+/// Eighty-third round, beside Git: the same window, and the writer edits after Git's cleaning, so
+/// that the files are no longer byte for byte as Git had them. The edit stood on what Git had
+/// before the sync, and was taken for an edit of what the ref has: the commit after took the
+/// other writer's line off the ref, and put back the file it removed, unsaid. The edit is merged
+/// with the ref's change; where they clash both versions are left to settle, and a file the ref
+/// removed that the writer edited is named.
+#[test]
+fn an_edit_after_git_cleaning_before_git_is_brought_along_is_merged_with_the_ref() {
+  for (n, edit, clash) in [(0, "echo l7-mine >> L", false), (1, "sed -i s/l2/l2-mine/ L", true)] {
+    let Some((root, url)) = shared_file(&format!("git-clean-edit-{n}")) else { return };
+    let mut ann = Peer::new(&root, "ann", &[], &url);
+    assert_eq!(script(&ann.dir, "printf 'l1\\nl2\\nl3\\nl4\\nl5\\nl6\\n' > L && echo m > M").0, 0);
+    ann.commit("start");
+    ann.push().unwrap();
+    let (code, said) = script(
+      &root,
+      &format!(
+        "git clone -q repo c && cd c && git config user.name c && git config user.email c@example.com && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null"
+      ),
+    );
+    assert_eq!(code, 0, "{said}");
+    assert_eq!(script(&ann.dir, "sed -i s/l2/l2-theirs/ L && rm M").0, 0);
+    ann.commit("theirs");
+    ann.push().unwrap();
+    let (_, said) = script(
+      &root.join("c"),
+      &format!(
+        "echo mine > c && git add c && git commit -qm mine; NV_DIE_AT=mirror-begun $NV sync . >/dev/null 2>&1; git checkout -q -- L M; {edit}; echo m-mine >> M; $NV sync . 2>&1"
+      ),
+    );
+    let l = std::fs::read_to_string(root.join("c").join("L")).unwrap();
+    assert!(l.contains("l2-theirs"), "the ref's line is not in L: {l}\n{said}");
+    assert!(said.contains("M"), "M, which the ref removed and the writer edited, is not named: {said}");
+    if clash {
+      assert!(l.contains("l2-mine") && l.contains("<<<<<<<"), "{l}\n{said}");
+      assert!(!script(&root.join("c"), "$NV push . 2>&1").1.contains("pushed"), "pushed with L unsettled");
+    } else {
+      assert_eq!(l, "l1\nl2-theirs\nl3\nl4\nl5\nl6\nl7-mine\n", "{said}");
+      let (_, said) = script(&root.join("c"), "$NV commit . after 2>&1; $NV push . 2>&1");
+      ann.sync().unwrap();
+      assert_eq!(ann.read("L").as_deref(), Some("l1\nl2-theirs\nl3\nl4\nl5\nl6\nl7-mine\n"), "{said}");
+    }
+  }
+}

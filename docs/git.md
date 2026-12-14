@@ -654,6 +654,11 @@ all of Git has it by keeping Git in the directory.
 well: the history of the commit Git is on is imported, the files are left
 alone, and one line (`.nv/`) is added to `.git/info/exclude`. Nothing else
 of Git's is touched, and `nv adopt <dir> --undo` takes nv out again.
+An undo first takes in what Git committed, then refuses, naming them, if
+nv holds the only copy of files as it last recorded them: an edit a
+snapshot recorded that Git wrote over before committing anything of the
+file, or a file Git let go of that nv kept aside. `--undo --drop` takes nv
+out all the same.
 
 `.nv/` holds an empty Git repository of its own (`.nv/.git`: a `HEAD`, no
 commit), made by `nv adopt` and, for a directory adopted before nv did
@@ -979,7 +984,9 @@ own index and not committed; Git's index is not changed by it.
 
 On oxc: `nv adopt` takes 20 s, nearly all of it importing 20,876 commits,
 and adds a 252 MB store beside a 283 MB `.git`. That is the price of
-admission and it is paid once; `--undo` takes 10 ms.
+admission and it is paid once; `--undo` took 10 ms (measured before it
+looked for what only nv holds, which reads the workspace's log and asks Git
+once).
 
 Not done here: a Git worktree or submodule (`.git` as a file) is not
 recognised. A file marked `skip-worktree` or `assume-unchanged` that nv

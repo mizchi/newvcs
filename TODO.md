@@ -2,10 +2,14 @@
 
 ## From the eighty-third round
 
-- Beside Git, `nv adopt . --undo` drops what only nv holds (an edit recorded and then written over
-  by `git checkout -- <path>`, a file nv said it kept and named the way to get back) and exits 0
-  saying "what nv had recorded is gone", naming none of it. Name what only nv holds, and refuse
-  unless asked to drop it.
+- Starting a ref on an older commit costs what the ref it came from changed below the paths it
+  moved since, change by change, and the depth of those paths, not the commit's tree: 7.5 s where
+  100,000 changes below `A` came before the commit and `A` was made a file after it (the commit's
+  tree has 3 files); 5.7 s for one file changed 64,000 times before; 17.7 s for 2,000 files at
+  depth 100 edited after. Another repository's reads wait as long, and a start refused with 400
+  pays it all again (local dev server, server adversary's `repro-68.py`, `repro-69.py`,
+  `repro-71.py`, `p83/rh1.py`, `p83/rh8.py`). Replay the last change of each path only, and bound
+  the depth term, or refuse a start that would cost more than a push may.
 - After a push not heard back from and a reset below part of it, `nv pending` lists the commits
   the ref has as not pushed, until the sync that the refused push names.
 

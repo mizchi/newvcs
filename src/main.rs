@@ -196,7 +196,7 @@ nv: an experiment in keeping Git's object ids without Git's storage
         Clone a workspace copy-on-write, build output included
   nv export <dir> <git-repo> <ref>
         Write the workspace's commit into a Git repository
-  nv adopt <dir> [--undo]
+  nv adopt <dir> [--undo [--drop]]
         Make an nv workspace of a Git repository's directory, in place. Git is
         left as it is and free to do anything; nv follows it. With --undo, take
         nv out again
@@ -2372,7 +2372,12 @@ fn run(args: &[String]) -> Result<()> {
       let (oid, written) = git::export(&mut store, &base, Path::new(arg(2)?), &name)?;
       println!("{} at {} ({written} git objects written) in {:.0} ms", arg(3)?, hex(&oid), ms(started));
     }
-    "adopt" if args.get(2).is_some_and(|a| a == "--undo") => println!("{}", newvcs::colocated::unadopt(Path::new(arg(1)?))?),
+    "adopt" if args[2..].iter().any(|a| a == "--undo") => {
+      println!("{}", newvcs::colocated::unadopt(Path::new(arg(1)?), args[2..].iter().any(|a| a == "--drop"))?)
+    }
+    "adopt" if args[2..].iter().any(|a| a == "--drop") => {
+      return Err("nv adopt: `--drop` is said of `--undo` only: `nv adopt <dir> --undo --drop`".into());
+    }
     "adopt" => println!("{}", newvcs::colocated::adopt(Path::new(arg(1)?))?),
     "shell-init" => print!("{}", newvcs::colocated::SHELL_INIT),
     "safe" => {
@@ -2791,7 +2796,7 @@ const COMMANDS: &[(&str, usize, usize, &[&str])] = &[
   ("fetch", 1, 1, &["--quiet"]),
   ("fork", 2, 2, &[]),
   ("export", 3, 3, &[]),
-  ("adopt", 1, 1, &["--undo"]),
+  ("adopt", 1, 1, &["--undo", "--drop"]),
   ("check", 1, 1, &[]),
   ("reconcile", 1, 1, &[]),
   ("shell-init", 0, 0, &[]),

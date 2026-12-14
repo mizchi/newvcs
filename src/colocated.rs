@@ -526,8 +526,8 @@ pub fn locked(root: &Path) -> Result<()> {
 /// Bring Git to where nv is, after nv caught up with a server: the commits,
 /// whatever HEAD names, and Git's index for the paths that changed. Files
 /// are not touched; nv wrote them as it caught up.
-fn mirror(store: &mut Store, ws: &Workspace, was: Option<Id>) -> Result<Vec<String>> {
-  let Some(head) = ws.base else { return Ok(Vec::new()) };
+fn mirror(store: &mut Store, ws: &Workspace, was: Option<Id>) -> Result<PutBack> {
+  let Some(head) = ws.base else { return Ok(PutBack::default()) };
   // nv stands where it went and Git is where it was: what nv wrote shows to Git as changes.
   crate::limits::die_at("mirror-begun");
   // Nor while it holds work no HEAD of its names: a squash merge, a conflict its index holds
@@ -634,8 +634,52 @@ fn mirror(store: &mut Store, ws: &Workspace, was: Option<Id>) -> Result<Vec<Stri
 /// ref's commit with the files undone, and the next commit would take another writer's work off
 /// the ref (thirty-seventh round). What came is put back as the ref has it, and named; what was
 /// there is in the commit both agreed on. A file changed in any other way is the writer's edit.
-fn put_back_undone(store: &mut Store, ws: &Workspace, was: Option<Id>, head: Id) -> Result<Vec<String>> {
-  let Some(was) = was.filter(|was| *was != head) else { return Ok(Vec::new()) };
+/// What bringing Git along did to the files a cut short arrival had written.
+#[derive(Default)]
+pub struct PutBack {
+  /// Back as Git had them before, and put back as the ref has them.
+  pub back: Vec<String>,
+  /// Edited on top of what Git had before, and merged with what the ref changed.
+  pub merged: Vec<String>,
+  /// The same, where the edit and the ref's change clash: both versions are left to settle.
+  pub clashed: Vec<String>,
+  /// Edited on top of what Git had before where the ref removed them: the edit stands.
+  pub stood: Vec<String>,
+}
+
+impl PutBack {
+  fn said(&self) -> String {
+    let mut said = String::new();
+    if !self.back.is_empty() {
+      said.push_str(&format!(
+        ". What a sync cut short had written was back as Git had it before, as Git's own cleaning would leave it, and was put back as the ref has it: {}. To undo the ref's change, edit it and commit",
+        self.back.join(", ")
+      ));
+    }
+    if !self.merged.is_empty() {
+      said.push_str(&format!(
+        ". Edited on top of what Git had before the sync that was cut short, and merged with what the ref changed: {}",
+        self.merged.join(", ")
+      ));
+    }
+    if !self.clashed.is_empty() {
+      said.push_str(&format!(
+        ". Edited on top of what Git had before the sync that was cut short, where the ref changed the same lines: {} left with both versions to settle (edit, then `nv commit`)",
+        self.clashed.join(", ")
+      ));
+    }
+    if !self.stood.is_empty() {
+      said.push_str(&format!(
+        ". Edited on top of what Git had before the sync that was cut short, though the ref removed them: {} stand as edits not committed, and a commit puts them back on the ref",
+        self.stood.join(", ")
+      ));
+    }
+    said
+  }
+}
+
+fn put_back_undone(store: &mut Store, ws: &Workspace, was: Option<Id>, head: Id) -> Result<PutBack> {
+  let Some(was) = was.filter(|was| *was != head) else { return Ok(PutBack::default()) };
   let (from, to) = (root_of(store, &was)?, root_of(store, &head)?);
   // Where the workspace stood on the ref before the catching up: a path the catching up left with
   // both versions, which the writer's own commits changed since, is as Git's HEAD has it because
@@ -658,7 +702,9 @@ fn put_back_undone(store: &mut Store, ws: &Workspace, was: Option<Id>, head: Id)
     Some(base) => root_of(store, &base)?,
     None => None,
   };
-  let mut put_back = Vec::new();
+  let mut put_back = PutBack::default();
+  // The edits found, as they were on disk, kept before anything is written over them.
+  let mut kept: Vec<Found> = Vec::new();
   let changes = crate::manifest::diff(store, from, to)?;
   // Removals first, so that a directory they empty is gone before what the ref has in its place
   // is written. A file the ref removed, back as Git's HEAD has it, is the catching up undone as
@@ -688,10 +734,15 @@ fn put_back_undone(store: &mut Store, ws: &Workspace, was: Option<Id>, head: Id)
         continue;
       }
     }
-    let as_it_was = matches!(workspace::content_at(&ws.root, path), Ok(Some((mode, bytes)))
-      if mode == old.mode && crate::store::object_id(crate::store::Kind::Blob, &bytes) == old.id);
+    let disk = workspace::content_at(&ws.root, path);
+    let as_it_was =
+      matches!(&disk, Ok(Some((mode, bytes))) if *mode == old.mode && crate::store::object_id(crate::store::Kind::Blob, bytes) == old.id);
     if as_it_was && workspace::unplace(&ws.root, path) {
-      put_back.push(String::from_utf8_lossy(path).into_owned());
+      put_back.back.push(String::from_utf8_lossy(path).into_owned());
+    } else if matches!(&disk, Ok(Some(_))) {
+      // Edited where the ref removed it (eighty-third round: put back by Git's cleaning and then
+      // edited, it went back on the ref unsaid).
+      put_back.stood.push(String::from_utf8_lossy(path).into_owned());
     }
   }
   for (path, entry) in changes {
@@ -723,8 +774,51 @@ fn put_back_undone(store: &mut Store, ws: &Workspace, was: Option<Id>, head: Id)
     };
     if as_it_was {
       workspace::place(store, &ws.root, &path, new)?;
-      put_back.push(String::from_utf8_lossy(&path).into_owned());
+      put_back.back.push(String::from_utf8_lossy(&path).into_owned());
+      continue;
     }
+    // Edited on top of what Git had before (eighty-third round: Git's cleaning and then an edit,
+    // and the file was no longer byte for byte as Git had it; taken for an edit of what the ref
+    // has, the commit after took the other writer's line off the ref). An edit of what the sync
+    // wrote merges the same: the ref's change is on both sides.
+    let Some(old) = old.filter(|old| old.mode != crate::manifest::MODE_LINK && new.mode != crate::manifest::MODE_LINK) else { continue };
+    let Ok(Some((mode, bytes))) = workspace::content_at(&ws.root, &path) else { continue };
+    if mode == crate::manifest::MODE_LINK || crate::store::object_id(crate::store::Kind::Blob, &bytes) == new.id {
+      continue;
+    }
+    let (Some(base), Some(theirs)) = (store.get(&old.id)?, store.get(&new.id)?) else { continue };
+    if [&base[..], &bytes[..], &theirs[..]].iter().any(|text| text.contains(&0)) {
+      put_back.stood.push(String::from_utf8_lossy(&path).into_owned());
+      continue;
+    }
+    let (merged, clean) = crate::drivers::merge_file_marked(&ws.root, &path, &base, &bytes, &theirs)?;
+    if merged == bytes {
+      continue;
+    }
+    kept.push((path.clone(), mode, bytes.clone(), Some(old.id)));
+    let name = String::from_utf8_lossy(&path).into_owned();
+    if clean {
+      put_back.merged.push(name)
+    } else {
+      put_back.clashed.push(name)
+    }
+    let id = store.put(crate::store::Kind::Blob, &merged, Some(new.id))?;
+    workspace::place(store, &ws.root, &path, Entry { mode, id })?;
+  }
+  if !kept.is_empty() {
+    // What was on disk is kept before it was written over, though the merge holds all of it.
+    keep_aside(store, ws, kept, "the edits of {} made on Git's files from before the sync were merged with what the ref changed")?;
+  }
+  if !put_back.clashed.is_empty() {
+    let mut listed = workspace::unsettled_listed(ws);
+    let mut given = std::collections::HashMap::new();
+    for path in &put_back.clashed {
+      given.insert(path.as_bytes().to_vec(), crate::drivers::marker_size(&ws.root, path.as_bytes()));
+      if !listed.contains(path) {
+        listed.push(path.clone());
+      }
+    }
+    workspace::set_unsettled(ws, &listed, &given)?;
   }
   Ok(put_back)
 }
@@ -1616,14 +1710,7 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
       // that was under way was given up).
       let _ = std::fs::remove_file(meta(&root, RESTORED));
       let _ = std::fs::remove_file(meta(&root, WENT_BACK));
-      Some(if put_back.is_empty() {
-        "Git brought along to where nv is".to_string()
-      } else {
-        format!(
-          "Git brought along to where nv is. What a sync cut short had written was back as Git had it before, as Git's own cleaning would leave it, and was put back as the ref has it: {}. To undo the ref's change, edit it and commit",
-          put_back.join(", ")
-        )
-      })
+      Some(format!("Git brought along to where nv is{}", put_back.said()))
     }),
     Drift::GitMoved(oid) | Drift::BothMoved(oid) => {
       let stood = standing(ws).is_some();
@@ -1909,7 +1996,10 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
       let mut back = if put_back.is_empty() {
         String::new()
       } else {
-        format!(". What it had written of the server's is back as Git's commit has it, and the next `nv sync` brings it again: {}", put_back.join(", "))
+        format!(
+          ". What it had written of the server's is back as Git's commit has it, and the next `nv sync` brings it again: {}",
+          put_back.join(", ")
+        )
       };
       if !gone_back.is_empty() {
         back.push_str(&format!(
@@ -1931,7 +2021,9 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
         ));
       }
       Ok(Some(match kept {
-        Some(name) => format!("took in Git's commits: nv is at {at}. What nv had from the server is in Git as {name}: merge it with Git{back}"),
+        Some(name) => {
+          format!("took in Git's commits: nv is at {at}. What nv had from the server is in Git as {name}: merge it with Git{back}")
+        }
         None if own => format!("took in the commit an earlier `nv commit` made and did not live to take in: nv is at {at}"),
         None => format!("took in Git's commits: nv is at {at}{back}"),
       }))
@@ -5130,11 +5222,134 @@ pub fn adopt(root: &Path) -> Result<String> {
   })
 }
 
+/// The files of the last state the workspace recorded that are neither on disk as it has them nor
+/// an object Git has: taking nv out would leave them nowhere.
+fn only_nv_holds(root: &Path) -> Result<Vec<String>> {
+  use sha1::{Digest, Sha1};
+  let ws = Workspace::open(root)?;
+  let mut store = Store::open(&ws.store)?;
+  let root_at = |store: &mut Store, id: Option<Id>| -> Result<Option<Id>> {
+    match id {
+      Some(id) => root_of(store, &id),
+      None => Ok(None),
+    }
+  };
+  // What each path was last made in a state the log names (eighty-third round: an edit
+  // recorded and then written over by Git is no longer in the head once nv followed Git's next
+  // commit, and a file Git let go of and nv kept is in a kept state, never the head). Only what
+  // this workspace recorded of its own files is asked about; what a sync brought is the ref's.
+  let operations: Vec<(String, Id)> = ws
+    .operations()
+    .into_iter()
+    .filter_map(|(_, what, id)| Some((what, crate::unhex(&id).and_then(|bytes| Id::try_from(bytes.as_slice()).ok())?)))
+    .collect();
+  // States never published: a snapshot, what a restore saved, what was set aside unstaged.
+  let unpublished: std::collections::HashSet<Id> =
+    operations.iter().filter(|(what, _)| matches!(what.as_str(), "snapshot" | "restore" | "unstaged")).map(|(_, id)| *id).collect();
+  let mut last: std::collections::BTreeMap<Vec<u8>, (Option<crate::manifest::Entry>, Option<Id>)> = Default::default();
+  for (what, id) in &operations {
+    let Ok(commit) = crate::commit::Commit::load(&mut store, id) else { continue };
+    let parent = commit.parents.first().copied();
+    let (was, now) = (root_at(&mut store, parent)?, root_of(&mut store, id)?);
+    let own = matches!(what.as_str(), "snapshot" | "restore" | "unstaged" | "commit");
+    for (path, entry) in crate::manifest::diff(&mut store, was, now)? {
+      last.insert(path, (entry, own.then_some(*id)));
+    }
+  }
+  // The commit a state was recorded on: its first parent that is not itself a state.
+  let mut on: std::collections::HashMap<Id, Option<Id>> = Default::default();
+  let base = root_at(&mut store, ws.base)?;
+  let mut wanted: Vec<(String, String)> = Vec::new();
+  for (path, (entry, state)) in last {
+    let (Some(entry), Some(state)) = (entry.filter(|e| !e.is_dir() && e.mode != crate::manifest::MODE_GITLINK), state) else { continue };
+    if !on.contains_key(&state) {
+      let mut at = Some(state);
+      for _ in 0..100_000 {
+        match at {
+          Some(id) if unpublished.contains(&id) => at = crate::commit::Commit::load(&mut store, &id)?.parents.first().copied(),
+          _ => break,
+        }
+      }
+      let found = root_at(&mut store, at)?;
+      on.insert(state, found);
+    }
+    let disk = match workspace::content_at(root, &path) {
+      Ok(Some((mode, bytes))) => Some((mode, crate::store::object_id(crate::store::Kind::Blob, &bytes))),
+      _ => None,
+    };
+    if disk == Some((entry.mode, entry.id)) {
+      continue;
+    }
+    // Git committed the path since, and the files have what Git committed: what the state held of
+    // it was a step on the way, the writer's to have gone past. Not where Git's commit is not what
+    // is here (a file Git let go of, and that came back after), nor where Git committed nothing
+    // of it since the state was recorded and Git put the file back over it.
+    let committed = |store: &mut Store, root: Option<Id>| -> Result<Option<(u32, Id)>> {
+      match root {
+        Some(root) => Ok(crate::manifest::lookup(store, root, &path)?.map(|e| (e.mode, e.id))),
+        None => Ok(None),
+      }
+    };
+    let now = committed(&mut store, base)?;
+    if now != committed(&mut store, on[&state])? && now == disk {
+      continue;
+    }
+    let Some(bytes) = store.get(&entry.id)? else { continue };
+    let mut h = Sha1::new();
+    h.update(format!("blob {}\0", bytes.len()).as_bytes());
+    h.update(bytes.as_slice());
+    wanted.push((String::from_utf8_lossy(&path).into_owned(), hex(h.finalize().as_slice())));
+  }
+  if wanted.is_empty() {
+    return Ok(Vec::new());
+  }
+  // One question to Git for all of them: which objects it has, in any commit, stash or index.
+  let (ask, answer) = (meta(root, "undo-ask"), meta(root, "undo-answer"));
+  std::fs::write(&ask, wanted.iter().map(|(_, oid)| format!("{oid}\n")).collect::<String>()).map_err(|e| e.to_string())?;
+  let stdin = std::fs::File::open(&ask).map_err(|e| e.to_string())?;
+  let stdout = std::fs::File::create(&answer).map_err(|e| e.to_string())?;
+  let ran = crate::limits::run(
+    git(root).args(["cat-file", "--batch-check=%(objectname)"]).stdin(stdin).stdout(stdout).stderr(std::process::Stdio::null()),
+    crate::limits::command(),
+    "git cat-file",
+  );
+  let answered = std::fs::read_to_string(&answer).unwrap_or_default();
+  let _ = std::fs::remove_file(&ask);
+  let _ = std::fs::remove_file(&answer);
+  if !ran?.success() {
+    return Err("git cat-file could not say which of the files nv recorded Git has: nothing was touched".to_string());
+  }
+  let missing: std::collections::HashSet<&str> = answered.lines().filter_map(|line| line.strip_suffix(" missing")).collect();
+  let mut only: Vec<String> = wanted.into_iter().filter(|(_, oid)| missing.contains(oid.as_str())).map(|(path, _)| path).collect();
+  only.sort();
+  Ok(only)
+}
+
 /// Take nv out of a Git repository's directory again. Git is as it was:
 /// nothing of nv's was ever in it but one line of an exclude file.
-pub fn unadopt(root: &Path) -> Result<String> {
+pub fn unadopt(root: &Path, drop_held: bool) -> Result<String> {
   if !shared(root) || !meta(root, "workspace").is_file() {
     return Err(format!("{} is not a Git repository that nv was added to", root.display()));
+  }
+  // What nv alone holds is named, and kept, until the writer says to drop it (eighty-third round:
+  // an edit recorded and then written over by Git went with `.nv`, unsaid, and the undo said all
+  // was as it was).
+  if !drop_held {
+    // What Git committed since nv last looked is taken in first: an edit recorded and then
+    // edited again and committed is history Git has the end of, not something only nv holds.
+    {
+      let mut ws = Workspace::open(root)?;
+      let mut store = Store::open(&ws.store)?;
+      workspace::unfold(&mut store, &mut ws)?;
+      follow_gits_moves(&mut store, &mut ws)?;
+    }
+    let only = only_nv_holds(root)?;
+    if !only.is_empty() {
+      return Err(format!(
+        "nv holds the only copy of these files as it last recorded them, which neither the files here nor Git have: {}. Nothing was touched.\n`nv restore <dir> <state>` writes them back (`nv log <dir>` names the states); `nv adopt <dir> --undo --drop` takes nv out all the same, and they go with it.",
+        only.join(", ")
+      ));
+    }
   }
   let _ = crate::watch::forget(root);
   let exclude = root.join(".git").join("info").join("exclude");

@@ -1107,11 +1107,16 @@ export class Repo extends DurableObject<Env> {
     if (!indexed || indexed.since !== 0) return false;
     const parts = path.split("/");
     let at = -1;
+    // Whether the change at `at` set the path, or a directory above it, rather than removed it.
+    let setAt = false;
     for (let n = 1; n <= parts.length; n++) {
       const [row] = sql
-        .exec<{ seq: number }>("SELECT seq FROM path_index WHERE ref = ? AND path = ? AND seq <= ? ORDER BY seq DESC LIMIT 1", from, parts.slice(0, n).join("/"), seq)
+        .exec<{ seq: number; mode: number | null }>("SELECT seq, mode FROM path_index WHERE ref = ? AND path = ? AND seq <= ? ORDER BY seq DESC LIMIT 1", from, parts.slice(0, n).join("/"), seq)
         .toArray();
-      if (row && row.seq > at) at = row.seq;
+      if (row && row.seq > at) {
+        at = row.seq;
+        setAt = row.mode !== null;
+      } else if (row && row.seq === at && row.mode !== null) setAt = true;
     }
     let known = true;
     if (at < 0) {
@@ -1134,10 +1139,12 @@ export class Repo extends DurableObject<Env> {
         }
       }
     }
-    // A change below it in the commit that set it came after the setting.
+    // A change below it in the commit that set it came after the setting, but for a removal: a
+    // commit's removals go before what it sets (eighty-third round: `N/D` made a file where `N/D/x`
+    // was removed, in one commit, was forgotten when the removal was put back after it).
     const below = sql
-      .exec<{ path: string; mode: number | null; id: ArrayBuffer | null }>(
-        "SELECT path, mode, id FROM path_index WHERE ref = ? AND path > ? AND path < ? AND seq >= ? AND seq <= ? ORDER BY seq, mode IS NOT NULL, length(path)",
+      .exec<{ path: string; seq: number; mode: number | null; id: ArrayBuffer | null }>(
+        "SELECT path, seq, mode, id FROM path_index WHERE ref = ? AND path > ? AND path < ? AND seq >= ? AND seq <= ? ORDER BY seq, mode IS NOT NULL, length(path)",
         from,
         `${path}/`,
         `${path}0`,
@@ -1147,6 +1154,7 @@ export class Repo extends DurableObject<Env> {
       .toArray();
     const raw = sql as unknown as Sql;
     for (const change of below) {
+      if (setAt && change.seq === at && change.mode === null) continue;
       const entry = change.mode === null || change.id === null ? null : { mode: change.mode, id: new Uint8Array(change.id) };
       spellChange(raw, ref, change.path, entry, false, (tree) => this.entriesOf(tree));
       this.dropDirs(ref, change.path);

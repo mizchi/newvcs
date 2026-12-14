@@ -190,7 +190,10 @@
   each ref on its way that changed its paths since, and holds every
   repository's requests for that long ([server.md](server.md), fifty-eighth
   round: 19.6 s for a chain of 14 refs of 20,000 paths each changed
-  whole). A key that may write can start such refs one after another. The
+  whole). Nor is it only the tree: what the other ref changed below a path it moved since is
+  replayed change by change, and a path's depth counts (eighty-third round: 7.5 s for a commit of
+  3 files after 100,000 changes below a path made a file later; 17.7 s for 2,000 files at depth
+  100), and a start refused with 400 pays it again. A key that may write can start such refs one after another. The
   server keeps no history of a ref's rows that would let it read a path
   at an older commit at once.
 - The store is one segment. Bytes cut from its end take the commits written

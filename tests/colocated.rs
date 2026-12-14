@@ -91,6 +91,45 @@ fn adopting_leaves_git_as_it_was_and_can_be_undone() {
   assert_eq!(ok(&dir, "cat .git/info/exclude | grep -c '^.nv/$'; git status --porcelain; git fsck --strict 2>&1"), "0\n M a.txt");
 }
 
+/// Eighty-third round: an edit recorded and then written over by Git, which nobody but nv has.
+/// Taking nv out drops what it recorded: that is refused while the last state nv recorded has a
+/// file neither the disk nor Git has, naming it, until the writer says to drop it.
+#[test]
+fn taking_nv_out_does_not_drop_unsaid_what_only_nv_holds() {
+  let dir = adopted("undo-only-nv");
+  ok(&dir, "echo precious >> a.txt && $NV snapshot . >/dev/null && git checkout -q -- a.txt");
+  let refused = sh(&dir, "$NV adopt . --undo");
+  assert!(!refused.status.success(), "{}", text(&refused));
+  let said = text(&refused);
+  assert!(said.contains("a.txt") && said.contains("--drop"), "{said}");
+  assert!(dir.join(".nv").exists(), "refused, nv is still there: {said}");
+  // What Git has, or the disk, is not only nv's: a commit of the edit lets nv go.
+  let other = adopted("undo-git-has");
+  ok(&other, "echo kept >> a.txt && $NV snapshot . >/dev/null && git commit -qam kept && echo later >> a.txt && $NV adopt . --undo");
+  assert!(!other.join(".nv").exists());
+  // Nor what an earlier state recorded and the head no longer has: an edit written over by Git
+  // before Git's next commit, and a file Git let go of and nv kept aside, written over by Git.
+  let kept = adopted("undo-kept");
+  ok(&kept, "echo edit >> a.txt && $NV snapshot . >/dev/null && git checkout -q -- a.txt");
+  ok(
+    &kept,
+    "git rm -q d/x.txt && git commit -qm rm && $NV status . >/dev/null 2>&1; mkdir -p d && echo mine > d/x.txt && $NV snapshot . >/dev/null 2>&1",
+  );
+  ok(&kept, "git checkout -q HEAD~1 -- d/x.txt");
+  let refused = sh(&kept, "$NV adopt . --undo");
+  let said = text(&refused);
+  assert!(!refused.status.success() && said.contains("a.txt") && said.contains("d/x.txt"), "{said}");
+  // An edit recorded and then edited again and committed by Git is history, not what only nv holds.
+  let later = adopted("undo-later");
+  ok(&later, "echo one >> a.txt && $NV snapshot . >/dev/null && echo two >> a.txt && git commit -qam two && $NV adopt . --undo");
+  assert!(!later.join(".nv").exists());
+  // Asked to drop it, nv goes.
+  ok(&dir, "$NV adopt . --undo --drop");
+  assert!(!dir.join(".nv").exists());
+  // `--drop` is said of an undo only.
+  assert!(!sh(&other, "$NV adopt . --drop").status.success());
+}
+
 #[test]
 fn git_there_is_git_itself() {
   let dir = adopted("git-itself");

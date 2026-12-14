@@ -61,7 +61,7 @@ diagrams.
 ## What it does
 
 ```
-nv adopt <dir> [--undo]                    make a Git repository's directory an nv workspace too
+nv adopt <dir> [--undo [--drop]]           make a Git repository's directory an nv workspace too
 nv import <git-repo> <store> [rev] [max]   import history, checking each commit maps back to its Git id
 nv verify <store>                          recompute every Git commit id from the store alone
 nv mirror <store> <dir>                    keep a second copy of the store: append what it appended since

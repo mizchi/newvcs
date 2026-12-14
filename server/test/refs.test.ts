@@ -362,6 +362,24 @@ test("a ref started before a file was made a directory below it holds the file",
   await landed(repo, "f2", [commit(c, [["a", null]])], []);
 });
 
+// Eighty-third round: a commit that made `N/D` a file and removed what was below it, in one
+// commit, and the ref it came from removed `N/D` after: a ref started on the commit put the
+// removal below back after the file, as if it came later, and forgot the file. It refused the
+// removal of `N/D` and took `N/d` beside it.
+test("a ref started on a commit that set a file where it removed what was below holds the file", async () => {
+  for (const [what, set, gone] of [
+    ["N/D made a file", "N/D", "N/D"],
+    ["N made a file", "N", "N"],
+  ] as const) {
+    const repo = fresh();
+    const t0 = await landed(repo, "main", [commit(null, [["N/D/x", "c\n"]])], ["c\n"]);
+    const c = await landed(repo, "main", [commit(t0, [["N/D/x", null], [set, "c\n"]])], ["c\n"]);
+    await landed(repo, "main", [commit(c, [[gone, null]])], []);
+    await refused(repo, "f1", [commit(c, [[set.replace(/[^/]+$/, (last) => last.toLowerCase()), "x\n"]])], ["x\n"], new RegExp(`\`${set}\``), `${what}: a twin beside the file the commit has`);
+    await landed(repo, "f2", [commit(c, [[set, null]])], []);
+  }
+});
+
 test("a union merge on the server costs what its paths and commits are, not their square", async () => {
   // Fifty-seventh round: each union path of each commit was looked for among all of them, and
   // 1,000 paths of two lines a side took 20 s, three commits of them 54 s, holding every other
