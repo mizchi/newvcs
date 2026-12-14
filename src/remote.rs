@@ -3099,6 +3099,15 @@ fn arrived(ws: &Workspace) -> std::collections::HashMap<Vec<u8>, Option<(u32, Id
   out
 }
 
+/// The paths the last sync left with both versions, settled or not: of these alone, one put back
+/// as the writer committed it is settled to the writer's side. Any other a sync wrote and the
+/// writer put back is the sync's write taken back.
+pub(crate) fn left_with_both(ws: &Workspace) -> std::collections::HashSet<Vec<u8>> {
+  let mut out: std::collections::HashSet<Vec<u8>> = workspace::unsettled_listed(ws).into_iter().map(String::into_bytes).collect();
+  out.extend(arrived_markers(ws).into_keys());
+  out
+}
+
 /// The length of the markers of each file an arrival noted it wrote with both versions, as it
 /// last wrote it.
 fn arrived_markers(ws: &Workspace) -> std::collections::HashMap<Vec<u8>, usize> {
@@ -3195,6 +3204,7 @@ fn edit_taken_back(
   path: &[u8],
   had: Option<Option<Entry>>,
   committed_root: Option<Id>,
+  clashed_from: Option<Option<Id>>,
   new: Option<Entry>,
 ) -> Result<Option<crate::index::Indexed>> {
   let committed = match committed_root {
@@ -3202,6 +3212,21 @@ fn edit_taken_back(
     None => None,
   };
   let Some(new) = new.filter(|new| !new.is_dir() && Some(*new) != committed) else { return Ok(None) };
+  // Left with both versions, where the writer's own commits changed the path since the workspace
+  // and the ref last agreed (`clashed_from`): put back as committed, it is settled to the writer's
+  // side, whatever was edited on top of it before (eightieth round: an edit made between two cut
+  // syncs, then the file settled to the committed version, was taken for an edit taken back, and
+  // the ref's version was written over the writer's committed line). Merged with no clash, it is
+  // the merge taken back, and the merge is written again.
+  if let Some(agreed_root) = clashed_from {
+    let agreed = match agreed_root {
+      Some(root) => crate::manifest::lookup(store, root, path)?,
+      None => None,
+    };
+    if agreed != committed {
+      return Ok(None);
+    }
+  }
   if had == Some(committed)
     || committed.is_some_and(|e| e.is_dir())
     || workspace::link_on_the_way(&ws.root, path).is_some()
@@ -3234,6 +3259,11 @@ fn taken_back_after_arrival(store: &mut Store, ws: &mut Workspace, author: &str,
   let now = crate::commit::root_of(store, &base)?;
   let head_root = crate::commit::root_of(store, &head)?;
   let mut paths: Vec<Vec<u8>> = workspace::unsettled_listed(ws).into_iter().map(String::into_bytes).collect();
+  // The paths it left with both versions: put back as committed where the writer's commits changed
+  // them, they are settled to the writer's side. Any other it merged, and put back so, is the
+  // merge taken back (eightieth round: a clean merge of the writer's commit and the ref's change,
+  // put back as committed, lost the ref's line).
+  let clashed = left_with_both(ws);
   paths.extend(done.stood_over.iter().chain(&done.put_back).map(|said| said.as_bytes().to_vec()));
   // And each path the head has as the writer's on top of where the arrival went: a file of its
   // own left standing where the ref removed it, made it a directory or changed its mode
@@ -3260,31 +3290,52 @@ fn taken_back_after_arrival(store: &mut Store, ws: &mut Workspace, author: &str,
     };
     let new = lookup(store, now)?;
     let was = lookup(store, committed)?;
-    if was != lookup(store, agreed)? || new == was || was.is_some_and(|e| e.is_dir()) || file_above(&ws.root, &path) {
+    // A directory the ref made a file or a link, put back as committed, every file of it and
+    // nothing more: its files go, and the ref's file is written in its place (eightieth round:
+    // its files were removed and nothing written there, and the next push published neither).
+    let dir_put_back = was.is_some_and(|e| e.is_dir())
+      && new.is_some_and(|e| !e.is_dir())
+      && was == lookup(store, agreed)?
+      && !file_above(&ws.root, &path)
+      && dir_on_disk_as(store, ws, committed, &path)?;
+    let own_since = was != lookup(store, agreed)? && clashed.contains(&path);
+    if !dir_put_back && (own_since || new == was || was.is_some_and(|e| e.is_dir()) || file_above(&ws.root, &path)) {
       continue;
     }
-    match new {
-      Some(entry) if !entry.is_dir() => {
-        let Some(placed) = edit_taken_back(store, ws, &path, None, committed, new)? else { continue };
-        changes.push((path.clone(), Some(placed.entry)));
+    if dir_put_back && let Some(entry) = new {
+      for (file, _) in crate::manifest::expand(store, committed, &[(path.clone(), None)])? {
+        let at = ws.root.join(workspace::to_path(&file));
+        std::fs::remove_file(&at).map_err(|e| format!("{}: {e}", at.display()))?;
+        changes.push((file, None));
       }
-      // Removed by the ref, or made a directory: the file the writer put back as it was is
-      // removed, and the ref's directory written in its place.
-      _ => {
-        if workspace::link_on_the_way(&ws.root, &path).is_some() || was.is_none() || !workspace::on_disk_as(store, ws, &path, was)? {
-          continue;
+      let placed = workspace::place(store, &ws.root, &path, entry)?;
+      changes.push((path.clone(), Some(placed.entry)));
+    } else {
+      match new {
+        Some(entry) if !entry.is_dir() => {
+          let Some(placed) = edit_taken_back(store, ws, &path, None, committed, clashed.contains(&path).then_some(agreed), new)? else {
+            continue;
+          };
+          changes.push((path.clone(), Some(placed.entry)));
         }
-        let file = ws.root.join(workspace::to_path(&path));
-        std::fs::remove_file(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-        // Opened against what was committed there, a file: its removal, and the directory's files.
-        for (under, entry) in crate::manifest::expand(store, committed, &[(path.clone(), new)])? {
-          match entry {
-            Some(entry) if !entry.is_dir() => {
-              let placed = workspace::place(store, &ws.root, &under, entry)?;
-              changes.push((under, Some(placed.entry)));
+        // Removed by the ref, or made a directory: the file the writer put back as it was is
+        // removed, and the ref's directory written in its place.
+        _ => {
+          if workspace::link_on_the_way(&ws.root, &path).is_some() || was.is_none() || !workspace::on_disk_as(store, ws, &path, was)? {
+            continue;
+          }
+          let file = ws.root.join(workspace::to_path(&path));
+          std::fs::remove_file(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+          // Opened against what was committed there, a file: its removal, and the directory's files.
+          for (under, entry) in crate::manifest::expand(store, committed, &[(path.clone(), new)])? {
+            match entry {
+              Some(entry) if !entry.is_dir() => {
+                let placed = workspace::place(store, &ws.root, &under, entry)?;
+                changes.push((under, Some(placed.entry)));
+              }
+              Some(_) => {}
+              None => changes.push((under, None)),
             }
-            Some(_) => {}
-            None => changes.push((under, None)),
           }
         }
       }
@@ -3413,7 +3464,7 @@ fn resume(store: &mut Store, ws: &mut Workspace, url: &str, author: &str) -> Res
   let tip = fields.next().and_then(unhex).and_then(|bytes| Id::try_from(bytes).ok());
   let seq = fields.next().and_then(|seq| seq.parse().ok());
   if let Some(tip) = tip {
-    let stood = workspace::Standing::kept(ws).and_then(|standing| standing.pushed.or(standing.base));
+    let stood = workspace::Standing::kept(ws).and_then(|standing| standing.pushed);
     ws.cut_around = Some((tip, stood));
   }
   // Begun before the machine last went down: the files it wrote may have their names and not
@@ -3977,6 +4028,7 @@ fn untouched_since_cut(
     ),
     None => (tip_root, from),
   };
+  let mut links_put_back: Vec<(Vec<u8>, Vec<u8>, Option<Entry>)> = Vec::new();
   'paths: for (path, written) in wrote {
     let written = written.map(|(mode, id)| Entry { mode, id });
     let mut pre = at(store, from, &path)?;
@@ -3986,12 +4038,32 @@ fn untouched_since_cut(
     if pre == written {
       pre = at(store, before_root, &path)?;
     }
-    if written.is_some_and(|e| e.is_dir()) || pre.is_some_and(|e| e.is_dir()) || pre == written {
+    if written.is_some_and(|e| e.is_dir()) || pre == written {
       continue;
     }
     // Written as the ref had it at the tip the arrival went to, not as it has it now: the ref may
-    // have moved on since, and the path with it (eightieth round).
-    if at(store, cut_tip_root, &path)? != written {
+    // have moved on since, and the path with it (eightieth round). A file removed where the ref
+    // made a directory was removed as the ref has it.
+    if at(store, cut_tip_root, &path)?.filter(|e| !e.is_dir()) != written {
+      continue;
+    }
+    // A directory the ref made a file or a link: the arrival removed its files and wrote the ref's
+    // in its place. Put back as it was, every file of it as it was and nothing more, it is the
+    // arrival undone (eightieth round: its files were taken for the arrival's removals undone and
+    // removed again, and nothing was written in their place, which the next push published).
+    if pre.is_some_and(|e| e.is_dir()) {
+      if !dir_on_disk_as(store, ws, from, &path)? {
+        continue;
+      }
+      for commit in &changes {
+        if commit.iter().any(|(other, _)| paths_conflict(other, &path)) {
+          continue 'paths;
+        }
+      }
+      if at(store, head_root, &path)? != pre {
+        continue;
+      }
+      out.insert(path, written);
       continue;
     }
     let either = |e: Option<Entry>| e == pre || e == written;
@@ -4006,7 +4078,17 @@ fn untouched_since_cut(
         }
       }
     }
-    if !either(at(store, head_root, &path)?) || workspace::link_on_the_way(&ws.root, &path).is_some() {
+    if !either(at(store, head_root, &path)?) {
+      continue;
+    }
+    // Beyond a link the arrival removed, put back since as it was: nothing of the workspace's is
+    // there, as there was not before the arrival (eightieth round: a link the ref made a
+    // directory, put back, left the ref's file under it taken for the writer's removal).
+    if let Some(link) = workspace::link_on_the_way(&ws.root, &path) {
+      let rel = link.strip_prefix(&ws.root).unwrap_or(&link).as_os_str().as_encoded_bytes().to_vec();
+      if pre.is_none() {
+        links_put_back.push((rel, path, written));
+      }
       continue;
     }
     let on_disk = match workspace::content_at(&ws.root, &path) {
@@ -4018,7 +4100,49 @@ fn untouched_since_cut(
       out.insert(path, written);
     }
   }
+  for (link, path, written) in links_put_back {
+    if out.get(&link) == Some(&None) {
+      out.insert(path, written);
+    }
+  }
   Ok(out)
+}
+
+/// Whether the directory at `path` on disk holds exactly the files `root` has under it, each as
+/// it has it: no file more, none fewer, nothing else.
+fn dir_on_disk_as(store: &mut Store, ws: &Workspace, root: Option<Id>, path: &[u8]) -> Result<bool> {
+  if workspace::link_on_the_way(&ws.root, path).is_some() {
+    return Ok(false);
+  }
+  let files = crate::manifest::expand(store, root, &[(path.to_vec(), None)])?;
+  for (file, _) in &files {
+    let had = match root {
+      Some(root) => crate::manifest::lookup(store, root, file)?,
+      None => None,
+    };
+    let disk = match workspace::content_at(&ws.root, file) {
+      Ok(Some((mode, bytes))) => Some(Entry { mode, id: crate::store::object_id(Kind::Blob, &bytes) }),
+      _ => return Ok(false),
+    };
+    if disk != had {
+      return Ok(false);
+    }
+  }
+  // And nothing else under it: every entry on disk, directories apart, is one of those files.
+  let mut count = 0usize;
+  let mut dirs = vec![ws.root.join(workspace::to_path(path))];
+  while let Some(dir) = dirs.pop() {
+    let Ok(read) = std::fs::read_dir(&dir) else { return Ok(false) };
+    for item in read {
+      let Ok(item) = item else { return Ok(false) };
+      match item.file_type() {
+        Ok(kind) if kind.is_dir() => dirs.push(item.path()),
+        Ok(_) => count += 1,
+        Err(_) => return Ok(false),
+      }
+    }
+  }
+  Ok(count == files.len())
 }
 
 fn arrive_from(
@@ -5424,7 +5548,9 @@ fn arrive_from(
           match outcome.remove(&path) {
             // Left for a person, as it was or edited since: still to be settled, and with the
             // markers it was written with. Put back as committed, it is the edit taken back.
-            Some(Outcome::Both(..)) if let Some(placed) = edit_taken_back(store, ws, &path, Some(on_disk), base_root, new)? => {
+            Some(Outcome::Both(..))
+              if let Some(placed) = edit_taken_back(store, ws, &path, Some(on_disk), base_root, Some(merge_base), new)? =>
+            {
               index.insert(path.clone(), crate::index::Indexed { size: 0, mtime: 0, ctime: 0, ..placed });
               done.edit_taken_back.push(name(&path));
             }
@@ -5449,6 +5575,7 @@ fn arrive_from(
               &path,
               Some(if removal_put_back.contains(&name(&path)) { None } else { on_disk }),
               base_root,
+              None,
               new,
             )? =>
             {
@@ -5506,7 +5633,9 @@ fn arrive_from(
               note_said(ws, &done)?;
               continue;
             }
-            Some(Outcome::Both(..)) if let Some(placed) = edit_taken_back(store, ws, &path, Some(on_disk), base_root, new)? => {
+            Some(Outcome::Both(..))
+              if let Some(placed) = edit_taken_back(store, ws, &path, Some(on_disk), base_root, Some(merge_base), new)? =>
+            {
               index.insert(path.clone(), crate::index::Indexed { size: 0, mtime: 0, ctime: 0, ..placed });
               done.edit_taken_back.push(name(&path));
               continue;

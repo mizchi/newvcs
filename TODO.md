@@ -1,5 +1,22 @@
 # TODO
 
+## From the eightieth round
+
+- `server/test/worker.test.ts`, "an answer to since is made as it is read, from pages of a
+  megabyte", fails now and then ("26 MB held") on node: the memory it measures is the process's,
+  and a collection that has not run yet counts. Measure what the answer holds, not the heap.
+- Beside Git, `git mv m m2 && git commit` over a sync cut short once it had written `m` leaves
+  every later sync and push refusing "cannot be merged as text: m"; nothing is lost, and the way
+  out (`nv restore <dir> before-sync`) is not said.
+- Beside Git, a sync cut short whose write was taken in by `git commit -a` and taken back by `git
+  revert` publishes both Git commits, each of which changes nothing the ref keeps: two commits of
+  noise on the ref.
+- `nv pending` lists another writer's commits as this workspace's own not pushed after it followed
+  a second ref and came back, until the next push that carries a commit of its own.
+- A file a sync cut short wrote and the writer put back is refused as "not tracked here" at
+  `arrive-removed` after a file was made a directory: the refusal is right, its words are not (it
+  is tracked, and was committed).
+
 ## From the seventy-ninth round
 
 - A checkout killed right after it wrote an empty note that it is checking out leaves

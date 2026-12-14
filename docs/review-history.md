@@ -8095,3 +8095,55 @@ a random tester and an oracle of its own, and the server given its address and n
   the machine, says it exists on disk; nv looks there too (case 27).
 
 Work was lost four times, and the seventy-ninth is not counted as clean.
+
+## The eightieth round
+
+Four reviewers on ca504b5, in the safe range: beside Git, many writers and snapshots each with
+a random tester and an oracle of its own, and the server given its address and nothing else.
+
+- **Beside Git**, against real Git in a twin directory:
+  - **Work lost.** A sync cut short once it had moved the workspace, its write taken in by `git
+    commit -a` and out again by `git revert`, and the ref moved on: the ref's first change was
+    taken back on the next push. What the sync wrote is judged against the tip it went to and
+    the version it wrote over, not against where the ref is now
+    (`git_history_over_a_cut_sync_holds_when_the_ref_moves_on`).
+  - **Work lost.** A file the ref removed, removed by a sync cut short once it had moved the
+    workspace and put back by `git checkout -- .`, `git stash` or `git reset --hard`, was
+    committed and pushed back onto the ref. Each path the cut sync wrote is looked at when it
+    is finished (`a_removal_a_cut_sync_made_and_git_put_back_stays_removed`).
+  - A rename made with Git over a cut sync stops every sync after it, and two commits that
+    change nothing the ref keeps are published as noise: written down (`TODO.md`).
+- **Snapshots, restores and kills**, against a model of what each state should hold and a twin
+  that syncs without being cut:
+  - **Work lost.** The seventy-ninth round's own commit settled as its own was taken, beside
+    Git, for Git's cleaning undoing the sync, and the ref's version written over it. A file the
+    writer's commits changed since the workspace and the ref last agreed is the writer's when it
+    is back as committed (`an_own_commit_settled_as_its_own_beside_git_after_a_cut_sync_is_kept`).
+  - **Work lost.** The same, without Git, after two cut syncs with an edit between them: taken
+    for an edit taken back
+    (`an_own_commit_settled_as_its_own_after_two_cut_syncs_is_kept`).
+  - **Work lost.** A directory the ref made a file or a link, a link it made a directory, and a
+    file it made a directory, put back as committed after a sync cut short: the directory's
+    files were removed and nothing written in their place, or the ref's file under the link was
+    taken for the writer's removal, or every sync after failed on a file that exists. Where the
+    ref changed what kind a path is, the whole of it is judged at once: back exactly as it was,
+    it is the sync undone and the ref's is written
+    (`a_kind_put_back_after_a_cut_sync_lets_the_refs_kind_in`).
+  - **Work lost**, by the first of these fixes, found by re-running the tester's seeds: a file
+    the sync merged with no clash, put back as committed, was taken for the writer settling to
+    its own side, and the other writer's line went off the ref unsaid. Only a file the sync left
+    with both versions is settled by being put back as committed; any other is the sync's write
+    taken back, and the merge is written again
+    (`a_clean_merge_put_back_as_committed_after_a_cut_sync_is_written_again`, and its twin
+    beside Git).
+  - Left as it is: a directory put back whole after a sync that clashed in one of its files and
+    removed another is judged file by file, the clashing file settled as the writer's and the
+    removal made again; the tester, judging the directory as one, called that neither side.
+- **Many writers**, against a model of the ref: nothing lost; `nv pending` after following
+  another ref and coming back lists another writer's commits as this one's (`TODO.md`).
+- **The server, given its address and nothing else**: a push of many directories set whole cost
+  what it pushed times what the ref held set whole, and held every repository while it ran:
+  40,000 links, 62 s. Now 1.8 s (`docs/server.md`).
+
+Work was lost seven times, and once more by a fix of this round, and the eightieth is not counted
+as clean.

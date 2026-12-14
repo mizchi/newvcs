@@ -49,6 +49,23 @@ prepares every statement again and so makes each cost more than a Durable
 Object does, the same pushes went from 1,002 a second (c877c8e) to 623
 (3d1c64e) and 678 (bda1d0b). The rest is those checks, and stays.
 
+A push of many directories set whole once cost what it pushed times what
+the ref held set whole: for each link it pushed, the server dropped what
+was set below that link with one statement that read the ref's whole
+table of links, and spelled each name of the link's tree with a query of
+its own (eightieth round). 40,000 links in one push held every
+repository of the Worker for 62 s on `cf dev`; 10,000 more links on a ref
+that already held links took 5.4 s, then 21 s as the ref grew. Now what
+is set below a link is dropped by the table's index, the depth of each
+tree is worked out once, and the names are folded and written 99 to a
+statement: 40,000 links take 1.83 s on `cf dev` (2.5 s on node's
+SQLite), 10,000 take 0.54 s, 10,000 more on a ref of 30,000 take 0.63 to
+0.74 s however many the ref holds, and a promotion of 10,000 links 0.38 s
+where it took 4.27 s. One link pushed to a ref of 30,000 takes 79 ms (a
+file: 54 ms). `server/test/worker.test.ts` asks SQLite how each statement
+of such a push reads the table, and fails on one that reads all of it
+more than once.
+
 A second set, later on the same VM, c877c8e alternated with bcff50a
 (where `hex` builds a string from a table of pairs rather than one per
 byte, which had been a tenth of a push's own time on node), three runs

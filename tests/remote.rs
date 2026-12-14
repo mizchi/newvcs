@@ -13683,3 +13683,182 @@ fn a_removal_a_cut_sync_made_and_git_put_back_stays_removed() {
     }
   }
 }
+
+/// Eightieth round, beside Git: the seventy-ninth round's own commit settled as its own. The writer
+/// committed n2-mine with Git, the ref changed the same line, a sync was cut short with L between
+/// markers, and the writer settled L to its committed version, which is what Git's HEAD has. That
+/// is the writer's settling, not Git's cleaning taking back what the sync wrote: the finish took it
+/// for the latter, wrote the ref's L over it, and the writer's committed line was published nowhere.
+#[test]
+fn an_own_commit_settled_as_its_own_beside_git_after_a_cut_sync_is_kept() {
+  let Some((root, url)) = shared_file("own-settled-git") else { return };
+  let mut ann = Peer::new(&root, "ann", &[], &url);
+  ann.write("L", "n1\nn2\nn3\n");
+  ann.commit("start");
+  ann.push().unwrap();
+  for (n, point) in ["arrive-written", "arrive-standing", "arrive-head"].into_iter().enumerate() {
+    let dir = format!("c{n}");
+    let (code, said) = script(
+      &root,
+      &format!(
+        "git clone -q repo {dir} && cd {dir} && git config user.name c && git config user.email c@example.com && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null"
+      ),
+    );
+    assert_eq!(code, 0, "{said}");
+    ann.write("L", &format!("n1\nn2-theirs{n}\nn3\n"));
+    ann.commit("theirs");
+    ann.push().unwrap();
+    let (_, said) = script(
+      &root.join(&dir),
+      &format!(
+        "printf 'n1\\nn2-mine\\nn3\\n' > L && git commit -qam mine; NV_DIE_AT={point} $NV sync . >/dev/null 2>&1; printf 'n1\\nn2-mine\\nn3\\n' > L; $NV sync . 2>&1; cat L; git add L; git commit -q --amend --no-edit 2>&1; $NV push . 2>&1"
+      ),
+    );
+    ann.sync().unwrap();
+    assert_eq!(ann.read("L").as_deref(), Some("n1\nn2-mine\nn3\n"), "{point}: the writer's settled commit is not on the ref: {said}");
+    ann.write("L", "n1\nn2\nn3\n");
+    ann.commit("reset");
+    ann.push().unwrap();
+  }
+}
+
+/// Eightieth round: the seventy-ninth round's own commit settled as its own, after two cuts. The
+/// writer committed n2-mine, the ref changed the same line; a sync was cut short before it wrote,
+/// the writer edited another line of L, the next sync was cut short with L between markers, and the
+/// writer settled L to its committed version. Its edit is taken back, and its commit's change is
+/// settled as its own: the push publishes n2-mine. The finish took all of it for an edit taken
+/// back, and wrote the ref's L over it.
+#[test]
+fn an_own_commit_settled_as_its_own_after_two_cut_syncs_is_kept() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  for (n, point) in ["arrive-written", "arrive-standing"].into_iter().enumerate() {
+    let (_root, run) = two_writers(&format!("own-settled-two-{n}"));
+    assert_eq!(run("w1", "printf 'n1\\nn2\\nn3\\n' > L && $NV commit . first >/dev/null && $NV push . >/dev/null").0, 0);
+    assert_eq!(
+      run("w2", "$NV sync . >/dev/null && printf 'n1\\nn2-theirs\\nn3\\n' > L && $NV commit . theirs >/dev/null && $NV push . >/dev/null")
+        .0,
+      0
+    );
+    let (_, said) = run(
+      "w1",
+      &format!(
+        "printf 'n1\\nn2-mine\\nn3\\n' > L && $NV commit . mine >/dev/null; NV_DIE_AT=arrive-noted $NV sync . >/dev/null 2>&1; sed -i 's/^n3$/n3-x/' L; NV_DIE_AT={point} $NV sync . >/dev/null 2>&1; printf 'n1\\nn2-mine\\nn3\\n' > L; $NV sync . 2>&1; cat L; $NV commit . 2>&1; $NV commit . after 2>&1; $NV push . 2>&1"
+      ),
+    );
+    let (_, now) = run("w2", "$NV sync . >/dev/null 2>&1; cat L");
+    assert_eq!(now, "n1\nn2-mine\nn3\n", "{point}: the writer's settled commit is not on the ref: {said}");
+  }
+}
+
+/// Eightieth round: the ref made a directory a file or a link, made a link a directory, or made a
+/// file a directory; a sync of it was cut short once it had written the ref's L, and the writer,
+/// with no change of its own there, put L back as committed. That is the sync's write taken back,
+/// and the ref's L is written: the finish removed the writer's files and wrote nothing in their
+/// place (an empty directory, and a commit that took the other writer's L off the ref), or said
+/// `D L/t` of a file on disk and took it off the ref, or stopped on a file that exists.
+#[test]
+fn a_kind_put_back_after_a_cut_sync_lets_the_refs_kind_in() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let read = "find L | sort | while read p; do printf '%s:' \"$p\"; if [ -L \"$p\" ]; then printf 'l%s ' \"$(readlink \"$p\")\"; elif [ -d \"$p\" ]; then printf 'd '; else printf 'f%s ' \"$(cat \"$p\")\"; fi; done; echo";
+  let mut n = 0;
+  for (base, theirs) in [
+    ("mkdir L && echo x1 > L/x && echo y1 > L/y", "rm -r L && echo theirs > L"),
+    ("mkdir L && echo x1 > L/x && echo y1 > L/y", "rm -r L && ln -s c L"),
+    ("ln -s c L", "rm L && mkdir L && echo t > L/t"),
+    ("echo L > L", "rm L && mkdir L && echo t > L/t"),
+  ] {
+    for point in ["arrive-written", "arrive-standing", "arrive-head"] {
+      n += 1;
+      let (_root, run) = two_writers(&format!("kind-put-back-{n}"));
+      assert_eq!(run("w1", &format!("echo c > c && {base} && $NV commit . first >/dev/null && $NV push . >/dev/null")).0, 0);
+      assert_eq!(run("w2", &format!("$NV sync . >/dev/null && {theirs} && $NV commit . theirs >/dev/null && $NV push . >/dev/null")).0, 0);
+      let (_, wanted) = run("w2", read);
+      run(
+        "w1",
+        &format!(
+          "echo c-mine > c && $NV commit . mine >/dev/null; cp -a L ../keep-L; NV_DIE_AT={point} $NV sync . >/dev/null 2>&1; rm -rf L; cp -a ../keep-L L; rm -rf ../keep-L; true"
+        ),
+      );
+      let (code, said) = run("w1", &format!("$NV sync . 2>&1; $NV status . 2>&1; {read}"));
+      assert_eq!(code, 0, "{base} / {theirs} at {point}: {said}");
+      assert!(said.ends_with(&wanted), "{base} / {theirs} at {point}: the ref's L is not written: {said}");
+      run("w1", "$NV commit . after >/dev/null 2>&1; $NV push . >/dev/null 2>&1");
+      let (_, now) = run("w2", &format!("$NV sync . >/dev/null 2>&1; {read}"));
+      assert_eq!(now, wanted, "{base} / {theirs} at {point}: the ref lost the other writer's L: {said}");
+    }
+  }
+}
+
+/// Eightieth round, the narrowing of the settling as one's own: the writer committed a change to
+/// one line of L and the ref changed another, which merge as text with no clash. A sync was cut
+/// short once it had written the merge, and the writer put L back as committed. Nothing was left
+/// with both versions, so nothing was settled: that is the sync's write taken back, and the merge
+/// is written again. Taken for the writer settling to its own side, the push took the other
+/// writer's line off the ref, which nobody had been shown as a clash.
+#[test]
+fn a_clean_merge_put_back_as_committed_after_a_cut_sync_is_written_again() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("clean-put-back");
+  assert_eq!(run("w1", "printf 'n1\\nn2\\nn3\\nn4\\nn5\\n' > L && $NV commit . first >/dev/null && $NV push . >/dev/null").0, 0);
+  assert_eq!(
+    run(
+      "w2",
+      "$NV sync . >/dev/null && printf 'n1\\nn2\\nn3\\nn4\\nn5-theirs\\n' > L && $NV commit . theirs >/dev/null && $NV push . >/dev/null"
+    )
+    .0,
+    0
+  );
+  let (_, said) = run(
+    "w1",
+    "printf 'n1-mine\\nn2\\nn3\\nn4\\nn5\\n' > L && $NV commit . mine >/dev/null; NV_DIE_AT=arrive-head $NV sync . >/dev/null 2>&1; printf 'n1-mine\\nn2\\nn3\\nn4\\nn5\\n' > L; $NV sync . 2>&1; cat L; $NV commit . after 2>&1; $NV push . 2>&1",
+  );
+  let (_, now) = run("w2", "$NV sync . >/dev/null 2>&1; cat L");
+  assert_eq!(now, "n1-mine\nn2\nn3\nn4\nn5-theirs\n", "the other writer's line is not on the ref: {said}");
+}
+
+/// The same beside Git, where the finish judges the put-back against what Git's HEAD has.
+#[test]
+fn a_clean_merge_put_back_as_committed_beside_git_after_a_cut_sync_is_written_again() {
+  let Some((root, url)) = shared_file("clean-put-back-git") else { return };
+  let mut ann = Peer::new(&root, "ann", &[], &url);
+  ann.write("L", "n1\nn2\nn3\nn4\nn5\n");
+  ann.commit("start");
+  ann.push().unwrap();
+  for (n, point) in ["arrive-written", "arrive-standing", "arrive-head"].into_iter().enumerate() {
+    let dir = format!("c{n}");
+    let (code, said) = script(
+      &root,
+      &format!(
+        "git clone -q repo {dir} && cd {dir} && git config user.name c && git config user.email c@example.com && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null"
+      ),
+    );
+    assert_eq!(code, 0, "{said}");
+    ann.write("L", &format!("n1\nn2\nn3\nn4\nn5-theirs{n}\n"));
+    ann.commit("theirs");
+    ann.push().unwrap();
+    let (_, said) = script(
+      &root.join(&dir),
+      &format!(
+        "printf 'n1-mine{n}\\nn2\\nn3\\nn4\\nn5\\n' > L && git commit -qam mine; NV_DIE_AT={point} $NV sync . >/dev/null 2>&1; printf 'n1-mine{n}\\nn2\\nn3\\nn4\\nn5\\n' > L; $NV sync . 2>&1; cat L; git commit -qam after 2>&1; $NV push . 2>&1"
+      ),
+    );
+    ann.sync().unwrap();
+    assert_eq!(
+      ann.read("L").as_deref(),
+      Some(format!("n1-mine{n}\nn2\nn3\nn4\nn5-theirs{n}\n").as_str()),
+      "{point}: the other writer's line is not on the ref: {said}"
+    );
+    ann.write("L", "n1\nn2\nn3\nn4\nn5\n");
+    ann.commit("reset");
+    ann.push().unwrap();
+  }
+}

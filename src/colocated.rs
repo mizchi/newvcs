@@ -635,6 +635,20 @@ fn mirror(store: &mut Store, ws: &Workspace, was: Option<Id>) -> Result<Vec<Stri
 fn put_back_undone(store: &mut Store, ws: &Workspace, was: Option<Id>, head: Id) -> Result<Vec<String>> {
   let Some(was) = was.filter(|was| *was != head) else { return Ok(Vec::new()) };
   let (from, to) = (root_of(store, &was)?, root_of(store, &head)?);
+  // Where the workspace stood on the ref before the catching up: a path the catching up left with
+  // both versions, which the writer's own commits changed since, is as Git's HEAD has it because
+  // the writer settled it to its own side, and Git's cleaning would leave the same; either way the
+  // writer's committed version, not the catching up undone (eightieth round: the writer's
+  // committed line, settled as its own beside Git, was written over with the ref's, and published
+  // nowhere). A path merged with no clash was settled by nobody: as committed, it is undone.
+  let agreed = match workspace::Standing::kept(ws) {
+    Some(standing) => Some(match standing.pushed {
+      Some(id) => root_of(store, &id)?,
+      None => None,
+    }),
+    None => None,
+  };
+  let clashed = crate::remote::left_with_both(ws);
   let mut put_back = Vec::new();
   for (path, entry) in crate::manifest::diff(store, from, to)? {
     let Some(new) = entry.filter(|e| !e.is_dir() && e.mode != crate::manifest::MODE_GITLINK) else { continue };
@@ -642,6 +656,15 @@ fn put_back_undone(store: &mut Store, ws: &Workspace, was: Option<Id>, head: Id)
       Some(from) => crate::manifest::lookup(store, from, &path)?.filter(|e| !e.is_dir()),
       None => None,
     };
+    if let Some(agreed) = agreed.filter(|_| clashed.contains(&path)) {
+      let then = match agreed {
+        Some(root) => crate::manifest::lookup(store, root, &path)?.filter(|e| !e.is_dir()),
+        None => None,
+      };
+      if then != old {
+        continue;
+      }
+    }
     let as_it_was = match (workspace::content_at(&ws.root, &path), old) {
       // Nothing at all there, not a directory either: as it was where nothing was.
       (Ok(None), None) => {
