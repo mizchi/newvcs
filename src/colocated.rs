@@ -1970,6 +1970,7 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
             })
             .collect::<Result<_>>()?;
           let moved = as_gits_index_has(store, &root, moved)?;
+          let moved = gits_to_have_left(store, agreed, moved)?;
           put_back_as_git_has(store, ws, None, from, from, &moved, &mut restored_back)?;
         }
         // Whatever Git's move was: a commit on top of that point, or one that took the
@@ -1983,6 +1984,7 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
           let from_server: std::collections::HashSet<Vec<u8>> =
             crate::manifest::diff(store, agreed, base)?.into_iter().map(|(path, _)| path).collect();
           let differ = as_gits_index_has(store, &root, differ.iter().filter(|(path, _)| from_server.contains(path)).cloned().collect())?;
+          let differ = gits_to_have_left(store, agreed, differ)?;
           put_back_as_git_has(store, ws, Some(&from_server), base, from, &differ, &mut put_back)?;
         }
         // A commit Git made on the point the two last agreed, while nv went back from there
@@ -2179,6 +2181,21 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
       }))
     }
   }
+}
+
+/// Of the files to put back as Git has them, those Git's commit and Git's index no longer have,
+/// which they had where the two last agreed (`agreed`), are left out: Git stopped tracking them,
+/// and what is on disk is Git's to have left or removed (eighty-seventh round: after `git rm
+/// --cached` in a restore's or a sync's window, the file Git left was taken off the disk).
+fn gits_to_have_left(store: &mut Store, agreed: Option<Id>, changes: Vec<crate::manifest::Change>) -> Result<Vec<crate::manifest::Change>> {
+  let mut kept = Vec::with_capacity(changes.len());
+  for (path, entry) in changes {
+    if entry.is_none() && agreed.map_or(Ok(None), |at| crate::manifest::lookup(store, at, &path))?.is_some_and(|e| !e.is_dir()) {
+      continue;
+    }
+    kept.push((path, entry));
+  }
+  Ok(kept)
 }
 
 /// Put back as Git's commit has them (`differ`, against nv's) the files that came from a server
@@ -3512,6 +3529,24 @@ pub fn staged_entries_in_git(store: &mut Store, root: &Path, paths: &[Vec<u8>]) 
     found.insert(path.to_vec(), Some(Entry { mode, id }));
   }
   Ok(paths.iter().map(|path| (path.clone(), found.remove(path).flatten())).collect())
+}
+
+/// Whether Git's index has `path` unmerged: a merge, cherry-pick or the like stopped with it.
+pub fn unmerged_in_git(root: &Path, path: &[u8]) -> Result<bool> {
+  use std::os::unix::ffi::OsStrExt;
+  let mut joined = path.to_vec();
+  joined.push(0);
+  let named = literally(&joined);
+  let named = named.split(|&b| b == 0).find(|p| !p.is_empty()).unwrap_or(path);
+  let out = looking(git(root))
+    .args(["ls-files", "-u", "-z", "--"])
+    .arg(std::ffi::OsStr::from_bytes(named))
+    .output()
+    .map_err(|e| format!("cannot run git: {e}"))?;
+  if !out.status.success() {
+    return Err(format!("git ls-files failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+  }
+  Ok(!out.stdout.is_empty())
 }
 
 /// When a file last changed in any way, which nobody sets.
@@ -5381,9 +5416,47 @@ pub fn adopt(root: &Path) -> Result<String> {
 /// (eighty-fifth round: a directory of the writer's own by that name had nv's store written into
 /// it, and taking nv out took it away whole). nv's own, from an adoption cut short, is a directory
 /// with nothing in it yet or with nv's store in it.
-/// Names nv gives what it keeps in `.nv`, besides those beginning `index`, `workspace`, `git-`,
-/// `undo-` or a dot.
-const NV_NAMES: &[&str] = &["store", "lock", "oplog", "exclude.seen", "publishing.lock"];
+/// Names nv gives what it keeps in `.nv`, besides those beginning as `NV_STARTS` says.
+const NV_NAMES: &[&str] = &[
+  "store",
+  "lock",
+  "oplog",
+  "exclude.seen",
+  "publishing.lock",
+  "publishing-git",
+  "publishes-from",
+  "arriving",
+  "as-written",
+  "checked-out-as",
+  "checking-out",
+  "cloning",
+  "config-arrived",
+  "converted-once",
+  "fetched",
+  "folded",
+  "forking",
+  "inbox",
+  "journal",
+  "landed-apart",
+  "large-sent",
+  "linked",
+  "marks",
+  "moved",
+  "pushing",
+  "refs-seen",
+  "restoring",
+  "revert-put-back",
+  "rules-doubt",
+  "settling",
+  "taking",
+  "undoing",
+  "writing",
+  "aside",
+  "commit-done",
+];
+/// Beginnings of names nv gives what it keeps in `.nv` (eighty-seventh round: the watcher's
+/// `watch.*` were taken for the writer's own, and an adoption cut short could not be finished).
+const NV_STARTS: &[&str] = &["index", "workspace", "git-", "undo-", ".", "watch.", "before-", "conflicts", "incomplete", "unheard"];
 
 fn refuse_others_nv(root: &Path) -> Result<()> {
   let dir = root.join(".nv");
@@ -5422,7 +5495,7 @@ fn refuse_others_nv(root: &Path) -> Result<()> {
       // the writer's was enough).
       let nvs = |name: &std::ffi::OsString| {
         let name = name.to_string_lossy();
-        NV_NAMES.contains(&name.as_ref()) || ["index", "workspace", "git-", "undo-", "."].iter().any(|start| name.starts_with(start))
+        NV_NAMES.contains(&name.as_ref()) || NV_STARTS.iter().any(|start| name.starts_with(start))
       };
       if names.is_empty() || excluded && dir.join("store").join("objects.seg").is_file() && names.iter().all(nvs) {
         Ok(())
@@ -5465,9 +5538,24 @@ fn only_nv_holds(root: &Path) -> Result<Vec<(String, Id)>> {
   // another workspace made, standing on this store from where its list does not say (forked,
   // moved, copied, or removed: nv cannot tell which). Eighty-sixth round: what those committed
   // went with the store.
-  let mapped: std::collections::HashSet<Id> = store.with_git_ids().into_iter().map(|(id, _)| id).collect();
   let known: std::collections::HashSet<Id> =
     ws.operations().into_iter().filter_map(|(_, _, id)| crate::unhex(&id).and_then(|bytes| Id::try_from(bytes.as_slice()).ok())).collect();
+  // A Git id in the store's map is not a commit Git has: `nv git commit` in another workspace on
+  // this store gives one to a commit no Git repository holds (eighty-seventh round). Those Git
+  // does not have are asked about as unmapped ones are.
+  let mut mapped: std::collections::HashSet<Id> = Default::default();
+  let unknown: Vec<(Id, crate::store::GitOid)> = store.with_git_ids().into_iter().filter(|(id, _)| !known.contains(id)).collect();
+  if !unknown.is_empty() {
+    let listed: String = unknown.iter().map(|(_, oid)| format!("{}\n", hex(oid))).collect();
+    let answered = ask_git(root, &["cat-file", "--batch-check=%(objectname)"], listed.as_bytes(), "git cat-file")?;
+    let answered = String::from_utf8_lossy(&answered);
+    let missing: std::collections::HashSet<&str> = answered.lines().filter_map(|line| line.strip_suffix(" missing")).collect();
+    for (id, oid) in &unknown {
+      if !missing.contains(hex(oid).as_str()) {
+        mapped.insert(*id);
+      }
+    }
+  }
   for id in store.ids() {
     if !mapped.contains(&id) && !known.contains(&id) && store.kind_of(&id)? == Some(crate::store::Kind::Commit) {
       states.push(id);
@@ -5495,7 +5583,22 @@ fn only_nv_holds(root: &Path) -> Result<Vec<(String, Id)>> {
       }
     }
   }
-  // What the files here have is not lost; nor is what nv has no bytes of.
+  // What the files here have is not lost; nor is what nv has no bytes of, nor an empty file.
+  // A file Git keeps through a filter (a clean filter, as git-lfs has) is asked about as Git keeps
+  // it: what the filter makes of it (eighty-seventh round: the bytes on disk were asked about, which
+  // Git never has, and the undo was refused).
+  let filtered: std::collections::HashSet<Vec<u8>> = if recorded.is_empty() {
+    Default::default()
+  } else {
+    let mut listed = Vec::new();
+    for path in recorded.keys() {
+      listed.extend_from_slice(path);
+      listed.push(0);
+    }
+    let answer = ask_git(root, &["check-attr", "-z", "--stdin", "filter"], &listed, "git check-attr")?;
+    let fields: Vec<&[u8]> = answer.split(|b| *b == 0).collect();
+    fields.chunks(3).filter(|f| f.len() == 3 && !matches!(f[2], b"unspecified" | b"unset" | b"")).map(|f| f[0].to_vec()).collect()
+  };
   let mut wanted: Vec<(Vec<u8>, String, Id)> = Vec::new();
   for (path, versions) in recorded {
     let disk = match workspace::content_at(root, &path) {
@@ -5507,6 +5610,15 @@ fn only_nv_holds(root: &Path) -> Result<Vec<(String, Id)>> {
         continue;
       }
       let Some(bytes) = store.get(&id)? else { continue };
+      if bytes.is_empty() {
+        continue;
+      }
+      if filtered.contains(&path) {
+        let named = String::from_utf8_lossy(&path).into_owned();
+        let oid = ask_git(root, &["hash-object", "--path", &named, "--stdin"], &bytes, "git hash-object")?;
+        wanted.push((path.clone(), String::from_utf8_lossy(&oid).trim().to_string(), state));
+        continue;
+      }
       let mut h = Sha1::new();
       h.update(format!("blob {}\0", bytes.len()).as_bytes());
       h.update(bytes.as_slice());

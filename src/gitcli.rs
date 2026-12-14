@@ -5329,6 +5329,7 @@ fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
       // none it is left as it is, and where the commit has another, nv does not write over it.
       let target_root = root(&mut repo.store, target)?;
       let mut let_go: Vec<(Vec<u8>, u32, std::sync::Arc<Vec<u8>>)> = Vec::new();
+      let mut let_go_under_a_file: Vec<(Vec<u8>, u32, std::sync::Arc<Vec<u8>>)> = Vec::new();
       let (mut checkout_eols, mut written_again): (Option<crate::eol::Eols>, Vec<(Vec<u8>, Entry)>) = (None, Vec::new());
       for (path, state) in &states {
         let (Some(_), None) = (state.head, state.index) else { continue };
@@ -5340,7 +5341,24 @@ fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
           Some(root) => lookup(&mut repo.store, root, &path)?.filter(|e| !e.is_dir()),
           None => None,
         };
+        // One whose directory the commit has as a file goes, as Git removes it to write that file
+        // (eighty-seventh round: nv wrote half the commit and stopped at the directory). It is
+        // kept first, with what else the reset discards.
+        let under_a_file = match target_root {
+          Some(root) => {
+            let mut under = false;
+            for (at, _) in path.iter().enumerate().filter(|(_, b)| **b == b'/') {
+              if lookup(&mut repo.store, root, &path[..at])?.is_some_and(|e| !e.is_dir()) {
+                under = true;
+                break;
+              }
+            }
+            under
+          }
+          None => false,
+        };
         match at {
+          None if under_a_file => let_go_under_a_file.push((path, mode, bytes)),
           None => let_go.push((path, mode, bytes)),
           // The commit's content: Git checks it out all the same, by the rules as they are, which
           // may write it otherwise (fortieth round: nv left it with LF where Git writes CRLF).
@@ -5391,6 +5409,11 @@ fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
           (path, was)
         })
         .collect();
+      let mut going = going;
+      for (path, mode, bytes) in let_go_under_a_file {
+        going.push((path.clone(), Some((mode, crate::store::object_id(Kind::Blob, &bytes)))));
+        discarded.push((path, workspace::Kept::Bytes(mode, bytes)));
+      }
       let let_go: Vec<Vec<u8>> = let_go.into_iter().map(|(path, ..)| path).collect();
       let mut planned = workspace::reset_plan(&mut repo.store, &repo.ws, target.filter(|t| Some(*t) != before), &going, &let_go, &found)?;
       for (path, entry) in written_again {
@@ -5889,6 +5912,57 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
     out(said.as_bytes());
     return Ok(1);
   }
+  // An amend whose commit would change nothing against its parent is refused as Git refuses it,
+  // a merge's aside (eighty-seventh round: nv made the empty commit). What status then says is
+  // of the index against that parent, which is nothing staged.
+  if amend
+    && !allow_empty
+    && merging.is_none()
+    && let Some(previous) = previous.as_ref().filter(|previous| previous.parents.len() < 2)
+    && amended_to_nothing(&mut repo, previous, &changes)?
+  {
+    let (lines, mut untracked) = status_lines(&mut repo)?;
+    let mut lines: Vec<Line> = lines
+      .into_iter()
+      .filter(|l| l.unstaged != ' ')
+      .map(|mut l| {
+        l.staged = ' ';
+        l.path = repo.shown(&l.path);
+        l.from = None;
+        l
+      })
+      .collect();
+    lines.retain(|l| l.unstaged != 'U');
+    for path in &mut untracked {
+      *path = repo.shown(path);
+    }
+    let said = as_commit_says(long_status(&mut repo, &lines, &untracked)?);
+    // Its last line is what there is to commit, which is "No changes" to an amend; a root commit
+    // amended is an initial one.
+    let mut said: Vec<&str> = said.lines().collect();
+    said.pop();
+    let mut said = said.iter().map(|line| format!("{line}\n")).collect::<String>();
+    if previous.parents.is_empty()
+      && let Some(at) = said.find('\n')
+    {
+      said.insert_str(at + 1, "\nInitial commit\n\n");
+    }
+    said.push_str("No changes\n");
+    repo.set_staged(&staged_before)?;
+    notes_back(&notes_before)?;
+    if all {
+      repo.noted_now.take();
+      repo.refreshed.take();
+      repo.found_as_indexed.take();
+    } else {
+      repo.index_written(false)?;
+    }
+    eprint!(
+      "You asked to amend the most recent commit, but doing so would make\nit empty. You can repeat your command with --allow-empty, or you can\nremove the commit entirely with \"git reset HEAD^\".\n"
+    );
+    out(said.as_bytes());
+    return Ok(1);
+  }
   if let Some(refusal) = message_refused(&message) {
     repo.set_staged(&staged_before)?;
     notes_back(&notes_before)?;
@@ -6225,6 +6299,28 @@ fn branch_line(repo: &mut Repo) -> Res<String> {
       format!("## {branch}...{name}{apart}\n")
     }
   })
+}
+
+/// Whether HEAD amended with `changes` (the index against HEAD) would have the tree of HEAD's
+/// first parent, or none where it has no parent: every path HEAD changed taken back, and nothing
+/// else changed.
+fn amended_to_nothing(repo: &mut Repo, head: &Commit, changes: &[Change]) -> Res<bool> {
+  let root = |store: &mut Store, id: Option<Id>| id.map_or(Ok(None), |id| root_of(store, &id));
+  let parent = root(&mut repo.store, head.parents.first().copied())?;
+  let at = root(&mut repo.store, repo.ws.head)?;
+  let in_parent = |store: &mut Store, path: &[u8]| -> Res<Option<Entry>> {
+    Ok(match parent {
+      Some(root) => lookup(store, root, path)?.filter(|e| !e.is_dir()),
+      None => None,
+    })
+  };
+  for (path, entry) in changes {
+    if in_parent(&mut repo.store, path)? != *entry {
+      return Ok(false);
+    }
+  }
+  let changed: std::collections::HashSet<&[u8]> = changes.iter().map(|(path, _)| path.as_slice()).collect();
+  Ok(diff(&mut repo.store, parent, at)?.iter().all(|(path, _)| changed.contains(path.as_slice())))
 }
 
 /// What `status` says, as a commit that finds nothing to commit says it: of a branch that has

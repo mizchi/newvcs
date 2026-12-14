@@ -323,6 +323,71 @@ fn taking_nv_out_finds_what_a_forked_moved_or_copied_workspace_made() {
   }
 }
 
+/// Eighty-seventh round: a workspace on the store that committed with `nv git commit` gave its
+/// commit a Git id in the store's map, though no Git repository has it; moved or copied, the undo
+/// took that commit with the store. A mapped commit Git does not have is asked about too.
+#[test]
+fn taking_nv_out_finds_what_a_moved_workspace_committed_through_nv_git() {
+  for how in ["moved", "copy"] {
+    let dir = adopted(&format!("undo-nvgit-{how}"));
+    let two = dir.with_file_name(format!("colocated-undo-nvgit-{how}-two"));
+    let three = dir.with_file_name(format!("colocated-undo-nvgit-{how}-three"));
+    let _ = std::fs::remove_dir_all(&two);
+    let _ = std::fs::remove_dir_all(&three);
+    let head = ok(&dir, "awk '/^head/{print $2}' .nv/workspace");
+    ok(&dir, &format!("$NV checkout .nv/store {head} {} >/dev/null", two.display()));
+    ok(&two, "echo MADE >> a.txt && $NV git add a.txt && $NV git commit -q -m made && echo LATER >> a.txt");
+    match how {
+      "moved" => std::fs::rename(&two, &three).unwrap(),
+      _ => {
+        ok(&dir, &format!("cp -a {} {}", two.display(), three.display()));
+        std::fs::remove_dir_all(two.join(".nv")).unwrap();
+      }
+    }
+    let out = sh(&dir, "$NV adopt . --undo");
+    assert!(!out.status.success() && text(&out).contains("a.txt"), "{how}: {}", text(&out));
+    assert!(dir.join(".nv").join("store").is_dir(), "{how}");
+    let _ = std::fs::remove_dir_all(&two);
+    let _ = std::fs::remove_dir_all(&three);
+  }
+}
+
+/// Eighty-seventh round: an adoption cut short, then the watcher run on it: what the watcher keeps
+/// in `.nv` (`watch.lock`, `watch.root`, `watch.log`) was taken for files of the writer's own, and
+/// the adoption could not be finished. And a refused adoption of a `.nv` of the writer's own with a
+/// file `workspace` in it wrote `.nv/lock` there.
+#[test]
+fn an_adoption_cut_short_is_finished_after_the_watcher_ran() {
+  let dir = adopted("adopt-cut-watcher");
+  ok(&dir, "$NV watch . --start >/dev/null 2>&1; echo E1 >> a.txt; sleep 1; $NV watch . --stop >/dev/null 2>&1; rm .nv/git-synced");
+  let out = sh(&dir, "$NV adopt .");
+  assert!(out.status.success(), "{}", text(&out));
+  let mine = Path::new(env!("CARGO_TARGET_TMPDIR")).join("colocated-dotnv-workspace-file");
+  let _ = std::fs::remove_dir_all(&mine);
+  std::fs::create_dir_all(&mine).unwrap();
+  ok(&mine, "git init -q -b main . && echo n > n && git add n && git commit -qm init");
+  ok(&mine, "mkdir .nv && echo notes > .nv/workspace && echo MINE > .nv/notes.txt && echo .nv/ >> .git/info/exclude");
+  for run in ["$NV adopt .", "$NV adopt . --undo", "$NV status ."] {
+    assert!(!sh(&mine, run).status.success(), "{run}");
+    assert_eq!(ok(&mine, "ls -A .nv | tr '\\n' ' '"), "notes.txt workspace", "{run}");
+  }
+}
+
+/// Eighty-seventh round: the undo refused over versions Git has: a file with a clean filter (as
+/// git-lfs has one), whose recorded bytes Git keeps as the filter makes them, and an empty file.
+#[test]
+fn taking_nv_out_asks_git_as_git_keeps_files() {
+  let dir = adopted("undo-filtered");
+  ok(
+    &dir,
+    "printf '*.up filter=up\\n' > .gitattributes && git config filter.up.clean 'tr a-z A-Z' && git config filter.up.smudge 'tr A-Z a-z' && printf 'abc\\n' > t.up && git add -A && git commit -qm up",
+  );
+  ok(&dir, "printf 'abd\\n' > t.up && $NV snapshot . >/dev/null && git commit -qam e2 && printf 'abe\\n' > t.up");
+  ok(&dir, ": > e && $NV snapshot . >/dev/null && rm e");
+  let out = sh(&dir, "$NV adopt . --undo");
+  assert!(out.status.success(), "{}", text(&out));
+}
+
 /// Eighty-sixth round: adopt took a `.nv` of the writer's own that had a directory `store` in
 /// it, and a directory that was an nv workspace of its own (an `nv clone` with Git put beside it)
 /// for an adoption cut short; and an undo refused for what only nv holds wrote to the store it
@@ -2570,6 +2635,28 @@ fn a_git_commit_made_while_a_restore_writes_is_not_reverted() {
   assert_eq!(ok(&dir, "cat a.txt"), "one\ntwo\nthree");
   ok(&dir, "$NV commit . after >/dev/null 2>&1; true");
   assert_eq!(ok(&dir, "git show HEAD:d/x.txt"), "mine", "the next commit reverted the user's:\n{}", ok(&dir, "git log --stat"));
+}
+
+/// Eighty-seventh round: Git stopped tracking a file and committed (`git rm --cached`) while
+/// `nv restore` wrote. Git leaves the file on disk; nv put it back "as Git's commit has it" and
+/// removed it. A file Git's commit and Git's index no longer have, which the two had where they
+/// last agreed, is Git's to have removed: nv leaves what is on disk. Where Git removed it before
+/// the restore wrote it (`git rm`), the restore does not write it back.
+#[test]
+fn a_file_git_stops_tracking_while_a_restore_writes_stays_on_disk() {
+  for (n, op) in ["git rm -q --cached a.txt", "git rm -q -r --cached .", "git rm -q -f a.txt"].iter().enumerate() {
+    let dir = adopted(&format!("restore-window-untrack-{n}"));
+    ok(&dir, "$NV mark . k0 >/dev/null && echo agent > a.txt && $NV snapshot . >/dev/null");
+    let out =
+      sh(&dir, &format!("NV_PAUSE_AT=restore-placing $NV restore . k0 2>&1 & nv=$!; sleep 1; {op} && git commit -qm untrack; wait $nv"));
+    if op.contains("--cached") {
+      assert!(dir.join("a.txt").exists(), "{op}: the file Git left is gone:\n{}", text(&out));
+    } else {
+      assert!(!dir.join("a.txt").exists(), "{op}: the file Git removed is back:\n{}", text(&out));
+      ok(&dir, "$NV commit . after >/dev/null 2>&1; true");
+      assert!(!sh(&dir, "git cat-file -e HEAD:a.txt").status.success(), "{op}: the next commit took Git's removal back");
+    }
+  }
 }
 
 /// Seventy-first round: the same, where what Git started in the restore's window brings a change

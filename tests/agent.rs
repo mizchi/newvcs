@@ -483,6 +483,104 @@ fn a_killed_commit_finished_spends_what_was_staged() {
   assert_eq!(ok(&w, "$NV git ls-tree -r --name-only HEAD | tr '\\n' ' '"), "d e");
 }
 
+/// Eighty-seventh round: a commit made of what a snapshot recorded (`nv git commit`), then taken
+/// back with `nv git reset`, was taken by the next command for a commit killed before the
+/// workspace moved onto it, and finished: HEAD was the commit again, unsaid, and the next push
+/// published what had been reset away. A commit that finished is not finished again.
+#[test]
+fn a_commit_reset_away_does_not_come_back() {
+  for (n, (reset, look)) in [("--hard", "status"), ("--soft", "snapshot"), ("--mixed", "mark . m1")].iter().enumerate() {
+    let dir = fresh(&format!("reset-away-{n}"));
+    ok(
+      &dir,
+      &format!(
+        "mkdir w && cd w && $NV git init -q -b main . && echo a > a && $NV commit . c1 >/dev/null && echo TOKEN > secret && $NV snapshot . >/dev/null && $NV git add secret && $NV git commit -q -m 'add secret' && $NV git reset -q {reset} HEAD~1 && $NV {look} >/dev/null 2>&1; true"
+      ),
+    );
+    let w = dir.join("w");
+    assert_eq!(ok(&w, "$NV git log --format=%s | tr '\\n' ' '"), "c1", "{reset} then {look}");
+  }
+  let dir = fresh("reset-away-switch");
+  ok(
+    &dir,
+    "mkdir w && cd w && $NV git init -q -b main . && echo a > a && $NV commit . c1 >/dev/null && echo b1 > b && $NV snapshot . >/dev/null && $NV git add b && $NV git commit -q -m c2 && $NV git switch -q -c side HEAD~1 && $NV status . >/dev/null 2>&1; true",
+  );
+  assert_eq!(ok(&dir.join("w"), "$NV git log --format=%s side | tr '\\n' ' '"), "c1");
+}
+
+/// Eighty-seventh round: `nv commit` that found nothing to commit let go of what `nv git` had
+/// staged, and a version only staged (the file put back after) was in no state. It is kept, and
+/// said, before it is let go.
+#[test]
+fn nothing_to_commit_keeps_what_was_only_staged() {
+  let dir = fresh("nothing-to-commit-staged");
+  let said = ok(
+    &dir,
+    "mkdir w && cd w && $NV git init -q -b main . && echo a > a && echo b > b && $NV commit . c1 >/dev/null && echo STAGED-ONLY > a && $NV git add a && echo a > a && $NV git rm -q --cached b && $NV commit . c2",
+  );
+  let kept =
+    said.split_whitespace().find(|w| w.len() == 64 && w.chars().all(|c| c.is_ascii_hexdigit())).unwrap_or_else(|| panic!("{said}"));
+  ok(&dir, &format!("$NV checkout w/.nv/store {kept} out >/dev/null"));
+  assert_eq!(ok(&dir, "cat out/a"), "STAGED-ONLY", "{said}");
+}
+
+/// Eighty-seventh round: `nv git commit --amend` where the commit amended would change nothing
+/// against its parent made that empty commit. Git refuses it, in these words, and leaves the
+/// commit as it was.
+#[test]
+fn an_amend_that_would_make_the_commit_empty_is_refused_as_git_refuses_it() {
+  let dir = fresh("amend-to-empty");
+  ok(
+    &dir,
+    "$NV git init -q -b main w && cd w && echo a > a && echo b > b && $NV git add a b && $NV git commit -qm c1 && echo a2 > a && $NV git commit -qam c2 && echo a > a && $NV git add a && echo b2 > b && echo u > u",
+  );
+  let w = dir.join("w");
+  let out = sh_with(&w, "$NV git commit -q --amend --no-edit", "");
+  assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+  assert_eq!(
+    String::from_utf8_lossy(&out.stderr),
+    "You asked to amend the most recent commit, but doing so would make\nit empty. You can repeat your command with --allow-empty, or you can\nremove the commit entirely with \"git reset HEAD^\".\n"
+  );
+  assert_eq!(
+    String::from_utf8_lossy(&out.stdout),
+    "On branch main\nChanges not staged for commit:\n  (use \"git add <file>...\" to update what will be committed)\n  (use \"git restore <file>...\" to discard changes in working directory)\n\tmodified:   b\n\nUntracked files:\n  (use \"git add <file>...\" to include in what will be committed)\n\tu\n\nNo changes\n"
+  );
+  assert_eq!(ok(&w, "$NV git log --format=%s | tr '\\n' ' '"), "c2 c1");
+  assert_eq!(ok(&w, "$NV git diff --cached --name-only"), "a");
+  ok(&w, "$NV git commit -q --amend --no-edit --allow-empty");
+  assert_eq!(ok(&w, "$NV git log --format=%s | tr '\\n' ' '"), "c2 c1");
+  assert_eq!(ok(&w, "$NV git diff --name-only HEAD~1 HEAD"), "");
+  // A root commit amended to nothing: Git calls it an initial commit.
+  ok(&dir, "$NV git init -q -b main r && cd r && echo a > a && $NV git add a && $NV git commit -qm r1 && $NV git rm -q --cached a");
+  let out = sh_with(&dir.join("r"), "$NV git commit --amend -m x", "");
+  assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+  assert_eq!(
+    String::from_utf8_lossy(&out.stdout),
+    "On branch main\n\nInitial commit\n\nUntracked files:\n  (use \"git add <file>...\" to include in what will be committed)\n\ta\n\nNo changes\n"
+  );
+}
+
+/// Eighty-seventh round: `nv git reset --hard` to a commit with a file where a directory holds a
+/// file of HEAD's that the index had let go of wrote part of its files and stopped, the
+/// workspace left cut short. Git removes that file and writes the commit's: so does nv, once it
+/// has kept the file as a state beside the commit.
+#[test]
+fn a_hard_reset_over_a_directory_of_a_file_let_go_keeps_it_and_finishes() {
+  let dir = fresh("reset-hard-untracked-dir");
+  ok(
+    &dir,
+    "mkdir w && cd w && $NV git init -q -b main . && echo a1 > a && echo D > d && echo F > f && $NV commit . c1 >/dev/null && echo a2 > a && rm d f && mkdir d f && echo x > d/x && echo g > f/g && $NV commit . c2 >/dev/null && $NV git rm -q --cached d/x",
+  );
+  let w = dir.join("w");
+  ok(&w, "$NV git reset -q --hard HEAD~1");
+  assert_eq!(ok(&w, "cat a d f | tr '\\n' ' '"), "a1 D F");
+  assert_eq!(ok(&w, "$NV git status --porcelain"), "");
+  // What was at d/x is in a state nv keeps, and comes back from it.
+  let kept = ok(&w, "$NV log . | tail -1 | awk '{print $NF}'");
+  ok(&w, &format!("$NV checkout .nv/store {kept} ../back >/dev/null"));
+  assert_eq!(ok(&dir, "cat back/d/x"), "x");
+}
+
 /// Thirty-first round: a fork made right after a write in a watched workspace, before the
 /// watcher reported it, was a copy whose reported writes lacked it. In the fork, `commit
 /// --recorded` said there was nothing to commit and `restore --recorded` wrote nothing and left

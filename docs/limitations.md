@@ -32,7 +32,12 @@
   down, not all the way. A ref that took a commit making a directory a
   file before round 18 may have lost that name's spelling, and takes a
   file spelt otherwise beside it. A server that sends one byte a second is cut
-  off only by the command's own limit (30 minutes).
+  off only by the command's own limit (30 minutes). A push behind the tip
+  that sets a path under another spelling of one the ref changed since its
+  base is refused as a conflict, even where the ref added that spelling after
+  the base and removed it again, so that the commit's parent never had it:
+  the sync after it has nothing to merge, and the push after that lands
+  (eighty-seventh round).
 
 - The commands of an `nv.toml` that arrives by a `sync` or a `clone` are
   held until `nv trust`; one that comes in through Git (`nv git clone`, a

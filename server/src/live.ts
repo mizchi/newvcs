@@ -258,6 +258,47 @@ export function refoldLive(sql: Sql): number {
   return Number(shared?.n ?? 0);
 }
 
+/// The paths each ref changed, and every directory on their way, by how a file system that folds
+/// case spells them, with the last position each (or something below it) changed at: what a commit behind the tip is checked against, for a spelling its
+/// parent had that the ref has changed since (eighty-seventh round: checked only on the tip,
+/// `readme` beside its parent's `README` landed where the ref had removed `README` since).
+export const CHANGED_FOLDED =
+  "CREATE TABLE IF NOT EXISTS changed_folded (ref TEXT NOT NULL, folded TEXT NOT NULL, path TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY (ref, folded, path)) WITHOUT ROWID";
+
+/// Fill `changed_folded` from `changed`, where it was kept by another fold than this build's or
+/// not at all: once, a page at a time, as `refoldLive` folds `live` again.
+export function foldChanged(sql: Sql): void {
+  sql.exec("CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID");
+  const [said] = sql.exec<{ value: string }>("SELECT value FROM settings WHERE name = 'changed_fold'").toArray();
+  if (said && Number(said.value) === FOLD_VERSION) return;
+  sql.exec("DROP TABLE IF EXISTS changed_folded");
+  sql.exec(CHANGED_FOLDED);
+  type Row = { ref: string; path: string; seq: number };
+  let after: Row | null = null;
+  for (;;) {
+    const page: Row[] =
+      after === null
+        ? sql.exec<Row>("SELECT ref, path, seq FROM changed ORDER BY ref, path LIMIT ?", PAGE).toArray()
+        : sql.exec<Row>("SELECT ref, path, seq FROM changed WHERE (ref, path) > (?, ?) ORDER BY ref, path LIMIT ?", after.ref, after.path, PAGE).toArray();
+    for (const row of page) {
+      const parts = row.path.split("/");
+      for (let n = 1; n <= parts.length; n++) {
+        const path = parts.slice(0, n).join("/");
+        sql.exec(
+          "INSERT INTO changed_folded (ref, folded, path, seq) VALUES (?, ?, ?, ?) ON CONFLICT (ref, folded, path) DO UPDATE SET seq = max(seq, excluded.seq)",
+          row.ref,
+          folded(path),
+          path,
+          row.seq,
+        );
+      }
+    }
+    if (page.length < PAGE) break;
+    after = page[page.length - 1]!;
+  }
+  sql.exec("INSERT OR REPLACE INTO settings (name, value) VALUES ('changed_fold', ?)", String(FOLD_VERSION));
+}
+
 /// What was at `path` on `ref`, and below it, is gone: replaced, or (`removed`) removed, and then
 /// a directory left with nothing in it is gone as well. Two statements, each on the index by path:
 /// joined by `OR`, the delete read the whole table, once for every path of a push, and a push of

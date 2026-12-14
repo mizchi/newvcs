@@ -1276,9 +1276,20 @@ fn run(args: &[String]) -> Result<()> {
         // The files are what the last commit has: what `nv git add` set apart against it is spent,
         // as after a commit (forty-third round: `nv git rm --cached` of every file was left staged,
         // and the next `nv git commit` made a commit with no files).
+        // What was staged and nowhere else is kept as a state before it goes, and said (eighty-seventh
+        // round: a version staged and then put back on disk was in no state).
         None => {
+          let kept = workspace::keep_staged(&mut store, &ws, AUTHOR)?;
           let _ = std::fs::remove_file(ws.root.join(".nv").join("git-staged"));
-          println!("nothing to commit");
+          match kept {
+            Some(kept) => println!(
+              "nothing to commit; what `nv git` had staged is let go, and kept as {} (not published): `nv checkout {} {} <new-dir>` writes it out",
+              hex(&kept),
+              ws.store.display(),
+              hex(&kept)
+            ),
+            None => println!("nothing to commit"),
+          }
         }
       }
     }

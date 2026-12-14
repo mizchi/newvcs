@@ -677,6 +677,19 @@ impl Workspace {
       text.push_str(&format!("prefix {}\n", hex(p)));
     }
     std::fs::create_dir_all(self.root.join(META)).map_err(|e| e.to_string())?;
+    // After the workspace's file: the commit the log names last, noted once the workspace stands
+    // on it. Moved away from after, the note stays.
+    let note_done = |base: &Option<Id>| -> Result<()> {
+      let Some(base) = base else { return Ok(()) };
+      let done = self.root.join(META).join(COMMIT_DONE);
+      if std::fs::read_to_string(&done).is_ok_and(|noted| noted.trim() == hex(base)) {
+        return Ok(());
+      }
+      match last_operation(&self.root) {
+        Some((what, id)) if what == "commit" && id == hex(base) => crate::write_whole(&done, format!("{}\n", hex(base))),
+        _ => Ok(()),
+      }
+    };
     if durable {
       // And a copy, for the machine that goes down with the file renamed into place and its bytes
       // not on the disk (APFS, and POSIX, promise nothing of the order): the workspace as it was
@@ -686,7 +699,8 @@ impl Workspace {
       // workspace's file empty was older than a push the server took (`formal/crash`, at four
       // objects and two edits).
       crate::write_synced(&self.root.join(META).join(KEPT_WORKSPACE), &text)?;
-      crate::write_durable(&self.root.join(META).join("workspace"), &text)
+      crate::write_durable(&self.root.join(META).join("workspace"), &text)?;
+      note_done(&self.base)
     } else {
       // A workspace that has not committed, pushed or synced yet has its copy all the same: where
       // it was made.
@@ -694,7 +708,8 @@ impl Workspace {
       if !kept.exists() {
         crate::write_synced(&kept, &text)?;
       }
-      crate::write_whole(&self.root.join(META).join("workspace"), text)
+      crate::write_whole(&self.root.join(META).join("workspace"), text)?;
+      note_done(&self.base)
     }
   }
 
@@ -5830,6 +5845,12 @@ fn commit_made(store: &mut Store, ws: &mut Workspace, author: &str, rest: Vec<u8
   Ok(Some(id))
 }
 
+/// The last commit the workspace stood on, noted as its file is written: a commit the log names
+/// that the workspace stood on and moved away from after (`nv git reset`, `nv git switch`) is not
+/// a commit killed before the workspace moved onto it (eighty-seventh round: it was finished, and
+/// HEAD was the commit again, unsaid, and the next push published what was reset away).
+const COMMIT_DONE: &str = "commit-done";
+
 /// Names a file system that does not tell case or composed characters apart takes for one are
 /// not committed side by side: the server refuses a commit that has both, and such a tree cannot
 /// be checked out on macOS or Windows (twenty-third round: committed, the commit was refused by
@@ -6488,6 +6509,14 @@ pub fn outside_view(ws: &Workspace) -> Vec<String> {
 /// and each reads the workspace's state, changes it and writes it back.
 pub fn lock(root: &Path) -> Result<std::fs::File> {
   let path = root.join(META).join("lock");
+  // A lock file is made only in a `.nv` of nv's: one of the writer's own with a file `workspace`
+  // in it is not written in (eighty-seventh round: a refused adoption left `.nv/lock` there).
+  if std::fs::symlink_metadata(&path).is_err() {
+    let nvs = |name: &str| std::fs::read(root.join(META).join(name)).is_ok_and(|text| text.starts_with(b"store "));
+    if root.join(META).join("workspace").exists() && !nvs("workspace") && !nvs(KEPT_WORKSPACE) {
+      return Err(format!("{} is not a workspace of nv's: its `.nv/workspace` is not one nv wrote", root.display()));
+    }
+  }
   let file = std::fs::File::options().create(true).append(true).open(&path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
   crate::limits::lock(&file, &format!("the workspace {}", root.display()))?;
   if let Ok(meta) = file.metadata() {
@@ -7720,11 +7749,34 @@ fn restore_noted_as(
     placing(&ws.root, "restore-placing")?;
     if !resuming && git_was.is_some() {
       let moved_to = crate::colocated::where_git_is(&ws.root).filter(|now| Some(now) != git_was.as_ref()).and_then(|(_, oid)| oid);
-      let staged = if crate::colocated::gits_index_stamp(&ws.root) != index_was {
+      let index_moved = crate::colocated::gits_index_stamp(&ws.root) != index_was;
+      let staged = if index_moved {
         crate::colocated::staged_entries_in_git(store, &ws.root, std::slice::from_ref(&path))?.pop().and_then(|(_, entry)| entry)
       } else {
         None
       };
+      // Git stopped tracking it since the restore looked (`git rm`, `git rm --cached`): whether Git
+      // left it on disk or took it away, it is Git's now, and the restore does not write it
+      // (eighty-seventh round: written back, a file Git removed came back, and the next commit
+      // took Git's removal back). The state restored to still has it.
+      if index_moved && staged.is_none() && index.get(&path).is_some() {
+        if let Some(entry) = entry {
+          placed.add(path.clone(), Indexed { entry, size: 0, mtime: 0, ctime: 0 });
+        } else {
+          index.remove(&path);
+        }
+        // Or Git is merging it, with conflicts (a merge, a squash, a cherry-pick stopped): no
+        // entry to keep either, and the file is Git's merge.
+        let why = if crate::colocated::unmerged_in_git(&ws.root, &path)? {
+          "Git is merging it, with conflicts, since the restore looked"
+        } else {
+          "Git stopped tracking it while the restore ran"
+        };
+        unwritten.push(format!("{} ({why}: it is left as Git left it)", String::from_utf8_lossy(&path)));
+        left_as_was.push(path.clone());
+        ways.forget();
+        continue;
+      }
       if moved_to.is_some() || staged.is_some() {
         git_before.insert(path.clone(), (moved_to, staged));
       }
@@ -9457,6 +9509,9 @@ fn commit_killed_finished(store: &mut Store, ws: &mut Workspace) -> Result<()> {
   if Some(made) == ws.base || !store.contains(&made) || crate::colocated::shared(&ws.root) {
     return Ok(());
   }
+  if std::fs::read_to_string(ws.root.join(META).join(COMMIT_DONE)).is_ok_and(|done| done.trim() == hex(&made)) {
+    return Ok(());
+  }
   let commit = Commit::load(store, &made)?;
   if commit.parents != ws.base.into_iter().collect::<Vec<_>>() {
     return Ok(());
@@ -9476,6 +9531,41 @@ fn commit_killed_finished(store: &mut Store, ws: &mut Workspace) -> Result<()> {
   }
   (ws.base, ws.head) = (Some(made), Some(made));
   ws.save()
+}
+
+/// What `nv git` staged that neither the files nor the head have, kept as a state of its own and
+/// logged, before the staging is let go: none where there is nothing such.
+pub fn keep_staged(store: &mut Store, ws: &Workspace, author: &str) -> Result<Option<Id>> {
+  let paths = staged_paths(&ws.root);
+  if paths.is_empty() {
+    return Ok(None);
+  }
+  let head = match ws.head {
+    Some(head) => root_of(store, &head)?,
+    None => None,
+  };
+  let mut only = false;
+  for (path, entry) in staged_entries(&ws.root, &paths) {
+    let Some(entry) = entry.filter(|e| !e.is_dir()) else { continue };
+    let in_head = head.map_or(Ok(None), |at| crate::manifest::lookup(store, at, &path))?;
+    let on_disk = content_at(&ws.root, &path).ok().flatten().map(|(mode, bytes)| (mode, crate::store::object_id(Kind::Blob, &bytes)));
+    if in_head != Some(entry) && on_disk != Some((entry.mode, entry.id)) {
+      only = true;
+    }
+  }
+  if !only {
+    return Ok(None);
+  }
+  let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+  let rest = format!(
+    "author {author} {now} +0000\ncommitter {author} {now} +0000\n\nwhat was staged, let go by a commit that found nothing to commit\n"
+  );
+  let kept =
+    Commit { parents: ws.head.into_iter().collect(), rest: rest.into_bytes(), changes: staged_entries(&ws.root, &paths) }.store(store)?;
+  root_of(store, &kept)?;
+  store.flush()?;
+  ws.log("unstaged", &kept)?;
+  Ok(Some(kept))
 }
 
 /// What `nv git` staged against the commit the workspace was on, gone with a commit that took it in.

@@ -25,7 +25,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { type Commit, decode, encode, folded, hex, MAX_PATH, MODE_LINK, movedOnto, nameText, pathOk, refBeside, unsigned } from "./commit.ts";
 import { eachEntry, MAX_FILES, MODE_DIR, MODE_GITLINK } from "./tree.ts";
-import { LIVE, refoldLive, spellChange, spellSets, type Sql, unspell } from "./live.ts";
+import { foldChanged, LIVE, refoldLive, spellChange, spellSets, type Sql, unspell } from "./live.ts";
 import { TAKEN_BACK } from "./body.ts";
 import { RPC_MAX, unframed } from "./steps.ts";
 import { objectId } from "./hash.ts";
@@ -319,6 +319,8 @@ export class Repo extends DurableObject<Env> {
     `);
     // The spellings of a ref kept under an older fold than this build's are folded again.
     refoldLive(this.ctx.storage.sql as unknown as Sql);
+    // And the paths each ref changed, by their folded spelling.
+    foldChanged(this.ctx.storage.sql as unknown as Sql);
   }
 
   /// What the bearer of a key may do here: the key is known by its hash, never kept itself.
@@ -530,15 +532,52 @@ export class Repo extends DurableObject<Env> {
   }
 
   /// The paths of `mine` that changed after position `since`, or that a
-  /// change after it sits above or below.
-  private clashes(ref: string, mine: string[], since: number): string[] {
+  /// change after it sits above or below. Of those it sets (`sets`), also one that a change after
+  /// it has under another spelling, of the path or of a directory on its way: to a file system that
+  /// folds case, the same file or directory, which the commit's parent had as the ref changed it
+  /// (eighty-seventh round: checked only on the tip, `readme` beside its parent's `README` landed
+  /// where the ref had removed `README` since). A removal under another spelling is no clash: it is
+  /// of a path the commit's parent did not have, refused as such when it lands.
+  private clashes(ref: string, mine: string[], since: number, sets: Set<string>): string[] {
     const sql = this.ctx.storage.sql;
     const moved = (path: string) => sql.exec("SELECT 1 FROM changed WHERE ref = ? AND path = ? AND seq > ?", ref, path, since).toArray().length > 0;
     const dirMoved = Repo.above(this.movedSince(ref, since));
+    // Directories asked of already, with nothing under another spelling: those above them too.
+    const asked = new Set<string>();
+    // One statement for the path, any spelling, and the directories on its way not asked of yet,
+    // under another spelling: `changed_folded` has a row for every directory on the way of a path
+    // changed, so a change below the path is one of its rows too.
+    const folds = (path: string) => {
+      const dirs: string[] = [];
+      for (let i = path.lastIndexOf("/"); i > 0; i = path.lastIndexOf("/", i - 1)) {
+        const dir = path.slice(0, i);
+        if (asked.has(dir)) break;
+        dirs.push(dir);
+      }
+      for (let from = 0; from === 0 || from < dirs.length; from += (PARAMS_MAX - 3) >> 1) {
+        const part = dirs.slice(from, from + ((PARAMS_MAX - 3) >> 1));
+        const twins = part.map((_, i) => ` OR (folded = ?${2 * i + 4} AND path != ?${2 * i + 5})`).join("");
+        const found = sql
+          .exec(
+            `SELECT 1 FROM changed_folded WHERE ref = ?1 AND seq > ?2 AND (${from === 0 ? "folded = ?3" : "0"}${twins}) LIMIT 1`,
+            ref,
+            since,
+            folded(path),
+            ...part.flatMap((dir) => [folded(dir), dir]),
+          )
+          .toArray().length > 0;
+        if (found) return true;
+        for (const dir of part) asked.add(dir);
+      }
+      return false;
+    };
     return mine.filter((path) => {
-      if (moved(path)) return true;
+      if (sets.has(path)) {
+        if (folds(path)) return true;
+      } else if (moved(path)) return true;
       // A file where this push has a directory...
       if (dirMoved(path)) return true;
+      if (sets.has(path)) return false;
       // ...or anything inside a directory where this push has a file. `0` is the character after `/`.
       return sql.exec("SELECT 1 FROM changed WHERE ref = ? AND path > ? AND path < ? AND seq > ? LIMIT 1", ref, path + "/", path + "0", since).toArray().length > 0;
     });
@@ -673,6 +712,7 @@ export class Repo extends DurableObject<Env> {
       }
     }
     const paths = [...pathSet];
+    const setPaths = new Set(changesOf.slice(from).flatMap((changes) => changes.flatMap((c) => (c.entry ? [decoder.decode(c.path)] : []))));
     const sent = idOf(chain[chain.length - 1]!);
     return this.ctx.storage.transactionSync(() => {
       this.hold(asker, "write");
@@ -800,7 +840,7 @@ export class Repo extends DurableObject<Env> {
         base = known.seq;
       }
       const behind = at.seq - base;
-      const clash = this.clashes(ref, paths, base);
+      const clash = this.clashes(ref, paths, base, setPaths);
       if (clash.length > 0) {
         // Kept aside once, however often it is sent, and the newest of those kept.
         this.dropAside(ref, sent);
@@ -939,6 +979,18 @@ export class Repo extends DurableObject<Env> {
           ref,
           seq,
           ...part,
+        );
+      }
+      // And by how a file system that folds case spells them, with each directory on their way.
+      const onTheWay = [...new Set(paths.flatMap((path) => path.split("/").map((_, n, parts) => parts.slice(0, n + 1).join("/"))))];
+      const twice = Math.floor((PARAMS_MAX - 2) / 2);
+      for (let from = 0; from < onTheWay.length; from += twice) {
+        const part = onTheWay.slice(from, from + twice);
+        sql.exec(
+          `INSERT INTO changed_folded (ref, folded, path, seq) VALUES ${part.map((_, i) => `(?1, ?${2 * i + 3}, ?${2 * i + 4}, ?2)`).join(", ")} ON CONFLICT (ref, folded, path) DO UPDATE SET seq = excluded.seq`,
+          ref,
+          seq,
+          ...part.flatMap((path) => [folded(path), path]),
         );
       }
       const per = Math.floor((PARAMS_MAX - 2) / 3);
@@ -1261,7 +1313,7 @@ export class Repo extends DurableObject<Env> {
       return setWhole(path) ? undefined : null;
     };
     const paths = [...new Set(commits.flatMap((c) => c.changes.map((x) => decoder.decode(x.path))))];
-    const clash = this.clashes(ref, paths, base);
+    const clash = this.clashes(ref, paths, base, new Set(commits.flatMap((c) => c.changes.flatMap((x) => (x.entry ? [decoder.decode(x.path)] : [])))));
     const stated = new Map(attested.union.map((u) => [u.path, u.base]));
     const statedAttributes = new Map(attested.attributes.map((a) => [a.path, a.entry]));
     if (stated.size !== attested.union.length || statedAttributes.size !== attested.attributes.length) return { why: "a path stated twice" };

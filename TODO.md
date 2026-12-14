@@ -1,5 +1,17 @@
 # TODO
 
+## From the eighty-seventh round
+
+- A server keeping a repository from before this round fills `changed_folded` from `changed`
+  once, when it first opens it: one row for each path and each directory on its way. Not
+  measured on a large repository; a ref of 100,000 paths should be timed before it is deployed.
+- A path set under another spelling of one the ref changed since the commit's parent is a
+  conflict even where the ref added and removed that spelling after the parent, which the parent
+  never had: a sync then has nothing to merge, and the push after it lands. Telling the two apart
+  would need the ref's history of the path, not only when it last changed.
+- `nv git reset --hard` over a directory holding a file that was never tracked, where the commit
+  has a file: what Git does there has not been compared.
+
 ## From the eighty-sixth round
 
 - A checkout reports success into a directory whose path with the tree's longest is over the

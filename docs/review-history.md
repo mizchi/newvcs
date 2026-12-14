@@ -8430,3 +8430,68 @@ commands, 13,310 pushes, 1,819 kills. Snapshots: 2,591 seeds, 926,982 commands, 
   were added. Written down beside the eighty-third round's finding, not fixed.
 
 Work was lost beside Git and in the snapshots, and the eighty-sixth round is not counted as clean.
+
+## The eighty-seventh round
+
+Four reviewers on 75acad9, in the safe range, as in the eighty-sixth. Beside Git: 537 seeds,
+21,480 steps, about 9,500 nv and 7,000 Git commands, 499 kills, 955 undos, 150 adoptions
+killed. Many writers: 127 seeds, 381 writer runs, 65,327 commands, 8,767 pushes, 5,151 syncs,
+938 kills. Snapshots: about 2,980 seeds, 1.36 million commands, 44,500 kills, 70,400
+restores, 2,540 forks. The server: about 8,300 requests, about 4,500 of them pushes made up at
+random.
+
+- **Beside Git**, against real Git in a twin directory:
+  - **Work lost.** `nv adopt <dir> --undo` asked Git which commits it knew by nv's map of Git
+    ids, which every workspace on the store writes: a commit made with `nv git commit` in a
+    workspace moved or copied elsewhere had a Git id in the map, and the undo took it for one
+    Git had. It asks Git itself now
+    (`taking_nv_out_finds_what_a_moved_workspace_committed_through_nv_git`).
+  - **Work lost.** A file Git stopped tracking while a restore or a sync wrote (`git rm
+    --cached`, `git rm -f`) was written over, or put back, as nv last knew it. A file whose
+    entry in Git's index went while nv wrote is left as Git left it, and the restore says so
+    (`a_file_git_stops_tracking_while_a_restore_writes_stays_on_disk`,
+    `beside_git_a_file_git_stops_tracking_during_a_sync_stays_as_git_left_it`). That includes a
+    file a squash merge left with conflicts in the window: it was written over and kept as a
+    save before; it is now left as Git's merge, and said to be that
+    (`beside_git_a_squash_merge_stopped_in_a_restores_window_keeps_its_conflicts`).
+  - An adoption cut short and then finished after the watcher had run took the watcher's files
+    for a `.nv` of the user's; and a `.nv` of the user's holding a file named `workspace` was
+    taken for nv's. Only nv's own names, and a workspace file nv wrote, are taken for nv's
+    (`an_adoption_cut_short_is_finished_after_the_watcher_ran`).
+  - The undo hashed a file as its bytes where Git cleans it first (a clean filter), and took an
+    empty file for one Git did not have (`taking_nv_out_asks_git_as_git_keeps_files`).
+- **Snapshots, restores and kills**:
+  - **Work lost.** A commit `nv git reset` had taken away came back: a later command finished
+    the commit as if it had been killed, from the note the commit left. The note now says when
+    the commit was finished (`a_commit_reset_away_does_not_come_back`).
+  - `nv commit` that found nothing to commit let go of what `nv git add` had staged, files in
+    no commit and not on disk. They are kept as a state first, and the command names it
+    (`nothing_to_commit_keeps_what_was_only_staged`).
+  - `nv git reset --hard` to a commit with a file where a directory held a file of HEAD's that
+    the index had let go of wrote part of the commit and stopped. Git removes that file: so
+    does nv, once it has kept it as a state beside the commit
+    (`a_hard_reset_over_a_directory_of_a_file_let_go_keeps_it_and_finishes`, case 190).
+  - `nv git commit --amend` that would leave the commit changing nothing against its parent
+    made that commit; Git refuses it, and so does nv, in Git's words
+    (`an_amend_that_would_make_the_commit_empty_is_refused_as_git_refuses_it`, case 190).
+- **Many writers**, against a model of the ref:
+  - A push to begin a ref, cut short, after which another writer began the ref from elsewhere:
+    push and sync refused and named `nv remote`, which was refused while the push was not
+    heard back from, and the push never sent it again. Only a new clone got out. The sending,
+    which the ref's history does not hold, is withdrawn there, and never lands
+    (`a_push_to_begin_a_ref_begun_meanwhile_from_elsewhere_lets_the_workspace_go_back`).
+  - A push that landed unheard, its commit then taken back with `reset --hard`: the sync that
+    brought the commit back from the ref left the push not heard back from until a second sync
+    (`a_sync_that_brings_back_a_push_taken_back_hears_it_landed`).
+- **The server, given its address and nothing else**: a commit beside a spelling its parent
+  had (`readme` where the parent has `README`) was checked only on the tip it was put on, and
+  landed where the ref had removed `README` since. What a ref changed is kept by its folded
+  spelling too, and a path set under another spelling of one the ref changed since the
+  commit's parent is a conflict, for the sync to merge (`a commit beside a spelling its parent
+  has is refused, wherever the tip has gone since`, in `server/test/repo.test.ts`). The second
+  of two writers adding `README` and `readme` is now told of a conflict on `readme`, and its
+  sync names the clash, where the push was refused as a twin of `README` before
+  (`two_writers_add_names_that_differ_only_in_case`).
+
+Work was lost beside Git and in the snapshots, and the eighty-seventh round is not counted as
+clean.

@@ -827,9 +827,28 @@ fn find_place(store: &mut Store, ws: &mut Workspace, url: &str, name: &str) -> R
     }
     batch = IDS_MAX;
   }
+  // Nor is a push of its own not heard back from, which would have put the workspace's commits on it.
+  let withdrawn_said = unheard_withdrawn(ws, url, name)?;
   Err(format!(
-    "the ref's history does not reach any commit of this workspace: `{name}` was started from other commits than this workspace has (a first commit made again, or another repository). Nothing was touched.\nTo take the ref as it is, in a new workspace: nv clone {url} {name} <new-dir>. What this workspace has that the ref does not is then yours to bring over, as files."
+    "the ref's history does not reach any commit of this workspace: `{name}` was started from other commits than this workspace has (a first commit made again, or another repository). Nothing was touched.{withdrawn_said}\nTo take the ref as it is, in a new workspace: nv clone {url} {name} <new-dir>. What this workspace has that the ref does not is then yours to bring over, as files."
   ))
+}
+
+/// A push of this workspace's not heard back from, found not to be on the ref, withdrawn so that
+/// it never lands, and heard back from: the workspace is free to follow another ref, which a
+/// refusal of this one sends it to (eighty-seventh round: a push to begin the ref, cut short, and
+/// the ref begun by another writer meanwhile from elsewhere; push and sync refused and named
+/// `nv remote`, which was refused while the push was not heard back from, and the push never
+/// sent it again). What is said of it, to go with the refusal.
+fn unheard_withdrawn(ws: &Workspace, url: &str, name: &str) -> Result<&'static str> {
+  if let Some((_, last)) = workspace::unheard_push(ws)
+    && let Some(sending) = workspace::unheard_sending(ws)
+    && withdrawn(url, name, &last, &sending)?
+  {
+    let _ = std::fs::remove_file(workspace::unheard(ws));
+    return Ok("\nThe last push from here, not heard back from, did not land: it is withdrawn, and never lands.");
+  }
+  Ok("")
 }
 
 /// Before the workspace goes back to the ref as it last saw it: which of its own commits the ref
@@ -949,8 +968,11 @@ fn not_from_another_ref(store: &mut Store, ws: &Workspace, at: &Id, url: &str, n
       named.push(format!("and {} more", fetched.len() - 5));
     }
     let dir = ws.root.display();
+    // A push of this workspace's not heard back from is not on the ref, which stands below what
+    // the workspace has from elsewhere.
+    let withdrawn_said = unheard_withdrawn(ws, url, name)?;
     return Err(format!(
-      "this workspace stands on {} of `{other}` that `{name}` does not have: {}. They came from `{other}`, and were not made here: a sync would take them for this workspace's own, and a push would carry them to `{name}` as such. Nothing was touched.\nTo go on with them where they are: nv remote {dir} {other_url} {other}\nTo work on `{name}`, a workspace of it: nv clone {url} {name} <new-dir>, and what is yours brought over to it as files.",
+      "this workspace stands on {} of `{other}` that `{name}` does not have: {}. They came from `{other}`, and were not made here: a sync would take them for this workspace's own, and a push would carry them to `{name}` as such. Nothing was touched.{withdrawn_said}\nTo go on with them where they are: nv remote {dir} {other_url} {other}\nTo work on `{name}`, a workspace of it: nv clone {url} {name} <new-dir>, and what is yours brought over to it as files.",
       if fetched.len() == 1 { "a commit".to_string() } else { format!("{} commits", fetched.len()) },
       named.join(", ")
     ));
@@ -2510,6 +2532,16 @@ pub fn sync(store: &mut Store, ws: &mut Workspace, author: &str) -> Result<Synce
   if ws.base.is_some() {
     let _ = std::fs::remove_file(workspace::cloning(&ws.root));
   }
+  // Caught up, on a line of the ref's that holds what a push not heard back from sent: it landed,
+  // and this sync brought it here (eighty-seventh round: taken back with a reset before the sync,
+  // the commit came back as the ref's, and the push stayed not heard back from until another sync).
+  if synced.conflicts.is_empty()
+    && let Some((_, last)) = workspace::unheard_push(ws)
+    && on_line_of(store, ws.pushed, last)?
+  {
+    workspace::Standing::found_push_landed(ws)?;
+    let _ = std::fs::remove_file(workspace::unheard(ws));
+  }
   // Caught up: what a push landed apart from the workspace is in it now.
   if synced.conflicts.is_empty()
     && let Some(landed) = workspace::landed_apart_commit(ws)
@@ -2518,6 +2550,20 @@ pub fn sync(store: &mut Store, ws: &mut Workspace, author: &str) -> Result<Synce
     let _ = std::fs::remove_file(workspace::landed_apart(ws));
   }
   Ok(synced.after(finished))
+}
+
+/// Whether `wanted` is `from` or a first parent below it, looked for no further than 10,000
+/// commits down, and taken as not there beyond.
+fn on_line_of(store: &mut Store, from: Option<Id>, wanted: Id) -> Result<bool> {
+  let mut at = from;
+  for _ in 0..10_000 {
+    let Some(id) = at else { break };
+    if id == wanted {
+      return Ok(true);
+    }
+    at = Commit::parents_of(store, &id)?.first().copied();
+  }
+  Ok(false)
 }
 
 /// How a sync that failed once it had begun to write says so.
@@ -5614,6 +5660,9 @@ fn arrive_from(
   };
   // The paths it brings, for the index once it is done, where it finishes one cut short.
   let brought: Vec<Vec<u8>> = if resuming { paths.iter().map(|(path, _)| path.clone()).collect() } else { Vec::new() };
+  // Git's index as the sync begins: changed while it writes, a file Git stopped tracking since is
+  // Git's (eighty-seventh round).
+  let gits_index_was = if crate::colocated::shared(&ws.root) { crate::colocated::gits_index_stamp(&ws.root) } else { None };
   for (path, new) in workspace::removals_first(paths) {
     if !in_view(&ws.prefixes, &path, false) {
       continue;
@@ -6055,6 +6104,36 @@ fn arrive_from(
       None => {}
     }
     if new == on_disk {
+      continue;
+    }
+    // Git stopped tracking it while the sync wrote (`git rm`, `git rm --cached`): whether Git left
+    // it on disk or took it away, it is Git's, and the sync does not write it. What is there now
+    // is the workspace's, on top of what arrives (eighty-seventh round: written, a file Git
+    // removed came back; put back as Git's commit has it, one Git left was removed).
+    if gits_index_was.is_some()
+      && on_disk.is_some_and(|e| !e.is_dir())
+      && crate::colocated::gits_index_stamp(&ws.root) != gits_index_was
+      && crate::colocated::staged_entries_in_git(store, &ws.root, std::slice::from_ref(&path))?
+        .pop()
+        .is_some_and(|(_, entry)| entry.is_none())
+    {
+      let ours = match workspace::content_at(&ws.root, &path) {
+        Ok(Some((mode, bytes))) => Some(Entry { mode, id: store.put(Kind::Blob, &bytes, on_disk.map(|e| e.id))? }),
+        Ok(None) => None,
+        Err(_) => {
+          return Err(format!(
+            "{} was changed while the sync wrote, and cannot be read: nothing more is written until it can be, and then `nv sync` finishes this one",
+            name(&path)
+          ));
+        }
+      };
+      match new {
+        Some(new) if !new.is_dir() => index.insert(path.clone(), crate::index::Indexed { entry: new, size: 0, mtime: 0, ctime: 0 }),
+        _ => index.remove(&path),
+      }
+      if ours != new {
+        pending.push((path.clone(), ours));
+      }
       continue;
     }
     let held =

@@ -213,6 +213,33 @@ test("a push of one file to a ref with nothing set whole asks only what it needs
   assert.ok(behind.total <= 23, `${behind.total} statements:\n${say(behind)}`);
 });
 
+// Eighty-seventh round: a commit whose parent has `README` and that adds `readme` is no tree a
+// file system that folds case can hold, and was checked only on the tip it was put on. Where the
+// ref had removed `README` since, it landed rebased. The same for a directory. The commit is
+// checked against what changed since its parent too: a spelling of one of those is the same
+// file there, and the push is refused as one that touched it, for its sync to merge.
+test("a commit beside a spelling its parent has is refused, wherever the tip has gone since", () => {
+  for (const [held, twin] of [["README", "readme"], ["D/f", "d/f"], ["D/f", "d/g"], ["D", "d/g"]] as const) {
+    const r = repo();
+    const id = new Uint8Array(32).fill(5);
+    const placed = { id, pack: new Uint8Array(32).fill(205), at: 0, length: 10 };
+    const c0 = encode({ parents: [], rest: said("c0"), changes: [{ path: text(held), entry: { mode: 0o100644, id } }, { path: text("x"), entry: { mode: 0o100644, id } }] });
+    assert.equal(r.push("main", [c0], null, [placed]).status, "updated");
+    // On the tip: refused as it always was.
+    const onTip = encode({ parents: [idOf(c0)], rest: said("twin"), changes: [{ path: text(twin), entry: { mode: 0o100644, id } }] });
+    assert.throws(() => r.push("main", [onTip], null, []), /macOS and Windows take for/, `${held} ${twin} on the tip`);
+    // The ref removes what the parent had; the twin, on that parent, is not put on the new tip.
+    const gone = encode({ parents: [idOf(c0)], rest: said("gone"), changes: [{ path: text(held), entry: null }] });
+    assert.equal(r.push("main", [gone], null, []).status, "updated");
+    const behind = encode({ parents: [idOf(c0)], rest: said("twin behind"), changes: [{ path: text(twin), entry: { mode: 0o100644, id } }] });
+    const result = r.push("main", [behind], null, []);
+    assert.equal(result.status, "conflict", `${held} ${twin}: ${JSON.stringify(result)}`);
+    // A path that touches nothing the ref changed since lands as before.
+    const other = encode({ parents: [idOf(c0)], rest: said("other"), changes: [{ path: text("x"), entry: { mode: 0o100755, id } }] });
+    assert.equal(r.push("main", [other], null, []).status, "rebased", `${held} ${twin}`);
+  }
+});
+
 // Thirty-first round: one push of 2,000 paths 500 directories deep held the server for 98 s,
 // every other request waiting: each directory of each path was folded again from the root and
 // asked of SQLite again, though the paths shared them all. And one push of 50,000 paths that name
