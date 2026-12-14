@@ -448,6 +448,41 @@ fn a_stop_killed_once_the_watcher_is_gone_leaves_it_expected() {
   ok(&w, "$NV watch . --stop >/dev/null");
 }
 
+/// Eighty-sixth round: a file staged where the last commit has a directory, committed by `nv git
+/// commit`, left nv's index with the file and the files of the directory both. No look found the
+/// files of the directory, as they were taken for known and unchanged; `nv commit` published a
+/// tree without them, and `status` and `since` said nothing differed.
+#[test]
+fn a_file_committed_where_a_directory_was_takes_the_directory_out_of_the_index() {
+  let dir = fresh("staged-file-over-dir");
+  ok(
+    &dir,
+    "mkdir w && cd w && $NV git init -q -b main . && echo e > e && echo D > d && $NV commit . c1 >/dev/null && rm d && mkdir d && echo x > d/x && $NV commit . c2 >/dev/null && c2=$($NV git rev-parse HEAD) && $NV git reset -q --soft HEAD~1 && $NV git reset -q && $NV git reset -q --soft $c2 && echo X2 > d/x && $NV snapshot . >/dev/null && $NV restore . base >/dev/null && $NV git commit -qm g",
+  );
+  let w = dir.join("w");
+  let status = ok(&w, "$NV status . 2>&1");
+  assert!(status.contains("A d/x"), "{status}");
+  ok(&w, "$NV commit . published >/dev/null");
+  assert_eq!(ok(&w, "$NV git ls-tree -r --name-only HEAD | tr '\\n' ' '"), "d/x e");
+}
+
+/// Eighty-sixth round: `nv commit` killed once its commit was logged, with a file staged under a
+/// directory that had since been made a file. The next command finished the commit and kept the
+/// staging, against the commit before: `nv git status` had the staged file added, and `nv git
+/// commit --amend` published it, and took out the file on disk.
+#[test]
+fn a_killed_commit_finished_spends_what_was_staged() {
+  let dir = fresh("killed-commit-staging");
+  ok(
+    &dir,
+    "mkdir w && cd w && $NV git init -q -b main . && echo e > e && mkdir -p d/e && echo z > d/e/z && $NV commit . c1 >/dev/null && echo z2 > d/e/z && $NV git add -A && rm -r d && echo D > d && (NV_DIE_AT=commit-logged $NV commit . c2 >/dev/null 2>&1; true) && $NV snapshot . >/dev/null",
+  );
+  let w = dir.join("w");
+  assert_eq!(ok(&w, "$NV git status --short"), "");
+  ok(&w, "$NV git commit -q --amend --no-edit");
+  assert_eq!(ok(&w, "$NV git ls-tree -r --name-only HEAD | tr '\\n' ' '"), "d e");
+}
+
 /// Thirty-first round: a fork made right after a write in a watched workspace, before the
 /// watcher reported it, was a copy whose reported writes lacked it. In the fork, `commit
 /// --recorded` said there was nothing to commit and `restore --recorded` wrote nothing and left

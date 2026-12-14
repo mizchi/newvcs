@@ -8382,3 +8382,51 @@ commands and 29,900 kills. The server: about 35,000 requests.
     as named twice (`test/hostile.ts`).
 
 Work was lost by the undo beside Git, and the eighty-fifth round is not counted as clean.
+
+## The eighty-sixth round
+
+Four reviewers on 7d89afc, in the safe range, as in the eighty-fifth. Beside Git: 94 seeds,
+about 1,750 nv and 900 Git commands, 85 kills, 230 undos. Many writers: 213 seeds, 101,435
+commands, 13,310 pushes, 1,819 kills. Snapshots: 2,591 seeds, 926,982 commands, 49,100 kills,
+84,485 restores, 2,556 forks. The server: about 7,000 requests.
+
+- **Beside Git**, against real Git in a twin directory:
+  - **Work lost.** `nv adopt <dir> --undo` still took the store from under a workspace the
+    store's list missed: a fork of a workspace made on it, one moved with `mv`, one copied with
+    `cp -a`. A fork is noted in the store now, and the undo asks about every commit in the store
+    that Git has no id for and this workspace did not record, whoever made it; the refusal says
+    another workspace made it, and `--drop` takes it with the store
+    (`taking_nv_out_finds_what_a_forked_moved_or_copied_workspace_made`). The snapshots reviewer
+    found the same with a fork of a checkout.
+  - Adopt took a `.nv` that was a store of the user's, and a workspace of nv's own that Git was
+    put beside, for what an adoption had left; the undo then removed it. Adopt refuses both
+    (`adopt_takes_only_what_an_adoption_of_its_own_left`).
+  - A refused undo appended to the store and wrote files in the directory; it writes nothing.
+- **Many writers**, against a model of the ref: a push to begin a ref, not heard back from, was
+  sent again after the push had found the ref not there; another writer began the ref
+  meanwhile, and the sending landed on that writer's commit. The push said it had been sent
+  again and not settled, nothing more sent, and the next counted it among the commits it pushed.
+  It is noted as landed apart now, and the push catches up and goes on
+  (`a_push_to_begin_a_ref_that_lands_on_anothers_beginning_is_settled`, in
+  `tests/lying_server.rs`, whose proxy has the other writer push between the two requests).
+  `nv git push origin feat` from the branch `main` pushed main's commits to `feat`, where Git
+  has no branch `feat` to push; it is refused (`a_git_push_naming_the_ref_from_another_branch_is_refused`).
+- **Snapshots, restores and kills**:
+  - **Work lost.** A file staged where the last commit had a directory, committed by `nv git
+    commit`, left nv's index with the file and the directory's files both. No walk looked into
+    the directory, its files being known and unchanged to the index; `nv commit` published a
+    tree without them, and `status` and `since` said nothing differed. A file set in the index
+    takes what was below it now, and one below takes a file above
+    (`a_file_committed_where_a_directory_was_takes_the_directory_out_of_the_index`).
+  - **Work lost.** `nv commit` killed once its commit was logged was finished by the next
+    command with `nv git add`'s staging kept against the commit before: `nv git commit --amend`
+    put back a staged file the commit had replaced, and took out the file on disk. The staging
+    is spent in the step that makes the commit the workspace's, and when a killed one is
+    finished (`a_killed_commit_finished_spends_what_was_staged`).
+  - A checkout into a directory whose path is 3,526 bytes, of a tree with an 805-byte path,
+    reported success and left a workspace no command could list; see "Not done".
+- **The server, given its address and nothing else**: starting a ref on an older commit takes
+  back, one by one, every path added since, though the commit never had it: 7.15 s after 40,000
+  were added. Written down beside the eighty-third round's finding, not fixed.
+
+Work was lost beside Git and in the snapshots, and the eighty-sixth round is not counted as clean.

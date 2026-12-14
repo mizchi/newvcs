@@ -3245,9 +3245,15 @@ fn toward_the_ref(args: &[String]) -> std::result::Result<Option<Vec<String>>, S
   let named: Vec<&str> = plain.iter().copied().filter(|o| !rebase(o) && !o.starts_with('-')).collect();
   let flags: Vec<&str> = plain.iter().copied().filter(|o| o.starts_with('-') && !rebase(o)).collect();
   // Where the work goes: `origin`, and the ref's own name or `HEAD`, or nothing.
+  // A name alone is a branch here, as Git takes it: the ref's own name is the work pushed only from
+  // the branch of that name (eighty-sixth round: from `main`, `git push origin feat` pushed main's
+  // commits to feat, where Git refuses, having no branch feat to push).
+  let on =
+    std::fs::read_to_string(root.join(".nv").join("git-head")).ok().and_then(|head| head.trim().strip_prefix("ref: ").map(str::to_string));
+  let from_its_branch = verb != "push" || on.as_ref().is_none_or(|on| on == ref_name);
   let toward = match named[..] {
     [] | ["origin"] => true,
-    ["origin", name] => name == ref_name || name == "HEAD" || name == format!("HEAD:{ref_name}"),
+    ["origin", name] => (name == ref_name && from_its_branch) || name == "HEAD" || name == format!("HEAD:{ref_name}"),
     _ => false,
   };
   let instead = format!(

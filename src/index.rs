@@ -305,6 +305,27 @@ impl Index {
     self.overlay.insert(path, Some(indexed));
   }
 
+  /// `insert`, where what is set is what the tree has at the path: a file there takes the files
+  /// the index had below it, and a file below takes one the index had where a directory now is
+  /// (eighty-sixth round: a commit of a file staged where a directory had been left the index
+  /// with both, and the files in the directory were looked at by no walk and published by no
+  /// commit). A look at the path's directories and a search for what is below it, no more.
+  pub fn insert_in_tree(&mut self, path: Vec<u8>, indexed: Indexed) {
+    for below in self.paths_under(&path) {
+      self.remove(&below);
+    }
+    let mut upto = 0;
+    while let Some(slash) = path[upto..].iter().position(|&b| b == b'/') {
+      let parent = &path[..upto + slash];
+      upto += slash + 1;
+      if self.get(parent).is_some() {
+        let parent = parent.to_vec();
+        self.remove(&parent);
+      }
+    }
+    self.insert(path, indexed);
+  }
+
   pub fn remove(&mut self, path: &[u8]) {
     self.pending.push(REMOVED);
     self.pending.extend_from_slice(&(path.len() as u32).to_le_bytes());

@@ -1374,6 +1374,28 @@ fn push_on(
       "nv: the last push from here, not heard back from, did not land, and {how}: it is withdrawn, and never lands; the push goes on with what this workspace has now"
     );
   }
+  // Nor is it put aside for a new sending where there is more to push: sent again first, as it
+  // was, it lands or is refused, and only then is anything more sent (seventy-sixth round: the
+  // next push named a new sending, the first was never withdrawn, and arriving after the writer
+  // had taken its commit back and been told it never lands, it landed).
+  // Sent again before anything else is done: landed on a ref another writer began meanwhile, the
+  // push catches up with it below, as with any push that landed apart (eighty-sixth round).
+  if !only_unheard && !known && workspace::unheard_push(ws).is_some() {
+    ask_again(store, ws, &url, &name, false, &mut done)?;
+    if workspace::unheard_push(ws).is_some() {
+      return Err(
+        "the last push from here, to begin the ref, was sent again and not settled: nothing more was sent. `nv push` again sends it again"
+          .into(),
+      );
+    }
+    known = find_place(store, ws, &url, &name)?;
+    // Withdrawn or refused, nothing of it landed, and the ref is still to begin: the push goes on
+    // with what the workspace has now (eighty-fifth round: it stopped here, saying nothing was
+    // pushed, until the next push).
+    if !known && done.updated + done.rebased + done.found > 0 {
+      return Ok(done);
+    }
+  }
   if known && workspace::unheard_push(ws).is_some() {
     ask_again(store, ws, &url, &name, true, &mut done)?;
     crate::limits::die_at("push-asked-again");
@@ -1446,26 +1468,6 @@ fn push_on(
       ask_again(store, ws, &url, &name, false, &mut done)?;
     }
     return Ok(done);
-  }
-  // Nor is it put aside for a new sending where there is more to push: sent again first, as it
-  // was, it lands or is refused, and only then is anything more sent (seventy-sixth round: the
-  // next push named a new sending, the first was never withdrawn, and arriving after the writer
-  // had taken its commit back and been told it never lands, it landed).
-  if !known && workspace::unheard_push(ws).is_some() {
-    ask_again(store, ws, &url, &name, false, &mut done)?;
-    if workspace::unheard_push(ws).is_some() {
-      return Err(
-        "the last push from here, to begin the ref, was sent again and not settled: nothing more was sent. `nv push` again sends it again"
-          .into(),
-      );
-    }
-    known = find_place(store, ws, &url, &name)?;
-    // Withdrawn or refused, nothing of it landed, and the ref is still to begin: the push goes on
-    // with what the workspace has now (eighty-fifth round: it stopped here, saying nothing was
-    // pushed, until the next push).
-    if !known && done.updated + done.rebased + done.found > 0 {
-      return Ok(done);
-    }
   }
   let until = if known { ws.pushed } else { ws.start };
   let mut chain: Vec<Commit> = Vec::new();
@@ -1951,6 +1953,18 @@ fn ask_again(store: &mut Store, ws: &mut Workspace, url: &str, name: &str, known
       (ws.pushed, ws.seq) = (None, 0);
       if find_place(store, ws, url, name)? {
         landed_unheard(store, ws)?;
+      }
+      // Sent to begin the ref, it landed on a beginning another writer made while it was on its
+      // way, under ids of the server's making: noted as landed apart, as below, so that the push
+      // catches up and goes on (eighty-sixth round: it said it was sent again and not settled,
+      // nothing more sent, and the push after counted it again).
+      if !known && workspace::unheard_push(ws).is_some() {
+        let own = workspace::unheard_own(ws).filter(|own| holds_commit(store, ws.base, ws.pushed, *own).unwrap_or(false)).unwrap_or(last);
+        log_landed(ws, &done.landed);
+        workspace::note_landed_apart(ws, &own).map_err(|why| {
+          format!("the push landed: its commits are on the ref. That it landed could not be noted ({why}); the next push or sync asks the ref and takes them in")
+        })?;
+        let _ = std::fs::remove_file(workspace::unheard(ws));
       }
     }
     // Landed, as sent, where the workspace has since made those commits again on top of the ref

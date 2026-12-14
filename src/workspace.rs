@@ -727,7 +727,7 @@ impl Workspace {
         };
         match entry {
           Some(entry) if index.get(&path).map(|known| known.entry) != Some(entry) => {
-            index.insert(path, Indexed { entry, size: 0, mtime: 0, ctime: 0 })
+            index.insert_in_tree(path, Indexed { entry, size: 0, mtime: 0, ctime: 0 })
           }
           Some(_) => {}
           None if index.get(&path).is_some() => index.remove(&path),
@@ -5777,11 +5777,19 @@ fn outlived_notes<'a>(ws: &Workspace, found: impl IntoIterator<Item = (&'a [u8],
 /// snapshots since then changed. Takes a snapshot first if the disk has
 /// moved on. `None` when there is nothing to publish.
 pub fn commit(store: &mut Store, ws: &mut Workspace, author: &str, message: &str, look: Look) -> Result<Option<Id>> {
-  commit_saying(store, ws, author, rest_of(author, message), look)
+  commit_made(store, ws, author, rest_of(author, message), look, false)
 }
 
-/// `commit`, with the author, committer and message as the bytes a Git commit carries them in.
+/// `commit`, with the author, committer and message as the bytes a Git commit carries them in:
+/// `nv commit`, whose commit holds everything recorded, what `nv git add` set apart included.
+/// That staging is spent with the commit, in the step that makes it the workspace's: killed
+/// after, a staging left against the commit before was committed by the next `nv git commit`
+/// (eighty-sixth round: a directory staged and then made a file went back into history).
 pub fn commit_saying(store: &mut Store, ws: &mut Workspace, author: &str, rest: Vec<u8>, look: Look) -> Result<Option<Id>> {
+  commit_made(store, ws, author, rest, look, true)
+}
+
+fn commit_made(store: &mut Store, ws: &mut Workspace, author: &str, rest: Vec<u8>, look: Look, spends: bool) -> Result<Option<Id>> {
   snapshot(store, ws, author, look)?;
   if ws.head == ws.base {
     return Ok(None);
@@ -5811,6 +5819,9 @@ pub fn commit_saying(store: &mut Store, ws: &mut Workspace, author: &str, rest: 
   root_of(store, &id)?;
   ws.log_commits(store, &[id])?;
   crate::limits::die_at("commit-logged");
+  if spends {
+    spend_staging(ws)?;
+  }
   (ws.base, ws.head) = (Some(id), Some(id));
   ws.save()?;
   if let Some(left) = settling_left {
@@ -9457,8 +9468,22 @@ fn commit_killed_finished(store: &mut Store, ws: &mut Workspace) -> Result<()> {
   if root_of(store, &made)? != head {
     return Ok(());
   }
+  // Made of everything recorded, it took in what was staged: spent, as the commit would have
+  // spent it (eighty-sixth round). A commit the conditions' runner made behind writes stages
+  // nothing and spends nothing.
+  if !crate::checks::committed_by_runner(&ws.root, &made) {
+    spend_staging(ws)?;
+  }
   (ws.base, ws.head) = (Some(made), Some(made));
   ws.save()
+}
+
+/// What `nv git` staged against the commit the workspace was on, gone with a commit that took it in.
+fn spend_staging(ws: &Workspace) -> Result<()> {
+  match std::fs::remove_file(ws.root.join(META).join("git-staged")) {
+    Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("cannot remove what was staged: {e}")),
+    _ => Ok(()),
+  }
 }
 
 /// A machine that went down may have kept the workspace's file and lost the store's records it
@@ -9687,7 +9712,9 @@ pub fn commit_entries_as(
       // what staged it read the file as this entry and the file is still as it was then
       // (twenty-third round: every file committed was read again by the next look, and by rules
       // that came after it was added).
-      Some(entry) => index.insert(path.clone(), read_as(path, *entry).unwrap_or(Indexed { entry: *entry, size: 0, mtime: 0, ctime: 0 })),
+      Some(entry) => {
+        index.insert_in_tree(path.clone(), read_as(path, *entry).unwrap_or(Indexed { entry: *entry, size: 0, mtime: 0, ctime: 0 }))
+      }
       None => index.remove(path),
     }
   }

@@ -359,7 +359,10 @@
   the tree. A client counts from the top of the disk, as macOS does, and
   refuses a sync or a clone that would write a longer one: a workspace
   deep in the disk cannot take what one near its top pushed (seventeenth
-  round). The server does not know where its clients are.
+  round). The server does not know where its clients are. `nv checkout`
+  does not count so yet: into a directory 3,526 bytes deep, a tree with
+  an 805-byte path is written and said done, and no command can then list
+  the workspace (eighty-sixth round).
 - A fetch that does not ask for compressed contents (`z=1`) gets them as
   they are, unpacked by the server: what it costs is what the answer
   holds, as a read of any content by itself is. What one push unpacks is

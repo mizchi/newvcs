@@ -13135,6 +13135,49 @@ fn a_push_to_begin_a_ref_whose_withdrawal_was_not_heard_is_not_stuck() {
   assert_eq!((code, said.trim()), (0, "F1"), "{pushed}");
 }
 
+/// Eighty-sixth round: a push to begin a ref, not heard back from, was sent again after another
+/// writer had begun the ref; it landed on the other writer's commit. The push said it had been sent
+/// again and not settled, nothing more sent; and the push after counted the commit among those it
+/// pushed.
+#[test]
+fn a_push_to_begin_a_ref_sent_again_onto_another_writers_beginning_settles() {
+  let Some((root, url)) = shared_file("begin-resent-rebased") else { return };
+  let (code, said) = script(
+    &root,
+    &format!(
+      "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && $NV clone {url} main a >/dev/null 2>&1 && $NV clone {url} main b >/dev/null 2>&1 && $NV remote a {url} feat >/dev/null 2>&1 && $NV remote b {url} feat >/dev/null 2>&1 && echo F1 > a/f1.txt && $NV commit a F1 >/dev/null && (NV_DIE_AT=push-noted $NV push a >/dev/null 2>&1; true) && echo G1 > a/g1.txt && $NV commit a G1 >/dev/null && echo B1 > b/b1.txt && $NV commit b B1 >/dev/null && $NV push b >/dev/null"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  let (code, pushed) = script(&root.join("a"), "$NV push . 2>&1");
+  assert_eq!(code, 0, "{pushed}");
+  assert!(!pushed.contains("not settled"), "{pushed}");
+  let (code, again) = script(&root.join("a"), "$NV push . 2>&1");
+  assert_eq!(code, 0, "{pushed}\n---\n{again}");
+  assert!(again.contains("nothing to push"), "{pushed}\n---\n{again}");
+  let (code, said) = script(&root, &format!("$NV clone {url} feat o >/dev/null 2>&1 && cd o && $NV git log --format=%s | tr '\\n' ';'"));
+  assert_eq!((code, said.trim()), (0, "G1;F1;B1;first;"), "{pushed}\n---\n{again}");
+}
+
+/// Eighty-sixth round: `nv git push origin feat` from the branch `main` of a workspace that pushes
+/// to `feat` pushed main's commit to feat. Git has no branch feat there to push, and refuses.
+#[test]
+fn a_git_push_naming_the_ref_from_another_branch_is_refused() {
+  let Some((root, url)) = shared_file("git-push-other-branch") else { return };
+  let (code, said) = script(
+    &root,
+    &format!(
+      "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && $NV clone {url} main p >/dev/null 2>&1 && $NV remote p {url} feat >/dev/null 2>&1 && echo F1 > p/f1.txt && $NV commit p F1 >/dev/null && cd p && $NV git push origin feat 2>&1; echo rc=$?"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("rc=125") && said.contains("not supported"), "{said}");
+  let (code, said) = script(&root, &format!("$NV clone {url} feat o 2>&1; echo rc=$?"));
+  assert!(code == 0 && !said.contains("rc=0"), "the ref was begun: {said}");
+  let (code, said) = script(&root.join("p"), "$NV git push origin HEAD 2>&1");
+  assert_eq!(code, 0, "{said}");
+}
+
 /// A workspace made to follow a ref not there yet goes back to a commit of its own: the history
 /// under it is the workspace's already, unpushed as it is, and the move makes nothing its own that
 /// was not (seventy-fifth round: `reset --hard HEAD~1` to its own commit was refused, naming the

@@ -862,6 +862,42 @@ fn a_push_after_one_unheard_says_what_it_found_and_what_it_pushed() {
   assert!(said.contains("c2 by C") && !said.contains("a1 by A;") && !said.contains("; a1 by A"), "{said}");
 }
 
+/// Eighty-sixth round (many writers): a push to begin a ref, not heard back from, sent again
+/// after the push had found the ref not there; another writer began the ref meanwhile, and the
+/// sending landed on that writer's commit. The push said it had been sent again and not settled,
+/// nothing more sent; and the push after counted the commit among those it pushed.
+#[test]
+fn a_push_to_begin_a_ref_that_lands_on_anothers_beginning_is_settled() {
+  let Some((dir, real)) = setup("begin-landed-apart") else { return };
+  let lie = Arc::new(Mutex::new(honest()));
+  let through = lying(real.split("/t/").next().unwrap().to_string(), lie.clone());
+  let url = format!("{through}/t/{}", real.split("/t/").nth(1).unwrap());
+  workspace(&dir, "a", &url);
+  workspace(&dir, "b", &real);
+  ok(&dir, "$NV push a >/dev/null 2>&1; true");
+  ok(&dir, &format!("$NV remote a {url} feat >/dev/null 2>&1 && $NV remote b {real} feat >/dev/null 2>&1"));
+  ok(&dir, "echo F1 > a/f1 && $NV commit a F1 >/dev/null && (NV_DIE_AT=push-noted $NV push a >/dev/null 2>&1; true)");
+  ok(&dir, "echo G1 > a/g1 && $NV commit a G1 >/dev/null && echo B1 > b/b1 && $NV commit b B1 >/dev/null");
+  // B begins the ref once A has found it not there, before A sends anything.
+  let once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+  let (first, at) = (once.clone(), dir.clone());
+  *lie.lock().unwrap() = Box::new(move |method, path, status, _| {
+    if method == "GET" && path.contains("/refs/feat") && status == 404 && !first.swap(true, std::sync::atomic::Ordering::SeqCst) {
+      ok(&at, "$NV push b >/dev/null");
+    }
+    None
+  });
+  let (code, pushed) = code_of(&dir, "$NV push a 2>&1");
+  *lie.lock().unwrap() = honest();
+  assert!(once.load(std::sync::atomic::Ordering::SeqCst), "{pushed}");
+  assert!(!pushed.contains("not settled"), "{pushed}");
+  let (again_code, again) = code_of(&dir, "$NV push a 2>&1");
+  assert_eq!((code, again_code), (0, 0), "{pushed}\n---\n{again}");
+  assert!(again.contains("nothing to push"), "{pushed}\n---\n{again}");
+  let log = ok(&dir, &format!("$NV clone {real} feat o >/dev/null 2>&1 && cd o && $NV git log --format=%s | tr '\\n' ';'"));
+  assert_eq!(log.trim(), "G1;F1;B1;seed;", "{pushed}\n---\n{again}");
+}
+
 /// Thirtieth round (many writers): an answer cut short on its way, or garbled, was said as "the
 /// server's answer is not JSON". It is no answer, as a 502 is: a push may have landed or not, and
 /// the next push asks which and sends nothing twice; a sync took nothing from it, and the next

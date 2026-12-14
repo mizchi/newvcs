@@ -1,5 +1,13 @@
 # TODO
 
+## From the eighty-sixth round
+
+- A checkout reports success into a directory whose path with the tree's longest is over the
+  system's 4,096 bytes (3,526 + 805), and every command there then fails with "cannot list".
+  Refuse it before anything is written, as Git can work there and nv cannot.
+- A commit the conditions' runner made behind writes and that was killed before the runner
+  noted it is finished as a commit of `nv commit`'s, and spends what was staged.
+
 ## From the eighty-fifth round
 
 - `.nv/` in `.git/info/exclude` is not anchored, so a directory named `.nv` deeper in the tree
