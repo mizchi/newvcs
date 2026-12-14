@@ -3241,6 +3241,11 @@ fn taken_back_after_arrival(store: &mut Store, ws: &mut Workspace, author: &str,
   for (path, _) in crate::manifest::diff(store, now, head_root)? {
     paths.push(path);
   }
+  // And each path the arrival wrote: one Git's own commands put back as it was (`git checkout --
+  // .`, `git stash`, `git reset --hard`, discarding what they took for the writer's changes) is
+  // the arrival undone, not the writer's work (eightieth round: a file the ref removed, put back
+  // so, was committed and pushed back onto the ref).
+  paths.extend(ws.cut_wrote.keys().cloned());
   paths.sort();
   paths.dedup();
   let mut changes: Vec<Change> = Vec::new();
@@ -3407,6 +3412,10 @@ fn resume(store: &mut Store, ws: &mut Workspace, url: &str, author: &str) -> Res
   let mut fields = text.split_whitespace();
   let tip = fields.next().and_then(unhex).and_then(|bytes| Id::try_from(bytes).ok());
   let seq = fields.next().and_then(|seq| seq.parse().ok());
+  if let Some(tip) = tip {
+    let stood = workspace::Standing::kept(ws).and_then(|standing| standing.pushed.or(standing.base));
+    ws.cut_around = Some((tip, stood));
+  }
   // Begun before the machine last went down: the files it wrote may have their names and not
   // their bytes, and one that is neither what was there nor what arrives is not taken for the
   // writer's edit.
@@ -3957,13 +3966,32 @@ fn untouched_since_cut(
       None => Ok(None),
     }
   };
+  // The tip the arrival was going to, and where the workspace stood before it.
+  let (cut_tip_root, before_root) = match ws.cut_around {
+    Some((cut_tip, stood)) => (
+      root_of(store, &cut_tip)?,
+      match stood {
+        Some(id) => root_of(store, &id)?,
+        None => None,
+      },
+    ),
+    None => (tip_root, from),
+  };
   'paths: for (path, written) in wrote {
     let written = written.map(|(mode, id)| Entry { mode, id });
-    let pre = at(store, from, &path)?;
+    let mut pre = at(store, from, &path)?;
+    // The arrival had moved the workspace to its tip before it was cut short: what it wrote over
+    // is what the path had where the workspace stood before it (eightieth round: `git revert` of
+    // a commit of nv's write, and the ref moved on, took the ref's change back on the ref).
+    if pre == written {
+      pre = at(store, before_root, &path)?;
+    }
     if written.is_some_and(|e| e.is_dir()) || pre.is_some_and(|e| e.is_dir()) || pre == written {
       continue;
     }
-    if at(store, tip_root, &path)? != written {
+    // Written as the ref had it at the tip the arrival went to, not as it has it now: the ref may
+    // have moved on since, and the path with it (eightieth round).
+    if at(store, cut_tip_root, &path)? != written {
       continue;
     }
     let either = |e: Option<Entry>| e == pre || e == written;

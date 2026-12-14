@@ -13593,3 +13593,93 @@ fn an_edit_taken_back_between_two_cut_syncs_lets_the_refs_change_in() {
     assert_eq!(now, wanted, "{point} {link}: the other writer's L was taken back");
   }
 }
+
+/// Eightieth round, beside Git: the seventy-ninth's commit of nv's half-written file and its
+/// revert, killed where the arrival had moved the head too, and the ref moving on after the kill
+/// with another change to the same file. The finish took the commit for the ref's own made again,
+/// and published the revert on the new tip: the other writer's first change left the ref.
+#[test]
+fn git_history_over_a_cut_sync_holds_when_the_ref_moves_on() {
+  let Some((root, url)) = shared_file("cut-history-moved") else { return };
+  let mut ann = Peer::new(&root, "ann", &[], &url);
+  ann.write("m", "1\n2\n3\n");
+  ann.commit("start");
+  ann.push().unwrap();
+  let git = [
+    "git commit -qam g1 && git revert --no-edit HEAD >/dev/null",
+    "git commit -qam g1 && git revert --no-edit HEAD >/dev/null && git reset -q --soft HEAD~1",
+    "git commit -qam g1 && git checkout -q HEAD~1 -- m && git commit -qm back",
+  ];
+  let mut n = 0;
+  for point in ["arrive-head", "arrive-written"] {
+    for git in git {
+      n += 1;
+      let dir = format!("c{n}");
+      let (code, said) = script(
+        &root,
+        &format!(
+          "git clone -q repo {dir} && cd {dir} && git config user.name c && git config user.email c@example.com && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null"
+        ),
+      );
+      assert_eq!(code, 0, "{said}");
+      ann.write("m", &format!("A{n}\n2\n3\n"));
+      ann.commit("a1");
+      ann.push().unwrap();
+      let (_, said) = script(&root.join(&dir), &format!("NV_DIE_AT={point} $NV sync . >/dev/null 2>&1; {git}"));
+      ann.write("m", &format!("A{n}\n2\nA3\n"));
+      ann.commit("a2");
+      ann.push().unwrap();
+      let (_, more) = script(&root.join(&dir), "$NV commit . after 2>&1; $NV sync . 2>&1; $NV commit . after 2>&1; $NV push . 2>&1");
+      ann.sync().unwrap();
+      assert_eq!(ann.read("m").as_deref(), Some(format!("A{n}\n2\nA3\n").as_str()), "{point} {git}: {said}{more}");
+      // And the ref goes back to what it was before, for the next case.
+      ann.write("m", "1\n2\n3\n");
+      ann.commit("reset");
+      ann.push().unwrap();
+    }
+  }
+}
+
+/// Eightieth round, beside Git: a sync (or a push catching up) cut short once the arrival had
+/// removed a file the ref removed and moved the head, and the writer put the file back with Git's
+/// own commands (`git checkout -- .`, `git stash`, `git reset --hard`), discarding what nv had half
+/// done. The finish took the file put back for the writer's, and the next commit and push put it
+/// back on the ref, unsaid. Putting back what nv was in the middle of is no change of the writer's.
+#[test]
+fn a_removal_a_cut_sync_made_and_git_put_back_stays_removed() {
+  let Some((root, url)) = shared_file("cut-removal-discarded") else { return };
+  let mut ann = Peer::new(&root, "ann", &[], &url);
+  ann.write("m", "1\n");
+  ann.commit("start");
+  ann.push().unwrap();
+  let mut n = 0;
+  for cmd in ["sync", "push"] {
+    for git in ["git checkout -q -- .", "git stash -q", "git reset -q --hard HEAD"] {
+      n += 1;
+      let dir = format!("c{n}");
+      let name = format!("n{n}");
+      ann.write(&name, "n\n");
+      ann.commit("add");
+      ann.push().unwrap();
+      let (code, said) = script(
+        &root,
+        &format!(
+          "git clone -q repo {dir} && cd {dir} && git config user.name c && git config user.email c@example.com && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null"
+        ),
+      );
+      assert_eq!(code, 0, "{said}");
+      std::fs::remove_file(ann.dir.join(&name)).unwrap();
+      ann.commit("remove");
+      ann.push().unwrap();
+      let own = if cmd == "push" { "echo k > k && $NV commit . k >/dev/null && " } else { "" };
+      let (_, said) = script(
+        &root.join(&dir),
+        &format!(
+          "{own}NV_DIE_AT=arrive-head $NV {cmd} . >/dev/null 2>&1; {git}; $NV commit . after 2>&1; $NV sync . 2>&1; $NV commit . after 2>&1; $NV push . 2>&1"
+        ),
+      );
+      ann.sync().unwrap();
+      assert_eq!(ann.read(&name), None, "{cmd} {git}: {said}");
+    }
+  }
+}

@@ -80,6 +80,11 @@ pub struct Workspace {
   /// arrival that comes after the finish in the same command is not to take them for the
   /// workspace's own work (seventy-eighth round). Never written itself.
   pub(crate) cut_wrote: std::collections::HashMap<Vec<u8>, Option<(u32, Id)>>,
+  /// Of that arrival, the tip it was going to and where the workspace stood on the ref before
+  /// it (`before-sync`): what it wrote is what that tip has, and what it wrote over is what was
+  /// there. Once it had moved the workspace, where the two last agree is its tip, and the version
+  /// it wrote over is known from here alone (eightieth round). Never written itself.
+  pub(crate) cut_around: Option<(Id, Option<Id>)>,
 }
 
 /// A modification time this close to now may be followed by another write
@@ -519,6 +524,7 @@ impl Workspace {
       seq: 0,
       seen_above: None,
       cut_wrote: Default::default(),
+      cut_around: None,
     };
     ws.fell_back = fell_back;
     for line in text.lines() {
@@ -2959,6 +2965,7 @@ pub fn checkout(store: &mut Store, commit: Id, target: &Path, prefixes: Vec<Vec<
       seq: 0,
       seen_above: None,
       cut_wrote: Default::default(),
+      cut_around: None,
     };
     ws.save()?;
     rules_unnoted(&ws);
@@ -3118,6 +3125,7 @@ pub fn checkout(store: &mut Store, commit: Id, target: &Path, prefixes: Vec<Vec<
     seq: 0,
     seen_above: None,
     cut_wrote: Default::default(),
+    cut_around: None,
   };
   ws.save()?;
   rules_unnoted(&ws);
@@ -9502,6 +9510,7 @@ pub fn init(root: &Path) -> Result<Workspace> {
     seq: 0,
     seen_above: None,
     cut_wrote: Default::default(),
+    cut_around: None,
   };
   ws.save()?;
   rules_unnoted(&ws);

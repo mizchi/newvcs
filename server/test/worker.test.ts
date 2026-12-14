@@ -1045,3 +1045,49 @@ test("an answer to since with contents inline lets other requests go between its
   }
   assert.ok(before >= 4, `other work had ${before} turns while the answer was worked out`);
 });
+
+test("a push of many directories set whole reads what the ref holds set whole by its index, not all of it for each", async () => {
+  // Eightieth round: each directory a push set took out what the ref held set whole at and below
+  // its path in one statement whose `OR` SQLite could not answer by the table's key: it read every
+  // directory the ref held set whole, for each one the push set. 20,000 such directories took
+  // 17 s, 40,000 took 62 s, every other repository waiting, and a push of 1,000 on a ref holding
+  // 20,000 took three times what it took on a ref holding none.
+  const { ask, object } = server();
+  const file = text("c\n");
+  const first = commit(null, [["readme", file]]);
+  assert.equal((await ask("/o/r/push/main?after=0", { method: "POST", body: frame(first, file) })).status, 200);
+  const directory = tree([["c.txt", 0o100644, blobIdOf(file)]]);
+  assert.deepEqual(await (await ask("/o/r/adopt/trees", { method: "POST", body: frame(directory) })).json(), { adopted: 0, missing: [] });
+  const linking = (parent: Uint8Array, from: number) =>
+    encode({ parents: [parent], rest: said(`links ${from}`), changes: Array.from({ length: 200 }, (_, i) => ({ path: text(`l${from + i}`), entry: { mode: 0o40000, id: treeId(directory) } })) });
+  const one = linking(idOf(first), 0);
+  assert.equal((await ask("/o/r/push/main?after=1", { method: "POST", body: frame(one) })).status, 200);
+  // How SQLite answers each statement of the second push.
+  const held = (object("o/r") as unknown as { inner: { ctx: { storage: ReturnType<typeof storage> } } }).inner.ctx.storage;
+  const exec = held.sql.exec;
+  // Each statement that reads every directory the ref holds set whole (a scan, or a search by the
+  // ref alone), and how many times it ran.
+  const whole = new Map<string, number>();
+  held.sql.exec = <T>(query: string, ...args: unknown[]) => {
+    if (/^\s*(SELECT|DELETE|UPDATE|INSERT)/i.test(query) && !query.includes(";")) {
+      for (const row of held.db.prepare(`EXPLAIN QUERY PLAN ${query}`).all(...(args.map((a) => (a instanceof ArrayBuffer ? new Uint8Array(a) : a)) as never[])) as { detail: string }[]) {
+        if (/^SCAN ref_dirs\b|^SEARCH ref_dirs USING PRIMARY KEY \(ref=\?\)$/.test(row.detail)) {
+          const key = query.replace(/\s+/g, " ");
+          whole.set(key, (whole.get(key) ?? 0) + 1);
+        }
+      }
+    }
+    return exec.call(held.sql, query, ...args) as never;
+  };
+  try {
+    const two = linking(idOf(one), 200);
+    assert.equal((await ask("/o/r/push/main?after=2", { method: "POST", body: frame(two) })).status, 200);
+  } finally {
+    held.sql.exec = exec;
+  }
+  // Once a push, where the push asks what the ref holds in all, and never once for each directory.
+  assert.deepEqual(
+    [...whole].filter(([, n]) => n > 1),
+    [],
+  );
+});

@@ -69,14 +69,36 @@ export function spellChange(
 /// The entries of the directory `dir` set whole to `tree`: spelled, and those that are
 /// directories kept to be spelled in their turn.
 function spellWhole(sql: Sql, ref: string, dir: string, tree: Uint8Array, entries: Entries): void {
-  sql.exec("DELETE FROM live_unspelled WHERE ref = ? AND path = ?", ref, dir);
-  const below = entries(tree);
-  spellNames(
-    sql,
-    ref,
-    below.map((e) => `${dir}/${e.name}`),
-  );
-  for (const e of below) if (e.dir) sql.exec("INSERT OR REPLACE INTO live_unspelled (ref, path, tree) VALUES (?, ?, ?)", ref, `${dir}/${e.name}`, e.child);
+  spellWholes(sql, ref, [{ dir, tree }], entries);
+}
+
+/// `spellWhole` for several directories none of which is below another, each tree's entries read
+/// once and every statement taking as many rows as it binds (eightieth round: ten statements for
+/// each directory a push set whole).
+function spellWholes(sql: Sql, ref: string, dirs: { dir: string; tree: Uint8Array }[], entries: Entries): void {
+  if (dirs.length === 0) return;
+  for (let from = 0; from < dirs.length; from += BINDS - 1) {
+    const part = dirs.slice(from, from + BINDS - 1);
+    sql.exec(`DELETE FROM live_unspelled WHERE ref = ? AND path IN (${part.map(() => "?").join(", ")})`, ref, ...part.map((d) => d.dir));
+  }
+  const read = new Map<string, ReturnType<Entries>>();
+  const names: string[] = [];
+  const unspelled: { path: string; tree: Uint8Array }[] = [];
+  for (const { dir, tree } of dirs) {
+    const key = [...tree].join(",");
+    let below = read.get(key);
+    if (!below) read.set(key, (below = entries(tree)));
+    for (const e of below) {
+      names.push(`${dir}/${e.name}`);
+      if (e.dir) unspelled.push({ path: `${dir}/${e.name}`, tree: e.child });
+    }
+  }
+  spellNames(sql, ref, names);
+  const per = Math.floor((BINDS - 1) / 2);
+  for (let from = 0; from < unspelled.length; from += per) {
+    const part = unspelled.slice(from, from + per);
+    sql.exec(`INSERT OR REPLACE INTO live_unspelled (ref, path, tree) VALUES ${part.map((_, i) => `(?1, ?${2 * i + 2}, ?${2 * i + 3})`).join(", ")}`, ref, ...part.flatMap((u) => [u.path, u.tree]));
+  }
 }
 
 /// How many values one statement binds at most, as a Durable Object's SQLite takes them.
@@ -144,6 +166,7 @@ export function spellSets(sql: Sql, ref: string, sets: { path: string; entry: { 
     fresh.length = 0;
   };
   const decided = new Set<number>();
+  const wholes: { dir: string; tree: Uint8Array }[] = [];
   sets.forEach((set, i) => {
     const way = ways[i]!;
     const leaf = names[way[way.length - 1]!]!;
@@ -166,14 +189,17 @@ export function spellSets(sql: Sql, ref: string, sets: { path: string; entry: { 
       fresh.push(names[id]!);
       held.set(f, [name]);
     }
-    if (set.entry.mode === 0o40000) {
-      // Its entries are spelled against the table as it is, with this commit's names in it.
-      write();
-      linked.unspelled = true;
-      spellWhole(sql, ref, set.path, set.entry.id, entries);
-    }
+    if (set.entry.mode === 0o40000) wholes.push({ dir: set.path, tree: set.entry.id });
   });
   write();
+  // The entries of each directory set whole, against the table as it is, with this commit's names
+  // in it. None of these is below another, nor below or above another path of the commit, nor
+  // spelled as one of them in another case (`decode`): spelled together and after the rest, they
+  // are spelled as one at a time would.
+  if (wholes.length > 0) {
+    linked.unspelled = true;
+    spellWholes(sql, ref, wholes, entries);
+  }
 }
 
 /// How many rows of `live` are read at once while it is folded again.
@@ -245,12 +271,32 @@ export function unspell(sql: Sql, ref: string, path: string, removed: boolean, u
 /// Take `names` as spellings `ref` now holds, or refuse the first that a file system which folds
 /// case would take for a path the ref holds under another spelling. A spelling the ref holds may
 /// be set again, even beside another of its fold that it also holds (`refoldLive`).
+///
+/// Asked of the table a hundred folds to a statement and written a few dozen rows to one, as
+/// taking them one by one would decide (eightieth round: a statement or two for each name, and a
+/// push of 40,000 directories set whole spelled each one's entries so).
 export function spellNames(sql: Sql, ref: string, names: string[]): void {
-  for (const name of names) {
-    const key = folded(name);
-    const had = sql.exec<{ path: string }>("SELECT path FROM live WHERE ref = ? AND folded = ?", ref, key).toArray();
-    if (had.some((row) => row.path === name)) continue;
-    if (had.length > 0) throw new Error(`the ref has \`${had[0]!.path}\`, which macOS and Windows take for \`${name}\``);
-    sql.exec("INSERT INTO live (ref, folded, path) VALUES (?, ?, ?)", ref, key, name);
+  if (names.length === 0) return;
+  const keys = names.map((name) => folded(name));
+  const held = new Map<string, string[]>();
+  const folds = [...new Set(keys)];
+  for (let from = 0; from < folds.length; from += BINDS - 1) {
+    const part = folds.slice(from, from + BINDS - 1);
+    const rows = sql.exec<{ folded: string; path: string }>(`SELECT folded, path FROM live WHERE ref = ? AND folded IN (${part.map(() => "?").join(", ")})`, ref, ...part).toArray();
+    for (const row of rows) held.set(row.folded, [...(held.get(row.folded) ?? []), row.path]);
+  }
+  const fresh: { name: string; folded: string }[] = [];
+  names.forEach((name, i) => {
+    const key = keys[i]!;
+    const had = held.get(key) ?? [];
+    if (had.includes(name)) return;
+    if (had.length > 0) throw new Error(`the ref has \`${had[0]!}\`, which macOS and Windows take for \`${name}\``);
+    fresh.push({ name, folded: key });
+    held.set(key, [name]);
+  });
+  const per = Math.floor((BINDS - 1) / 2);
+  for (let from = 0; from < fresh.length; from += per) {
+    const part = fresh.slice(from, from + per);
+    sql.exec(`INSERT INTO live (ref, folded, path) VALUES ${part.map((_, i) => `(?1, ?${2 * i + 2}, ?${2 * i + 3})`).join(", ")}`, ref, ...part.flatMap((n) => [n.folded, n.name]));
   }
 }

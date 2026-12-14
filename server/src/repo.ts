@@ -691,8 +691,13 @@ export class Repo extends DurableObject<Env> {
       // Whole: every file below it sent, as a file; and no path below it, from where it is set,
       // longer than a file system takes.
       this.whole(dirs);
+      // Each tree asked once, however many paths set it.
+      const depth = new Map<string, number>();
       for (const d of dirPaths) {
-        if (d.length + 1 + this.deepest(d.id) > MAX_PATH) throw new Error("the commit sets a directory where paths below it grow longer than a file system takes");
+        const key = hex(d.id);
+        let deepest = depth.get(key);
+        if (deepest === undefined) depth.set(key, (deepest = this.deepest(d.id)));
+        if (d.length + 1 + deepest > MAX_PATH) throw new Error("the commit sets a directory where paths below it grow longer than a file system takes");
       }
       // Nor may a ref name contents nobody sent: whoever synced next could not, and nobody after them.
       const given = new Set(this.where(files).map((c) => hex(c.id)));
@@ -874,6 +879,7 @@ export class Repo extends DurableObject<Env> {
     if (has?.indexed !== 1) sql.exec("INSERT OR IGNORE INTO indexed (ref, since) VALUES (?, ?)", ref, seq);
     const linked = { unspelled: has?.unspelled === 1 };
     let dirsHeld = has?.dirs === 1;
+    const filesOf = new Map<string, number>();
     let setDir = false;
     // Who sent it, by label, asked only where it is needed: a commit that did not land as it was
     // sent, or a ref with paths declared.
@@ -945,15 +951,30 @@ export class Repo extends DurableObject<Env> {
           ...part.flatMap((c, i) => [paths[from + i]!, c.entry?.mode ?? null, c.entry?.id ?? null]),
         );
       }
+      // What the ref holds set whole, by where: a change at a path, or above what is set, ends it
+      // there. Taken out by the table's key: one statement with `OR` read every directory the ref
+      // held set whole, for each change (eightieth round: 40,000 directories set whole in one push
+      // held every repository for 62 s). What this commit sets is written after, as many rows to a
+      // statement as it binds: no path of one commit is below another, so none of them is what
+      // another of its changes takes out.
+      const set: { path: string; files: number }[] = [];
       for (const c of landed.changes) {
         const path = decoder.decode(c.path);
-        // What the ref holds set whole, by where: a change at a path, or above what is set, ends it there.
-        if (dirsHeld) sql.exec("DELETE FROM ref_dirs WHERE ref = ? AND (path = ? OR (path > ? AND path < ?))", ref, path, path + "/", path + "0");
+        if (dirsHeld) this.dropDirs(ref, path);
         if (c.entry?.mode === MODE_DIR) {
-          sql.exec("INSERT INTO ref_dirs (ref, path, files) VALUES (?, ?, ?)", ref, path, this.sums(c.entry.id)?.files ?? 0);
-          dirsHeld = true;
-          setDir = true;
+          const key = hex(c.entry.id);
+          let files = filesOf.get(key);
+          if (files === undefined) filesOf.set(key, (files = this.sums(c.entry.id)?.files ?? 0));
+          set.push({ path, files });
         }
+      }
+      for (let from = 0; from < set.length; from += Math.floor((PARAMS_MAX - 1) / 2)) {
+        const part = set.slice(from, from + Math.floor((PARAMS_MAX - 1) / 2));
+        sql.exec(`INSERT INTO ref_dirs (ref, path, files) VALUES ${part.map((_, i) => `(?1, ?${2 * i + 2}, ?${2 * i + 3})`).join(", ")}`, ref, ...part.flatMap((d) => [d.path, d.files]));
+      }
+      if (set.length > 0) {
+        dirsHeld = true;
+        setDir = true;
       }
       ids.push(id);
       previous = id;
@@ -970,6 +991,14 @@ export class Repo extends DurableObject<Env> {
     const said = scoped ? this.scopedBy(ref, sender(), touched) : [];
     if (said.length > 0) sql.exec("INSERT OR REPLACE INTO landed_scoped (ref, sent, said) VALUES (?, ?, ?)", ref, sent, JSON.stringify(said));
     return { status, commit: hex(last), commits: ids.map(hex), seq, behind, since: since(), ...(said.length > 0 ? { scoped: said } : {}) };
+  }
+
+  /// Take out what `ref` holds set whole at `path` and below it: two statements, each answered by
+  /// the table's key, so that it costs what is there and not all the ref holds set whole.
+  private dropDirs(ref: string, path: string): void {
+    const sql = this.ctx.storage.sql;
+    sql.exec("DELETE FROM ref_dirs WHERE ref = ? AND path = ?", ref, path);
+    sql.exec("DELETE FROM ref_dirs WHERE ref = ? AND path > ? AND path < ?", ref, path + "/", path + "0");
   }
 
   /// How many refs a ref stands on, each started on the next: 0 for one started on nothing.
@@ -1029,7 +1058,7 @@ export class Repo extends DurableObject<Env> {
       // Taken back, every one of them first, as a commit's removals go before what it sets.
       for (const path of moved) {
         unspell(raw, ref, path, true);
-        sql.exec("DELETE FROM ref_dirs WHERE ref = ? AND (path = ? OR (path > ? AND path < ?))", ref, path, path + "/", path + "0");
+        this.dropDirs(ref, path);
       }
       // Then each as it was: its name and the directories on its way, and, for a directory set
       // whole, its entries, those that are directories to be spelled in their turn.
