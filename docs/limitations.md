@@ -1564,6 +1564,21 @@
   works. The server takes a ref started on another only 64 deep, which is as deep as a clone
   follows.
 
+- An edit made while a sync stood cut short, once that sync had moved the workspace's commit
+  (killed at `arrive-head` or later), is an edit made after the sync: the sync that finishes it
+  carries the edit on top, and `nv restore <dir> before-sync` then sets it aside with the rest, kept
+  as `before-undo`, as it does an edit made after a sync that was never cut short. Killed before
+  the commit moved, the finishing sync begins again, and the edit is one from before it, which
+  `before-sync` keeps on disk (seventy-eighth round). `nv restore <dir> before-undo`, while the ref
+  is where the undone sync left it, brings the edit back.
+
+- A push not heard back from, sent again with a key that may since only read, is refused before it
+  is read, and the first sending may still be on its way: the server takes a withdrawal only from
+  a key that may write. The workspace stays unsure, and refuses to follow another ref or to set
+  its work aside, until it has a key that may write (`nv key <url>`), with which the push sent
+  again lands or is withdrawn (seventy-eighth round). Under a ref's rule the withdrawal is taken,
+  and the workspace is not held.
+
 ## Teams (mizchi/newvcs#98)
 
 - A checker clones the whole source ref for each check: the cost is a
@@ -1622,3 +1637,6 @@
   chosen over that.
 - `say` sent twice is said twice: two events, as two messages are. A pin
   asked again is answered as it was (sixty-fourth round).
+- Starting a ref looks at the name of every ref the repository has, for one it would be taken
+  for on a case-folding file system: with 6,000 refs, starting one took about 20% longer than in
+  a repository of one ref (seventy-eighth round, the reviewer's measure on a local server).

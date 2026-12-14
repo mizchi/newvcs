@@ -1728,15 +1728,27 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
           // round: put back, the next commit published the change both had taken back).
           let before = noted_git_before(&root, WENT_BACK);
           let mut taken: Vec<crate::manifest::Change> = Vec::new();
+          // And one the file system says was written since, whose bytes are those nv wrote: what
+          // nv had written, taken out and put back by Git (`git stash` and `git stash pop`), with
+          // a record between that took what Git's stash left for the writer's (seventy-eighth
+          // round: `nv snapshot` between, and the push published the revert unsaid). Written over
+          // with what it already holds lost nothing, whatever nv recorded between.
+          let mut taken_as_written: Vec<crate::manifest::Change> = Vec::new();
           for (path, entry) in crate::manifest::diff(store, base, agreed)? {
             let wrote = base.map_or(Ok(None), |at| crate::manifest::lookup(store, at, &path))?;
             let committed = git_has.map_or(Ok(None), |at| crate::manifest::lookup(store, at, &path))?;
-            if committed == wrote && workspace::still_as_indexed(ws, &index, &path) && !had_before(store, &before, &path, wrote)? {
+            if committed != wrote || had_before(store, &before, &path, wrote)? {
+              continue;
+            }
+            if workspace::still_as_indexed(ws, &index, &path) {
               taken.push((path, entry));
+            } else if wrote.is_none_or(|e| !e.is_dir()) && workspace::on_disk_as(store, ws, &path, wrote)? {
+              taken_as_written.push((path, entry));
             }
           }
           let mut reverted = Vec::new();
           put_back_as_git_has(store, ws, None, base, from, &taken, &mut reverted)?;
+          put_back_as_git_has(store, ws, None, base, base, &taken_as_written, &mut reverted)?;
           for path in &reverted {
             let _ = ws.record(path.as_bytes());
           }

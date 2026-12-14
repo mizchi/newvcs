@@ -425,8 +425,9 @@ export class Repo extends DurableObject<Env> {
     return this.ctx.storage.transactionSync(() => {
       this.hold(asker, "write");
       const sql = this.ctx.storage.sql;
-      // A ref a push is refused for is no ref to withdraw a push from (seventy-fifth round).
-      if (this.rule(ref) === PROMOTED) return { error: promotedOnly(ref), status: 403, rule: PROMOTED };
+      // Under a rule too: a withdrawal moves nothing, and a sending made before the rule may still
+      // be on its way, to land once the rule is taken away (seventy-eighth round: refused for the
+      // rule, the workspace that sent it could neither know nor see to it that it never lands).
       if (sql.exec("SELECT 1 FROM refs WHERE name = ?", ref).toArray().length === 0) {
         for (const { name: other } of sql.exec<{ name: string }>("SELECT name FROM refs").toArray()) {
           const why = refBeside(ref, other);

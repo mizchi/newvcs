@@ -4599,3 +4599,28 @@ fn a_replaced_object_is_not_what_a_commit_holds() {
   assert_eq!(std::fs::read_to_string(out.join("r")).unwrap(), "real\n");
   assert_eq!(ok(&dir, "$NV git rev-parse HEAD"), ok(&dir, "git rev-parse HEAD"));
 }
+
+/// Seventy-eighth round: a state named wrongly (`nosuch`, too short an id, a name `mark` cannot
+/// give) is refused before Git's moves are taken in: given wrongly, the command does nothing.
+#[test]
+fn a_state_named_wrongly_is_refused_before_git_is_followed() {
+  let dir = adopted("named-wrongly");
+  ok(&dir, "echo two > a.txt && git commit -qam raw");
+  let before = ok(&dir, "cat .nv/workspace; git for-each-ref; git rev-parse HEAD");
+  for (command, says) in [
+    ("since . nosuch", "is not a name"),
+    ("restore . nosuch", "is not a name"),
+    ("restore . abc", "too short"),
+    ("since . ~01", "is not a name"),
+    ("mark . base", "cannot be a name"),
+    ("mark . ../x", "cannot be a name"),
+  ] {
+    let out = sh(&dir, &format!("$NV {command}"));
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{command}: {said}");
+    assert!(said.contains(says) && !said.contains("took in"), "{command}: {said}");
+    assert_eq!(ok(&dir, "cat .nv/workspace; git for-each-ref; git rev-parse HEAD"), before, "{command}");
+  }
+  // Named rightly, it goes on, and takes Git's commit in first.
+  assert!(text(&sh(&dir, "$NV since . base")).contains("took in"));
+}

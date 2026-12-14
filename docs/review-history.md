@@ -7995,3 +7995,60 @@ server, on a local server.
     (`a_file_of_the_refs_kept_out_by_a_writers_file_is_named_with_the_way_to_take_it`).
 
 Work was lost five times, and the seventy-seventh is not counted as clean.
+
+## The seventy-eighth round
+
+Kept to the safe range, on 87c90d4, with the same three random testers and an adversary of the
+server, on a local server.
+
+- **Beside Git**, against Git in a twin directory:
+  - **Work lost.** A sync or a push cut short once it had written the ref's change of a file,
+    then `git commit -a` and `git revert` of that commit: the finishing sync took the revert
+    for the writer's own taking back of a change it had made, and the push took the other
+    writer's change off the ref. What the arrival cut short wrote is known to the command that
+    finishes it, and a revert to it is no change of the writer's
+    (`a_git_commit_and_its_revert_on_a_cut_sync_do_not_take_the_refs_change_back`).
+  - **Work lost.** `nv restore <dir> before-sync` killed once it was done, then `git stash`,
+    `nv snapshot` (or `nv mark`) and `git stash pop`: the follow of Git's moves took the undo's
+    files back from what the stash put back, and the commit and push published the undo's
+    revert of the other writer's change
+    (`a_stash_and_a_record_over_a_cut_before_sync_do_not_publish_its_revert`).
+  - `nv since`, `nv restore` and `nv mark` given a name no state could have took in Git's
+    commits first, and only then refused; the name is held to what a state's name can be
+    first (`a_state_named_wrongly_is_refused_before_git_is_followed`).
+- **Many writers**, against a model of the ref:
+  - **Work lost.** A push held on its way as the ref was put under `rule=promoted`, the writer
+    taking its commit back: the withdrawal was refused for the rule, and the held sending
+    landed once the rule was taken away. And a push cut short under the rule left a workspace
+    that could not follow the ref the refusal sent it to. The server takes a withdrawal under
+    the rule, and the client withdraws the sending it noted when that sending, sent again, is
+    refused before it is read (`a_push_cut_short_under_the_rule_is_withdrawn_when_sent_again`,
+    and in the server's tests "a sending withdrawn while a ref is under its rule does not land
+    once the rule is taken away"). With a key that may since only read, the workspace stays
+    unsure (`docs/limitations.md`).
+  - The refusal of a merge of the ref's commits named the commits a reset takes off by Git's
+    id, which `nv restore` and `nv since` refuse; it names `nv git show` of each
+    (`the_way_out_of_a_refused_merge_names_the_commits_made_after_it`).
+- **Snapshots, restores and kills**, against a model of what each state should hold:
+  - **Work lost inside the range.** A sync cut short, the writer's edit of a file the ref
+    changed taken back to what was committed, and a second sync cut short: the finishing sync
+    kept the writer's version as a change, and the push took the other writer's change off
+    the ref. An edit taken back to what was committed is no change, and the ref's version is
+    written, for a file, a link and a file removed
+    (`an_edit_taken_back_between_two_cut_syncs_lets_the_refs_change_in`).
+  - The finishing sync advised `nv git restore <path>` to take the ref's file where the
+    writer's directory stood, which is refused; it says to move the directory away first
+    (`the_advice_to_take_the_refs_file_over_a_directory_made_after_a_cut_sync_can_be_followed`).
+  - After a sync cut short with the markers written and the file settled, `nv commit <dir>
+    <message>` sent the writer to `nv commit <dir>`, which sent it to `nv sync`, which finished
+    the sync and refused without saying it had. The commit says first that the sync is to be
+    finished, and the sync says it finished it (exit 1)
+    (`a_settled_file_after_a_cut_sync_is_led_one_way`).
+  - An edit made while a sync stood cut short after it moved the commit is set aside by
+    `before-sync`, as an edit after a whole sync is (`docs/limitations.md`).
+- **The server, given its address and nothing else**: a withdrawal of a landed push under the
+  rule answered 403 (fixed with the above); a statement of union paths spelled other than nv
+  writes it, a withdrawal's reach (one ref, from its start), and the cost of starting a ref
+  among 6,000 are written down (`docs/server.md`, `docs/limitations.md`).
+
+Work was lost four times, and the seventy-eighth is not counted as clean.

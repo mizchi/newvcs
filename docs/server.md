@@ -178,9 +178,20 @@ before:
   (seventy-fifth round: withdrawn by its ref and commit alone, the commit
   could never be pushed again as it was, any key that could write could
   withdraw another's push, and a withdrawn push's contents were still
-  written to the bucket). A key that may write is needed, and the ref may
-  not be one a rule promotes to. A push from a client that names no
-  sending is never withdrawn, and is sent again as before.
+  written to the bucket). A key that may write is needed. A ref under
+  `rule=promoted` takes withdrawals too: a withdrawal moves nothing, and a
+  sending made before the rule may still be on its way, to land once the
+  rule is taken away. The client withdraws the sending it noted when that
+  sending, sent again, is refused before it is read (the ref's rule, a key
+  that may not write), and is then heard back from (seventy-eighth round:
+  refused for the rule, a held sending landed once the rule was taken
+  away, and a workspace whose push was cut short could not follow the ref
+  the refusal sent it to). A withdrawal is of the ref it names: a sending
+  to another ref, by the same commit, is that ref's to answer. It finds a
+  commit only in the history the ref has, from the commit it was started
+  on: a commit below that start is answered as never landed. A push from
+  a client that names no sending is never withdrawn, and is sent again as
+  before.
 - **A commit put on a newer tip is put there unsigned**, as Git's rebase
   puts one: its `gpgsig` and `gpgsig-sha256` lines go when its first
   parent changes, and when the server merges a file for it. A signature
@@ -919,9 +930,12 @@ What the fifteenth round's server reviewer asked to have written down:
 - **A push** is `POST /<owner>/<repo>/push/<ref>?after=N&commits=M`,
   its body frames (a little-endian u32 of the length, then the bytes):
   the `M` commits, oldest first, each on the one before; with
-  `stated=1`, one frame of JSON saying, for the paths the commits change
+  `stated=1`, one frame saying, for the paths the commits change
   that `.gitattributes` merges by union, what each was at the chain's
-  base and the rules above it, so that the server can merge them; then
+  base and the rules above it, so that the server can merge them: JSON as
+  nv writes it, byte for byte (no whitespace, its keys in nv's order, each
+  path once); any other spelling of the same statement is refused as not
+  well formed (seventy-fifth round); then
   the contents the commits name. With `z=1` each content's frame (its
   u32 counts what follows) starts with a byte: 0, and the bytes as they
   are; or 1, a little-endian u32 of how many bytes the content holds

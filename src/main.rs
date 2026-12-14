@@ -1069,6 +1069,9 @@ fn run(args: &[String]) -> Result<()> {
       // Given one while commits of this workspace's own wait on the settling with nothing in them,
       // the settling made a commit of its own would leave them so: refused, before anything.
       if given.is_some() && !newvcs::colocated::shared(&ws.root) {
+        // A sync cut short is finished first, and said first: what is left to settle is known
+        // once it is (seventy-eighth round: sent to `nv commit <dir>`, which sent it to the sync).
+        workspace::interrupted(&ws)?;
         let waiting = workspace::waiting_on_settling(&mut store, &ws)?;
         if !waiting.is_empty() {
           return Err(format!(
@@ -1717,6 +1720,8 @@ fn run(args: &[String]) -> Result<()> {
       println!("{} not pushed made again as {}, in {:.0} ms; `nv pending` lists them", counted(before, "commit"), made.len(), ms(started));
     }
     "restore" => {
+      // A name that names nothing is refused before Git's moves are taken in (seventy-eighth round).
+      workspace::state_name_could_be(&Workspace::open(Path::new(arg(1)?))?, arg(2)?)?;
       // Going to where the ref was is a move of the branch the workspace publishes from.
       if matches!(arg(2)?, "before-sync" | "pushed") {
         newvcs::colocated::refuse_off_branch(
@@ -1833,10 +1838,11 @@ fn run(args: &[String]) -> Result<()> {
       }
     }
     "mark" => {
+      // A name that cannot be one is refused before Git's moves are taken in (seventy-eighth
+      // round), and before Git's staged paths are noted to be looked at.
+      workspace::mark_name(arg(2)?)?;
       let (mut ws, mut store) = opened_looking(arg(1)?)?;
       let was = workspace::state_named(&mut store, &ws, arg(2)?).ok();
-      // A name that cannot be one is refused before Git's staged paths are noted to be looked at.
-      workspace::mark_name(arg(2)?)?;
       newvcs::colocated::tracked_as_git_tracks(&ws, look(3))?;
       let id = workspace::mark(&mut store, &mut ws, arg(2)?, AUTHOR, look(3))?;
       match was.filter(|was| *was != id) {
@@ -1845,6 +1851,7 @@ fn run(args: &[String]) -> Result<()> {
       }
     }
     "since" => {
+      workspace::state_name_could_be(&Workspace::open(Path::new(arg(1)?))?, arg(2)?)?;
       let (ws, mut store) = opened_looking(arg(1)?)?;
       let state = workspace::state_named(&mut store, &ws, arg(2)?)?;
       let differs = workspace::since(&mut store, &ws, state, look(3))?;
@@ -2500,6 +2507,7 @@ fn describe(s: &remote::Synced, root: &Path) -> String {
     && s.saved_while_writing.is_empty()
     && s.written_late.is_empty()
     && s.put_back.is_empty()
+    && s.edit_taken_back.is_empty()
     && s.taken_back.is_empty();
   if nothing && s.conflicts.is_empty() && s.cancelled == 0 && s.superseded == 0 && s.folded <= 1 && s.before.is_none() {
     return if s.finished {
@@ -2604,6 +2612,12 @@ fn describe(s: &remote::Synced, root: &Path) -> String {
       s.put_back.join(", ")
     ));
   }
+  if !s.edit_taken_back.is_empty() {
+    text.push_str(&format!(
+      "\nchanged here and not committed, and taken back since the sync was cut short to what was committed: {}. That is no change of yours there, so the ref's change is written (what was there is the committed version)",
+      s.edit_taken_back.join(", ")
+    ));
+  }
   if !s.taken_back.is_empty() {
     text.push_str(&format!(
       "\ntaken back on the ref, as the commits made again in place of ones pushed take them back: {} (`nv restore <dir> before-sync` goes back to before this sync)",
@@ -2631,13 +2645,13 @@ fn describe(s: &remote::Synced, root: &Path) -> String {
   }
   if !s.stood_over.is_empty() {
     text.push_str(&format!(
-      "\nchanged here while the sync was cut short, and not to be merged with what the ref brought: {}. Each is left as it is on disk, a change not committed on top of the ref's: commit it to keep it, or `nv git restore <path>` (`git restore <path>` beside Git) to take the ref's",
+      "\nchanged here while the sync was cut short, and not to be merged with what the ref brought: {}. Each is left as it is on disk, a change not committed on top of the ref's: commit it to keep it, or `nv git restore <path>` (`git restore <path>` beside Git) to take the ref's, where a directory or a link of yours that stands at the path is moved away first",
       s.stood_over.join(", ")
     ));
   }
   if !s.saved_while_writing.is_empty() {
     text.push_str(&format!(
-      "\nsaved here while the sync wrote, and not to be merged with what the ref brought: {}. Each is left as it is on disk, a change not committed on top of the ref's: commit it to keep it, or `nv git restore <path>` (`git restore <path>` beside Git) to take the ref's",
+      "\nsaved here while the sync wrote, and not to be merged with what the ref brought: {}. Each is left as it is on disk, a change not committed on top of the ref's: commit it to keep it, or `nv git restore <path>` (`git restore <path>` beside Git) to take the ref's, where a directory or a link of yours that stands at the path is moved away first",
       s.saved_while_writing.join(", ")
     ));
   }
@@ -3129,8 +3143,12 @@ fn command() -> ExitCode {
       eprintln!("{e}");
       ExitCode::from(1)
     }
-    // And a sync cut short as it wrote (seventy-first round).
-    Err(e) if args[0] == "sync" && e.contains(newvcs::remote::SYNC_CUT_SHORT) => {
+    // And a sync cut short as it wrote (seventy-first round), and one that finished a sync cut
+    // short and went no further (seventy-eighth round).
+    Err(e)
+      if (args[0] == "sync" && e.contains(newvcs::remote::SYNC_CUT_SHORT))
+        || (["sync", "push"].contains(&args[0].as_str()) && e.starts_with(newvcs::remote::FINISHED_THEN_STOPPED)) =>
+    {
       eprintln!("{e}");
       ExitCode::from(1)
     }

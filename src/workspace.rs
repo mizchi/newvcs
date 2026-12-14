@@ -75,6 +75,11 @@ pub struct Workspace {
   /// (seventy-first round: a sync stopped after a snapshot of its own wrote the lower place, and
   /// a state from before the sync was gone back to). Never written itself.
   pub(crate) seen_above: Option<(Id, Id, u64)>,
+  /// The files an arrival cut short had written, each as it last wrote it, when this command
+  /// finished it: a commit made with Git in the window took them in as nv wrote them, and the
+  /// arrival that comes after the finish in the same command is not to take them for the
+  /// workspace's own work (seventy-eighth round). Never written itself.
+  pub(crate) cut_wrote: std::collections::HashMap<Vec<u8>, Option<(u32, Id)>>,
 }
 
 /// A modification time this close to now may be followed by another write
@@ -513,6 +518,7 @@ impl Workspace {
       start: None,
       seq: 0,
       seen_above: None,
+      cut_wrote: Default::default(),
     };
     ws.fell_back = fell_back;
     for line in text.lines() {
@@ -2952,6 +2958,7 @@ pub fn checkout(store: &mut Store, commit: Id, target: &Path, prefixes: Vec<Vec<
       start: Some(commit),
       seq: 0,
       seen_above: None,
+      cut_wrote: Default::default(),
     };
     ws.save()?;
     rules_unnoted(&ws);
@@ -3110,6 +3117,7 @@ pub fn checkout(store: &mut Store, commit: Id, target: &Path, prefixes: Vec<Vec<
     start: Some(commit),
     seq: 0,
     seen_above: None,
+    cut_wrote: Default::default(),
   };
   ws.save()?;
   rules_unnoted(&ws);
@@ -9041,6 +9049,11 @@ pub fn unsettled_again(store: &mut Store, ws: &Workspace) -> Result<Vec<String>>
 
 /// The files a sync left for someone to settle that still hold its markers.
 /// A file that no longer does is settled, and forgotten here.
+/// The paths noted as left with both versions, whatever their files hold now: nothing written.
+pub(crate) fn unsettled_listed(ws: &Workspace) -> Vec<String> {
+  std::fs::read_to_string(unsettled_file(ws)).unwrap_or_default().lines().map(unnoted).collect()
+}
+
 pub fn unsettled(ws: &Workspace) -> Vec<String> {
   let listed = std::fs::read_to_string(unsettled_file(ws)).unwrap_or_default();
   let marked = |path: &&str| {
@@ -9100,6 +9113,27 @@ pub fn name_state(ws: &Workspace, name: &str, id: &Id) -> Result<()> {
   std::fs::create_dir_all(file.parent().expect("under .nv")).map_err(|e| e.to_string())?;
   crate::write_whole(&file, hex(id))?;
   ws.log(&format!("mark:{name}"), id)
+}
+
+/// Whether `spec` could name a state, by what it is and the names given with `mark`, before a
+/// command does anything (seventy-eighth round: `nv since <dir> nosuch` took in Git's commits,
+/// made a branch in Git and wrote files, and then said the name was none). What it names is
+/// `state_named`'s to say: a `~N` or an id may stand for nothing.
+pub fn state_name_could_be(ws: &Workspace, spec: &str) -> Result<()> {
+  if ["base", "before-sync", "pushed"].contains(&spec) || mark_file(ws, spec).is_file() {
+    return Ok(());
+  }
+  let count = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && (n == "0" || !n.starts_with('0'));
+  if spec.strip_prefix('~').is_some_and(count) {
+    return Ok(());
+  }
+  if !spec.is_empty() && spec.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if spec.len() < 6 {
+      return Err(format!("`{spec}` is too short to name a recorded state by its id: give at least six characters"));
+    }
+    return Ok(());
+  }
+  Err(format!("`{spec}` is not a name given with `nv mark`, `base`, `pushed`, `~N`, or the start of a recorded state's id"))
 }
 
 /// A recorded state by what someone would call it: a name given with
@@ -9467,6 +9501,7 @@ pub fn init(root: &Path) -> Result<Workspace> {
     start: None,
     seq: 0,
     seen_above: None,
+    cut_wrote: Default::default(),
   };
   ws.save()?;
   rules_unnoted(&ws);
@@ -10113,6 +10148,11 @@ pub fn finish_moving(store: &mut Store, ws: &mut Workspace) -> Result<Option<Str
   make_move(store, ws, &planned, true)?;
   std::fs::remove_file(moving(ws)).map_err(|e| format!("cannot remove {}: {e}", moving(ws).display()))?;
   Ok(Some(planned.command))
+}
+
+/// `on_disk_is`, by the rules of the files as they are on disk.
+pub(crate) fn on_disk_as(store: &mut Store, ws: &Workspace, path: &[u8], entry: Option<Entry>) -> Result<bool> {
+  on_disk_is(store, ws, &mut Eols::of_worktree(&ws.root), path, entry.map(|e| (e.mode, e.id)))
 }
 
 /// Whether the file at `path` is `entry` (`None`: no file), as written into this workspace.

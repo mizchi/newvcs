@@ -1,5 +1,15 @@
 # TODO
 
+## From the seventy-eighth round
+
+- A sync that finished one cut short says "it had brought everything" in some kill points where
+  the finishing wrote the ref's version of a file taken back between two cuts: say what it wrote.
+- A fork killed in its first milliseconds leaves `.<name>.nv-fork-<pid>/` beside the new
+  directory; the next fork of the same name refuses until it is removed.
+- `nv push --flatten` names the merge it flattens by nv's id, where `nv git log` shows Git's.
+- A key that may only read, with a push not heard back from: let the workspace say how to get a
+  key that writes, rather than only that the push may have landed.
+
 ## From the seventy-seventh round
 
 - The ref's path a file of the writer's kept from being written by a sync that finished one cut

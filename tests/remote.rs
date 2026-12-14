@@ -4887,6 +4887,60 @@ fn a_link_removed_after_a_killed_sync_is_put_back_as_the_ref_has_it() {
   }
 }
 
+/// Found by the seventy-eighth round (the reviewer of states), D: a sync killed once it had written
+/// the markers, the file settled. `nv commit <dir> <message>` sent the writer to `nv commit <dir>`,
+/// which sent it to `nv sync <dir>`, which finished the sync and refused, saying nothing of having
+/// finished it. The commit with a message says first that the sync is to be finished; the sync
+/// says it finished it, as something done (exit 1), and then what is left.
+#[test]
+fn a_settled_file_after_a_cut_sync_is_led_one_way() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("settled-after-cut-led");
+  assert_eq!(run("w1", "perl -pi -e 's/^2$/theirs/' a.txt && $NV git commit -qam theirs && $NV git push -q").0, 0);
+  assert_eq!(run("w2", "perl -pi -e 's/^2$/mine/' a.txt && $NV commit . mine >/dev/null").0, 0);
+  run("w2", "NV_DIE_AT=arrive-head $NV sync . >/dev/null 2>&1; true");
+  assert!(run("w2", "cat a.txt").1.contains("<<<<<<<"));
+  assert_eq!(run("w2", "printf '1\nboth\n3\n4\n5\n6\n' > a.txt").0, 0);
+  let (code, said) = run("w2", "$NV commit . settled");
+  assert_eq!(code, 2, "{said}");
+  assert!(said.contains("a sync was cut short") && said.contains("`nv sync <dir>`"), "{said}");
+  let (code, said) = run("w2", "$NV sync .");
+  assert_eq!(code, 1, "{said}");
+  assert!(said.contains("finished the sync that was cut short") && said.contains("`nv commit <dir>` completes"), "{said}");
+  let (code, said) = run("w2", "$NV commit .");
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run("w2", "$NV push .");
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("w1", "$NV git pull -q --rebase && sed -n 2p a.txt").1, "both\n");
+}
+
+/// Found by the seventy-eighth round (the reviewer of states), B: a directory of the writer's made,
+/// after a sync was killed, where the ref changed a file, was named with the advice to take the
+/// ref's by `nv git restore <path>`, which refused it (the directory holds a file nv does not
+/// track). The advice says to move it away first, and followed, takes the ref's.
+#[test]
+fn the_advice_to_take_the_refs_file_over_a_directory_made_after_a_cut_sync_can_be_followed() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("advice-over-own-dir");
+  assert_eq!(run("w1", "echo theirs > b.txt && $NV git commit -qam theirs && $NV git push -q").0, 0);
+  assert_eq!(run("w2", "perl -pi -e 's/^6$/W2/' a.txt && $NV git commit -qam w2").0, 0);
+  run("w2", "NV_DIE_AT=arrive-noted $NV git pull --rebase >/dev/null 2>&1; true");
+  assert_eq!(run("w2", "rm b.txt && mkdir b.txt && echo MINE > b.txt/c1").0, 0);
+  let (code, said) = run("w2", "$NV git pull --rebase 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("changed here while the sync was cut short") && said.contains("b.txt"), "{said}");
+  assert!(said.contains("moved away first"), "{said}");
+  let (code, said) = run("w2", "mv b.txt ../aside && $NV git restore b.txt 2>&1 && cat b.txt");
+  assert_eq!((code, said.as_str()), (0, "theirs\n"));
+  assert_eq!(run("w2", "$NV git status --porcelain").1, "");
+}
+
 /// Found by the seventy-third round (the reviewer of states), C: where the ref made a link a
 /// directory, a link pointed elsewhere after a sync was killed, before the directory was written,
 /// was named as standing and then put aside, the ref's directory written in its place; the next
@@ -12486,6 +12540,13 @@ fn the_way_out_of_a_refused_merge_names_the_commits_made_after_it() {
   let (code, said) = run("w1", "$NV sync .");
   assert_eq!(code, 2, "{said}");
   assert!(said.contains("is a merge") && said.contains("the later one"), "the commit made after the merge is not named: {said}");
+  // Seventy-eighth round: named by an id that `nv restore` and `nv since` do not take, and by
+  // nothing that said how to see what it changed. `nv git show` is named, and shows it.
+  let shown = said.lines().find_map(|line| line.split("`nv git show ").nth(1)).and_then(|rest| rest.split('`').next()).map(str::to_string);
+  let Some(shown) = shown else { panic!("no `nv git show` named: {said}") };
+  let (code, said) = run("w1", &format!("$NV git show --stat {shown}"));
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("the later one") && said.contains("a.txt"), "{said}");
 }
 
 /// Fifty-ninth round: beside Git, the ref's commits taken in with Git's own `git pull --no-rebase`
@@ -12969,6 +13030,44 @@ fn a_push_refused_before_it_was_read_is_heard_back_from() {
   assert!(!pending.contains("not heard back"), "{pending}");
 }
 
+/// Seventy-eighth round: under the rule, a push cut short once it was noted (killed before it was
+/// sent, or held on its way) was sent again and refused before it was read; the first sending may
+/// still come, so the note stayed, and `nv remote` to another ref and `restore pushed` were refused
+/// for good. Refused so, the sending is withdrawn, which the server takes under the rule: it never
+/// lands, and the workspace may go where the refusal sends it.
+#[test]
+fn a_push_cut_short_under_the_rule_is_withdrawn_when_sent_again() {
+  let Some((root, url)) = shared_file("cut-under-rule") else { return };
+  let Ok(admin) = std::env::var("NV_TOKEN") else {
+    eprintln!("NV_TOKEN is not set: the server's own key is needed to make keys");
+    return;
+  };
+  let server = std::env::var("NV_SERVER").unwrap();
+  let server = server.trim_end_matches('/');
+  let run = |text: &str| script(&root, &format!("export NV_KEYS=\"$PWD/keys-admin\"; unset NV_TOKEN; {text}"));
+  let ok = |text: &str| {
+    let (code, said) = run(text);
+    assert_eq!(code, 0, "{text}: {said}");
+    said
+  };
+  ok(&format!("printf '%s\\n' '{admin}' | $NV key {server}"));
+  ok(&format!(
+    "$NV git init -q -b main m && echo one > m/f && $NV commit m first >/dev/null && $NV remote m {url} main >/dev/null && $NV push m >/dev/null 2>&1"
+  ));
+  ok(&format!("$NV team rule {url} main promoted"));
+  run("echo two > m/f && $NV commit m two >/dev/null && NV_DIE_AT=push-noted $NV push m >/dev/null 2>&1");
+  assert!(root.join("m/.nv/pushing").exists());
+  let (code, said) = run("$NV push m 2>&1");
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("promot"), "{said}");
+  assert!(!root.join("m/.nv/pushing").exists(), "{said}");
+  // As the refusal says: to another ref, where the push lands; main never has it.
+  ok(&format!("$NV remote m {url} dev >/dev/null && $NV push m >/dev/null 2>&1"));
+  ok(&format!("$NV team rule {url} main promoted >/dev/null; true"));
+  let said = ok(&format!("$NV clone {url} main v >/dev/null 2>&1 && cat v/f"));
+  assert_eq!(said, "one\n");
+}
+
 /// Seventy-seventh round: after a sync cut short before Git was brought along, `nv since`,
 /// `nv snapshot` and `nv mark` moved Git's branch to the ref's commit, under a `git commit` that
 /// waited in its editor: Git's commit then failed ("cannot lock ref 'HEAD'"), and its message was
@@ -13140,4 +13239,130 @@ fn a_carried_file_removed_after_a_second_cut_is_the_writers_removal() {
   run("w1", "$NV commit . after >/dev/null 2>&1; $NV push . >/dev/null 2>&1");
   let (_, d) = run("w2", "$NV sync . >/dev/null 2>&1; cat d");
   assert_eq!(d, "theirs\n", "the other writer's file was taken off the ref");
+}
+
+/// Seventy-eighth round, beside Git: a sync killed once it had written the ref's change to m, and
+/// before Git was brought along; the user committed with `git commit -a` (which took nv's m with
+/// it) and reverted that commit with `git revert`. The sync that finished put both on the ref's
+/// commit, the revert took m back, and the push published it: the other writer's change was gone
+/// from the ref. What a commit made in the window took in of nv's, and its undoing, are neither
+/// the user's change.
+#[test]
+fn a_git_commit_and_its_revert_on_a_cut_sync_do_not_take_the_refs_change_back() {
+  let Some((root, url)) = shared_file("cut-commit-revert") else { return };
+  let mut ann = Peer::new(&root, "ann", &[], &url);
+  ann.write("m", "1\n");
+  ann.write("u", "u1\n");
+  ann.commit("start");
+  ann.push().unwrap();
+  for (n, point) in ["arrive-written", "arrive-head", "head-saved"].into_iter().enumerate() {
+    let dir = format!("c{n}");
+    let (code, said) = script(
+      &root,
+      &format!(
+        "git clone -q repo {dir} && cd {dir} && git config user.name c && git config user.email c@example.com && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null"
+      ),
+    );
+    assert_eq!(code, 0, "{said}");
+    ann.write("m", &format!("A{n}\n"));
+    ann.commit("a1");
+    ann.push().unwrap();
+    let (_, said) = script(
+      &root.join(&dir),
+      &format!(
+        "NV_DIE_AT={point} $NV sync . >/dev/null 2>&1; echo mine{n} > u && git commit -qam g1 && git revert --no-edit HEAD >/dev/null; $NV commit . after 2>&1; $NV sync . 2>&1; $NV push . 2>&1"
+      ),
+    );
+    ann.sync().unwrap();
+    assert_eq!(ann.read("m").as_deref(), Some(format!("A{n}\n").as_str()), "killed at {point}: {said}");
+  }
+}
+
+/// Seventy-eighth round, beside Git: `nv restore <dir> before-sync` killed once nv stood where it
+/// went and before Git was brought along, with the ref's m taken back on disk. The user put that
+/// aside with `git stash`, recorded with `nv snapshot` (or `nv mark`), took the stash back, and
+/// committed everything with Git. Git's commit held nv's half of the undo, a revert of the other
+/// writer's change; the record between had nv take the file for one the user wrote, and the push
+/// published the revert unsaid. Without the record nv put the file back, and said so.
+#[test]
+fn a_stash_and_a_record_over_a_cut_before_sync_do_not_publish_its_revert() {
+  let Some((root, url)) = shared_file("cut-undo-stash") else { return };
+  let mut ann = Peer::new(&root, "ann", &[], &url);
+  ann.write("m", "1\n");
+  ann.write("n", "n1\n");
+  ann.commit("start");
+  ann.push().unwrap();
+  for (n, look) in ["snapshot .", "mark . x"].into_iter().enumerate() {
+    let dir = format!("c{n}");
+    let (code, said) = script(
+      &root,
+      &format!(
+        "git clone -q repo {dir} && cd {dir} && git config user.name c && git config user.email c@example.com && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null"
+      ),
+    );
+    assert_eq!(code, 0, "{said}");
+    ann.write("m", &format!("A{n}\n"));
+    ann.commit("a1");
+    ann.push().unwrap();
+    let (_, said) = script(
+      &root.join(&dir),
+      &format!(
+        "$NV sync . >/dev/null 2>&1; NV_DIE_AT=undo-done $NV restore . before-sync >/dev/null 2>&1; git stash -q && $NV {look} 2>&1; git stash pop -q && echo nU{n} > n && git commit -qam g; $NV commit . after 2>&1; $NV push . 2>&1"
+      ),
+    );
+    ann.sync().unwrap();
+    assert_eq!(ann.read("m").as_deref(), Some(format!("A{n}\n").as_str()), "{look}: {said}");
+    assert_eq!(ann.read("n").as_deref(), Some(format!("nU{n}\n").as_str()), "{look}: {said}");
+  }
+}
+
+/// Seventy-eighth round: the ref changed L; a sync of it was cut short before it wrote, the
+/// writer changed L (a file, a link where the ref has a link) or removed it, and the next sync was
+/// cut short once it had written L with both versions, left the writer's link standing, or put the
+/// ref's L back where it had been removed. The writer put L
+/// back as it had committed it, never having seen the markers. That is the writer's change taken
+/// back, not a way of settling the markers: the ref's L is written and said, and the next push
+/// keeps it. Taken for a settling, the push took the other writer's change off the ref.
+#[test]
+fn an_edit_taken_back_between_two_cut_syncs_lets_the_refs_change_in() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  for (n, (point, kind)) in [
+    ("arrive-written", "file"),
+    ("arrive-standing", "file"),
+    ("arrive-head", "file"),
+    ("head-saved", "file"),
+    ("arrive-head", "link"),
+    ("arrive-written", "removed"),
+    ("arrive-head", "removed"),
+  ]
+  .into_iter()
+  .enumerate()
+  {
+    let link = kind == "link";
+    let (_root, run) = two_writers(&format!("taken-back-{n}"));
+    let (start, theirs, mine, back, read) = match kind {
+      "link" => ("echo s > s && ln -s s L", "rm L && ln -s a.txt L", "rm L && ln -s c.txt L", "rm -f L && ln -s s L", "readlink L"),
+      "removed" => ("printf 'n1\\nn2\\n' > L", "printf 'n1\\nn2-theirs\\n' > L", "rm L", "printf 'n1\\nn2\\n' > L", "cat L"),
+      _ => ("printf 'n1\\nn2\\n' > L", "printf 'n1\\nn2-theirs\\n' > L", "echo MINE > L", "printf 'n1\\nn2\\n' > L", "cat L"),
+    };
+    assert_eq!(run("w1", &format!("{start} && $NV commit . first >/dev/null && $NV push . >/dev/null")).0, 0);
+    assert_eq!(run("w2", &format!("$NV sync . >/dev/null && {theirs} && $NV commit . theirs >/dev/null && $NV push . >/dev/null")).0, 0);
+    let (_, wanted) = run("w2", read);
+    run(
+      "w1",
+      &format!(
+        "echo mine > c.txt && $NV commit . mine >/dev/null; NV_DIE_AT=arrive-noted $NV sync . >/dev/null 2>&1; {mine}; NV_DIE_AT={point} $NV sync . >/dev/null 2>&1; {back}; true"
+      ),
+    );
+    let (code, said) = run("w1", &format!("$NV sync . 2>&1; $NV status . 2>&1; {read}"));
+    assert_eq!(code, 0, "{point}: {said}");
+    assert!(said.ends_with(&wanted), "{point} {link}: the ref's L is not written: {said}");
+    assert!(said.contains("taken back") && !said.lines().any(|line| line.ends_with(" L")), "{point} {link}: {said}");
+    run("w1", "$NV commit . after >/dev/null 2>&1; $NV push . >/dev/null 2>&1");
+    let (_, now) = run("w2", &format!("$NV sync . >/dev/null 2>&1; {read}"));
+    assert_eq!(now, wanted, "{point} {link}: the other writer's L was taken back");
+  }
 }

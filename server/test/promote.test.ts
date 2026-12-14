@@ -68,11 +68,13 @@ async function team() {
   const base = commit(null, [["a", a]], "base");
   assert.equal((await ask("/o/r/push/main?after=0", { method: "POST", body: frame(base, a), key: worker })).status, 200);
   assert.equal((await ask(`/o/r/rule/main?rule=promoted`, { method: "POST" })).status, 200);
-  // A withdrawal from the ref is refused for its rule, and says so as a push's refusal does
-  // (seventy-seventh round: the client took it for a refused key).
+  // A withdrawal from the ref is taken under its rule: it moves nothing, and a push sent before
+  // the rule may still be on its way (seventy-eighth round: refused for the rule, a held sending
+  // landed once the rule was taken away, and a workspace whose push was cut short could not
+  // leave the ref). What landed is said to have.
   const withdrawn = await ask(`/o/r/withdraw/main?sent=${hex(idOf(base))}&sending=${"ab".repeat(16)}`, { method: "POST", key: worker });
-  assert.equal(withdrawn.status, 403);
-  assert.equal((await body(withdrawn)).rule, "promoted");
+  assert.equal(withdrawn.status, 200);
+  assert.deepEqual(await body(withdrawn), { landed: true });
   assert.equal((await ask(`/o/r/policy/${POLICY}`, { method: "POST" })).status, 200);
   // `dev` starts on `main`'s commit.
   let parent = idOf(base);
@@ -740,4 +742,23 @@ test("what a candidate answers is bounded however many checks it has, and says h
   assert.equal(checks[0]!.attempt, `a${many - CHECKS_SHOWN}`);
   assert.equal(checks.at(-1)!.attempt, `a${many - 1}`);
   assert.equal((await t.promote(candidate)).status, 200);
+});
+
+test("a sending withdrawn while a ref is under its rule does not land once the rule is taken away", async () => {
+  const t = await team();
+  const content = text("held\n");
+  const held = commit(idOf(t.base), [["h", content]], "held");
+  const sending = "cd".repeat(16);
+  const withdrawn = await t.ask(`/o/r/withdraw/main?sent=${hex(idOf(held))}&sending=${sending}`, { method: "POST", key: t.worker });
+  assert.equal(withdrawn.status, 200, await withdrawn.clone().text());
+  assert.deepEqual(await body(withdrawn), { withdrawn: true });
+  assert.equal((await t.ask(`/o/r/rule/main`, { method: "DELETE" })).status, 204);
+  const arrived = await t.ask(`/o/r/push/main?after=1&sending=${sending}`, { method: "POST", body: frame(held, content), key: t.worker });
+  assert.equal(arrived.status, 409, await arrived.clone().text());
+  assert.equal((await body(arrived)).status, "withdrawn");
+  assert.equal(await t.tip("main"), hex(idOf(t.base)));
+  // A key that may only read withdraws nothing.
+  const reader = (await body(await t.ask(`/o/r/keys/r1?may=read`, { method: "POST" }))).key as string;
+  const refused = await t.ask(`/o/r/withdraw/main?sent=${hex(idOf(held))}&sending=${"ef".repeat(16)}`, { method: "POST", key: reader });
+  assert.equal(refused.status, 403);
 });
