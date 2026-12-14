@@ -14274,6 +14274,86 @@ fn a_git_commit_after_a_cut_before_sync_over_a_rebased_commit_does_not_revert_th
   assert_eq!(ann.read("N").as_deref(), Some("n\n"), "the other writer's file is off the ref: {said}");
 }
 
+/// Eighty-third round: a sync cut short after it had made a file a directory, and the writer made
+/// it a file again, edited. Every sync after failed with the system's words for the file under
+/// it ("File exists"), and nothing named the file in the way or said what to do with it.
+#[test]
+fn a_file_made_again_where_a_cut_sync_needs_a_directory_is_named() {
+  let Some((root, url)) = shared_file("file-again-over-dir") else { return };
+  let mut ann = Peer::new(&root, "ann", &[], &url);
+  let mut bob = Peer::new(&root, "bob", &[], &url);
+  assert_eq!(script(&ann.dir, "printf 'a1\\na2\\na3\\n' > a && echo b > b").0, 0);
+  ann.commit("start");
+  ann.push().unwrap();
+  bob.sync().unwrap();
+  assert_eq!(script(&ann.dir, "rm a && mkdir a && echo z > a/z").0, 0);
+  ann.commit("dir");
+  ann.push().unwrap();
+  let (_, said) =
+    script(&bob.dir, "NV_DIE_AT=arrive-written $NV sync . >/dev/null 2>&1; rm -rf a; printf 'a1\\na2-edit\\na3\\n' > a; $NV sync . 2>&1");
+  assert!(said.contains("`a` is a file where") && said.contains("`a/z`"), "the file in the way is not named: {said}");
+  assert_eq!(bob.read("a").as_deref(), Some("a1\na2-edit\na3\n"), "{said}");
+}
+
+/// Eighty-third round, beside Git: a sync cut short before Git was brought along, Git's cleaning
+/// (`git checkout -- L M`) put back what the sync had written, and a mark named that. The next
+/// sync took the cleaning for the sync undone and put the files back as the ref has them, but the
+/// mark held the cleaning as the writer's own edit: going back to it, and committing, took the
+/// other writer's line and removal off the ref. What Git's cleaning undid of the sync is not
+/// recorded as the writer's while Git is still to be brought along.
+#[test]
+fn a_mark_of_git_cleaning_before_git_is_brought_along_does_not_revert_the_ref() {
+  let Some((root, url)) = shared_file("mark-git-clean") else { return };
+  let mut ann = Peer::new(&root, "ann", &[], &url);
+  assert_eq!(script(&ann.dir, "printf 'l1\\nl2\\nl3\\nl4\\n' > L && echo m > M && echo c > c").0, 0);
+  ann.commit("start");
+  ann.push().unwrap();
+  let (code, said) = script(
+    &root,
+    &format!(
+      "git clone -q repo c && cd c && git config user.name c && git config user.email c@example.com && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(script(&ann.dir, "sed -i s/l2/l2-theirs/ L && rm M").0, 0);
+  ann.commit("theirs");
+  ann.push().unwrap();
+  let (_, said) = script(
+    &root.join("c"),
+    "NV_DIE_AT=mirror-begun $NV sync . >/dev/null 2>&1; git checkout -q -- L M; $NV mark . x 2>&1; $NV sync . 2>&1; $NV restore . x 2>&1; $NV commit . wip 2>&1; $NV push . 2>&1",
+  );
+  ann.sync().unwrap();
+  assert_eq!(ann.read("L").as_deref(), Some("l1\nl2-theirs\nl3\nl4\n"), "the other writer's line is off the ref: {said}");
+  assert_eq!(ann.read("M"), None, "the file the other writer removed is back on the ref: {said}");
+}
+
+/// Eighty-third round, beside Git: `nv restore <dir> pushed` cut short before Git was brought along
+/// left Git on the commit it set aside with the ref's files, and the writer committed what
+/// `git status` showed with Git. The sync took that commit for a revert nobody asked for and put
+/// the set-aside file back, and the push published what was set aside. Reverting the workspace's
+/// own commits is what was asked for: the ref keeps its file.
+#[test]
+fn a_git_commit_after_a_cut_restore_pushed_does_not_publish_what_was_set_aside() {
+  let Some((root, url)) = shared_file("git-commit-cut-pushed") else { return };
+  let mut ann = Peer::new(&root, "ann", &[], &url);
+  assert_eq!(script(&ann.dir, "echo c > c && echo a > a").0, 0);
+  ann.commit("start");
+  ann.push().unwrap();
+  let (code, said) = script(
+    &root,
+    &format!(
+      "git clone -q repo c && cd c && git config user.name c && git config user.email c@example.com && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  let (_, said) = script(
+    &root.join("c"),
+    "echo c-mine > c && git commit -qam mine; NV_DIE_AT=mirror-begun $NV restore . pushed >/dev/null 2>&1; git commit -qam wip; $NV sync . 2>&1; $NV commit . after 2>&1; $NV push . 2>&1",
+  );
+  ann.sync().unwrap();
+  assert_eq!(ann.read("c").as_deref(), Some("c\n"), "what was set aside was published: {said}");
+}
+
 /// Eighty-third round, beside Git: the same window, and the writer edits after Git's cleaning, so
 /// that the files are no longer byte for byte as Git had them. The edit stood on what Git had
 /// before the sync, and was taken for an edit of what the ref has: the commit after took the

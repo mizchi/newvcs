@@ -8242,3 +8242,52 @@ a random tester and an oracle of its own, and the server given its address and n
     started on a commit whose links its ref changed since spells all of them (`TODO.md`).
 
 Work was lost twice, and the eighty-second round is not counted as clean.
+
+## The eighty-third round
+
+Four reviewers on cc3d368, in the safe range: beside Git, many writers and snapshots each with
+a random tester and an oracle of its own, and the server given its address and nothing else.
+
+- **Snapshots, restores and kills**, against a model of what each state should hold:
+  - **Work lost.** A sync cut short before Git was brought along, Git's cleaning in the window,
+    and an edit on top: the edit stood on what Git had before the sync and was taken for an
+    edit of what the ref has, and the commit after took the other writer's line off the ref and
+    put back a file it removed. Bringing Git along now merges such an edit with the ref's
+    change; a clash is left with both versions, and an edit of a file the ref removed is named
+    (`an_edit_after_git_cleaning_before_git_is_brought_along_is_merged_with_the_ref`).
+  - **Work lost.** `nv restore <dir> before-sync` cut short before Git was brought along, after
+    a sync that had put the workspace's commit on the ref's, then `git commit -a`: Git's commit
+    took in a revert of the ref's change, and the push after published it. The revert is put
+    back as changes not committed, and a push is refused until they are committed
+    (`a_git_commit_after_a_cut_before_sync_over_a_rebased_commit_does_not_revert_the_ref`).
+  - **Work lost.** In the same window, Git's cleaning named by a mark: the next sync put the
+    files back as the ref has them, but the mark held the cleaning as the writer's edit, and
+    going back to it took the other writer's change off the ref. What Git's cleaning put back
+    of what the sync wrote is not recorded as the writer's while Git is still to be brought
+    along (`a_mark_of_git_cleaning_before_git_is_brought_along_does_not_revert_the_ref`).
+  - `nv restore <dir> pushed` cut short before Git was brought along, then `git commit -a` of
+    what `git status` showed: taken for a revert nobody asked for, the commit set aside was put
+    back and published. Setting aside is what was asked for
+    (`a_git_commit_after_a_cut_restore_pushed_does_not_publish_what_was_set_aside`).
+  - A file made again over the directory a cut sync had made of it, edited: every sync after
+    failed with "File exists". The file in the way is named
+    (`a_file_made_again_where_a_cut_sync_needs_a_directory_is_named`).
+  - `nv restore <dir> ~1` after a sync goes back over a commit made with Git that the same
+    restore before the sync refuses to (`TODO.md`).
+- **Beside Git**, against real Git in a twin directory:
+  - **Work lost.** `nv adopt <dir> --undo` took nv out while it held the only copy of an edit
+    Git had written over, or of a file Git had stopped tracking: the store went with it. It now
+    refuses and names them, and `--undo --drop` takes nv out all the same
+    (`taking_nv_out_does_not_drop_unsaid_what_only_nv_holds`).
+- **Many writers**, against a model of the ref:
+  - After a push not heard back from and a reset below part of it, `nv pending` lists commits
+    the ref has as not pushed (`TODO.md`).
+- **The server, given its address and nothing else**:
+  - A ref started on a commit that set a file where the same commit removed what was below it
+    (`N/D` made a file, `N/D/x` removed) did not hold the file
+    (`server/test/refs.test.ts`).
+  - Starting a ref on an older commit costs what the ref changed below the paths it moved
+    since, not the commit's tree: 7.5 s, 5.7 s and 17.7 s on three histories (`TODO.md`,
+    `docs/server.md`).
+
+Work was lost four times, and the eighty-third round is not counted as clean.

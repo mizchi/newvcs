@@ -214,6 +214,21 @@ fn first_parents_meet(store: &mut Store, a: Id, b: Id) -> Result<Option<Id>> {
   Ok(line(store, a)?.into_iter().find(|id| of_b.contains(id)))
 }
 
+/// Whether the last thing the workspace did, snapshots aside, was to set aside its own commits
+/// with `wanted` among them (`nv restore <dir> pushed`): going back from there is what was asked
+/// for, and a commit of Git's that takes it in reverts nobody else's work (eighty-third round: cut
+/// short before Git was brought along, the commit the writer made of `git status` was taken for
+/// a revert nobody asked for, and the push published what was set aside).
+fn set_aside_over(store: &mut Store, ws: &Workspace, wanted: Id) -> Result<bool> {
+  let operations = ws.operations();
+  let Some((_, what, id)) = operations.iter().rev().find(|(_, what, _)| what != "snapshot") else { return Ok(false) };
+  if what != "set-aside" {
+    return Ok(false);
+  }
+  let Some(kept) = crate::unhex(id).and_then(|b| Id::try_from(b.as_slice()).ok()) else { return Ok(false) };
+  holds(store, kept, wanted)
+}
+
 fn holds(store: &mut Store, tip: Id, wanted: Id) -> Result<bool> {
   let mut seen = std::collections::HashSet::from([tip]);
   let mut todo = vec![tip];
@@ -1683,6 +1698,76 @@ pub fn follow(store: &mut Store, ws: &mut Workspace) -> Result<Option<String>> {
   follow_as(store, ws, true)
 }
 
+/// How the two drifted, as `follow` takes it: a commit of nv's that came from Git, and did not
+/// live to write down that the two agreed there, is a move of Git's, not of nv's.
+fn drift_to_follow(store: &mut Store, ws: &Workspace) -> Option<Drift> {
+  let mut state = drift(ws)?;
+  // nv's head is the commit a publishing made, which did not live to write down that the two
+  // agreed there: it came from Git, not from a server, and Git has moved from it since (a
+  // `git reset`). Git moved last (twenty-fourth round: Git was moved forward again, over the
+  // reset, with the files as the reset left them).
+  if state == Drift::NvMoved
+    && let Some(made) = noted_published(&ws.root).and_then(|made| unhex(&made)).and_then(|b| <[u8; 20]>::try_from(b).ok())
+    && store.of_git(&made).is_some_and(|made| ws.base == Some(made))
+  {
+    state = Drift::GitMoved(git_head(&ws.root).1);
+  }
+  // Nor is a commit of Git's that a follow took in, and did not live to write down that the two
+  // agreed there (twenty-sixth round: taken back with `git reset HEAD~1`, it was brought back to
+  // Git over the reset).
+  else if state == Drift::NvMoved
+    && let Some(taken) =
+      std::fs::read_to_string(meta(&ws.root, FOLLOWING)).ok().and_then(|t| unhex(t.trim())).and_then(|b| <[u8; 20]>::try_from(b).ok())
+    && store.of_git(&taken).is_some_and(|taken| ws.base == Some(taken))
+  {
+    state = Drift::GitMoved(git_head(&ws.root).1);
+  }
+  // Nor is nv's commit for one of Git's it stood on, which a follow made and did not live to
+  // write down that the two agreed there: it is private, and never given to Git.
+  else if state == Drift::NvMoved && ws.base.is_some_and(|base| store.git_of(&base).is_none() && stood_in(&ws.root, &base)) {
+    state = Drift::GitMoved(git_head(&ws.root).1);
+  }
+  Some(state)
+}
+
+/// Paths, each with the mode and content it had where the two last agreed (none: not there).
+pub type Undone = std::collections::HashMap<Vec<u8>, Option<(u32, Id)>>;
+
+/// What Git's cleaning put back, while Git is still to be brought along to where a sync left nv,
+/// of what the sync had written: each path as the sync found it, and as it is on disk again.
+/// The next command that builds on the workspace puts it back as the ref has it
+/// (`put_back_undone`); it is not the writer's edit, and a snapshot does not record it as one
+/// (eighty-third round: a mark held it, and going back to the mark took the other writer's
+/// change off the ref). Where the sync left a path with both versions, the writer's word decides,
+/// and it is recorded as it is.
+pub fn undone_in_window(ws: &Workspace) -> Option<Undone> {
+  if !matches!(drift(ws)?, Drift::NvMoved) {
+    return None;
+  }
+  let mut store = Store::open(&ws.store).ok()?;
+  if !matches!(drift_to_follow(&mut store, ws)?, Drift::NvMoved) {
+    return None;
+  }
+  let (was, head) = (read_point(&ws.root)?.nv?, ws.base?);
+  let (from, to) = (root_of(&mut store, &was).ok()?, root_of(&mut store, &head).ok()?);
+  let clashed = crate::remote::left_with_both(ws);
+  let mut out = std::collections::HashMap::new();
+  for (path, _) in crate::manifest::diff(&mut store, from, to).ok()? {
+    if clashed.contains(&path) || workspace::link_on_the_way(&ws.root, &path).is_some() {
+      continue;
+    }
+    let old = match from {
+      Some(from) => crate::manifest::lookup(&mut store, from, &path).ok()?,
+      None => None,
+    };
+    if old.is_some_and(|e| e.is_dir() || e.mode == crate::manifest::MODE_GITLINK) {
+      continue;
+    }
+    out.insert(path, old.map(|e| (e.mode, e.id)));
+  }
+  Some(out)
+}
+
 /// What `follow` does where Git moved, and nothing where only nv did: Git is not moved. For what
 /// runs behind the writer, the watcher and the hook after a tool's write, which no command of the
 /// writer's started: Git's HEAD moving then moves it under whatever Git command is running
@@ -1711,35 +1796,10 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
   if shared(&ws.root) {
     note_untracked_by_git(&ws.root, &[])?;
   }
-  let Some(mut state) = drift(ws) else { return Ok(None) };
+  let Some(state) = drift_to_follow(store, ws) else { return Ok(None) };
   let root = ws.root.clone();
-  let (branch, git_at) = git_head(&root);
+  let (branch, _) = git_head(&root);
   let was = read_point(&root).and_then(|point| point.nv);
-  // nv's head is the commit a publishing made, which did not live to write down that the two
-  // agreed there: it came from Git, not from a server, and Git has moved from it since (a
-  // `git reset`). Git moved last (twenty-fourth round: Git was moved forward again, over the
-  // reset, with the files as the reset left them).
-  if state == Drift::NvMoved
-    && let Some(made) = noted_published(&root).and_then(|made| unhex(&made)).and_then(|b| <[u8; 20]>::try_from(b).ok())
-    && store.of_git(&made).is_some_and(|made| ws.base == Some(made))
-  {
-    state = Drift::GitMoved(git_at);
-  }
-  // Nor is a commit of Git's that a follow took in, and did not live to write down that the two
-  // agreed there (twenty-sixth round: taken back with `git reset HEAD~1`, it was brought back to
-  // Git over the reset).
-  else if state == Drift::NvMoved
-    && let Some(taken) =
-      std::fs::read_to_string(meta(&root, FOLLOWING)).ok().and_then(|t| unhex(t.trim())).and_then(|b| <[u8; 20]>::try_from(b).ok())
-    && store.of_git(&taken).is_some_and(|taken| ws.base == Some(taken))
-  {
-    state = Drift::GitMoved(git_at);
-  }
-  // Nor is nv's commit for one of Git's it stood on, which a follow made and did not live to
-  // write down that the two agreed there: it is private, and never given to Git.
-  else if state == Drift::NvMoved && ws.base.is_some_and(|base| store.git_of(&base).is_none() && stood_in(&root, &base)) {
-    state = Drift::GitMoved(git_at);
-  }
   match state {
     Drift::InStep => {
       // What a publishing or a follow noted is done with once the two agree, wherever they agree.
@@ -1920,7 +1980,8 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
           // Gone back below that point, or beside it: to the workspace's own commit as it was
           // before a sync put it on the ref's (eighty-third round: `before-sync` cut short after
           // such a sync went to neither, and Git's commit took in a revert of the ref's).
-          && (went_back.is_some() || (!holds(store, mine, was)? && holds(store, theirs, was)?))
+          && (went_back.is_some()
+            || (!holds(store, mine, was)? && holds(store, theirs, was)? && !set_aside_over(store, ws, was)?))
         {
           let base = root_of(store, ws.base)?;
           // As Git's index has them where Git is bringing something in (seventy-third round: a
@@ -5328,7 +5389,7 @@ fn only_nv_holds(root: &Path) -> Result<Vec<String>> {
   let mut wanted: Vec<(String, String)> = Vec::new();
   for (path, (entry, state)) in last {
     let (Some(entry), Some(state)) = (entry.filter(|e| !e.is_dir() && e.mode != crate::manifest::MODE_GITLINK), state) else { continue };
-    if !on.contains_key(&state) {
+    if let std::collections::hash_map::Entry::Vacant(slot) = on.entry(state) {
       let mut at = Some(state);
       for _ in 0..100_000 {
         match at {
@@ -5336,8 +5397,7 @@ fn only_nv_holds(root: &Path) -> Result<Vec<String>> {
           _ => break,
         }
       }
-      let found = root_at(&mut store, at)?;
-      on.insert(state, found);
+      slot.insert(root_at(&mut store, at)?);
     }
     let disk = match workspace::content_at(root, &path) {
       Ok(Some((mode, bytes))) => Some((mode, crate::store::object_id(crate::store::Kind::Blob, &bytes))),

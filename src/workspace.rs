@@ -2021,6 +2021,26 @@ impl Ways {
   }
 }
 
+/// The first of the directories on the way to `dir` that is not one: a file, or a link to one,
+/// as a path of the tree.
+fn file_in_the_way(root: &Path, dir: &Path) -> Option<Vec<u8>> {
+  let below = dir.strip_prefix(root).ok()?;
+  let mut at = root.to_path_buf();
+  for part in below.components() {
+    at.push(part);
+    match std::fs::metadata(&at) {
+      Ok(meta) if !meta.is_dir() => return Some(below_root(root, &at)),
+      Ok(_) => {}
+      Err(_) => return None,
+    }
+  }
+  None
+}
+
+fn below_root(root: &Path, at: &Path) -> Vec<u8> {
+  at.strip_prefix(root).unwrap_or(at).as_os_str().as_encoded_bytes().to_vec()
+}
+
 /// `place_with`, writing `written` (bytes that are `entry` once stored) where it is given, in
 /// place of what the line-ending rules would write.
 fn place_as(
@@ -2058,7 +2078,16 @@ fn place_as(
       }
       std::fs::remove_file(&link).map_err(|e| fail(&link, e))?;
     }
-    std::fs::create_dir_all(parent).map_err(|e| fail(&dest, e))?;
+    std::fs::create_dir_all(parent).map_err(|e| match file_in_the_way(root, parent) {
+      // Named, with what to do with it: the system's words name the file to be written, not the
+      // one in its way (eighty-third round: every sync after one cut short said "File exists").
+      Some(file) => format!(
+        "`{}` is a file where `{}` needs a directory: nv did not write over it. Move it aside; what it holds can be put back after.",
+        String::from_utf8_lossy(&file),
+        String::from_utf8_lossy(path)
+      ),
+      None => fail(&dest, e),
+    })?;
     let mut at = Some(parent);
     while let Some(dir) = at.filter(|dir| dir.starts_with(root) && *dir != root) {
       if !ways.0.insert(dir.to_path_buf()) {
@@ -4655,6 +4684,16 @@ fn settle(ws: &Workspace, mut index: Index, parts: Vec<Part>, same_place: bool, 
     && let Some(kept_out) = crate::colocated::kept_out(&ws.root)
   {
     out.retain(|(path, new, _)| new.is_some() || !kept_out.contains(path));
+  }
+  // Nor is what Git's cleaning put back of what a sync wrote, while Git is still to be brought
+  // along: the next command that builds on the workspace puts it back as the ref has it.
+  if !out.is_empty()
+    && let Some(undone) = crate::colocated::undone_in_window(ws)
+  {
+    out.retain(|(path, new, _)| match undone.get(path) {
+      Some(was) => *was != new.as_ref().map(|(mode, bytes)| (*mode, crate::store::object_id(crate::store::Kind::Blob, bytes))),
+      None => true,
+    });
   }
   // Nor is a file of Git's commit that nv stands on without taking it in, whose name no tree of
   // nv's may have: nv leaves it out of what it records, as it is in Git.

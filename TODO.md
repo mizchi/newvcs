@@ -12,6 +12,17 @@
   the depth term, or refuse a start that would cost more than a push may.
 - After a push not heard back from and a reset below part of it, `nv pending` lists the commits
   the ref has as not pushed, until the sync that the refused push names.
+- Beside Git, `nv restore <dir> ~1` after a sync that put a commit made with Git on the ref's goes
+  back over that commit and leaves its revert as changes not committed (the state before is
+  kept), where the same restore before the sync is refused as from before Git moved: the sync
+  logs the commit it made again as one of the workspace's own. Carry where a commit made again
+  came from, and refuse as before the sync (states reviewer's `repro-f`).
+- An edit made after Git's cleaning in the window before Git is brought along, then named by a
+  snapshot or a mark before the next command that brings Git along, is recorded as an edit of
+  what Git had before the sync: the mark holds the ref's change undone around the edit. The
+  next command merges the files on disk, not the mark.
+- `nv status` in that window says nothing of the files Git's cleaning put back, which it leaves
+  out of what it records: it could say that the next command puts them back as the ref has them.
 
 ## From the eighty-second round
 
