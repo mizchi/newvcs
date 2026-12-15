@@ -33,6 +33,22 @@
   it for both (`repro-92.py`). `withdrawn_sendings` never shrinks, and a withdrawal on a ref that
   does not exist answers 200, so any write key adds a row a request. `sent_by` grows one row
   (about 66 B) per landed commit of a sending; refused chains add none.
+- Snapshots and kills (the states reviewer's `p98/repro-*.sh`), no loss:
+  - A (class 3): after `nv adopt` was killed, `nv publish .`, `nv pending . --wait` and
+    `nv checkpoint .` leave `.nv/checks`, and the advised `nv adopt .` then refuses over it; only
+    `--undo` gets out. `nv check` says "never joined" meanwhile.
+  - B: adopt killed after nv's index was saved, then `git commit -am`, then adopt again: "1 that
+    differ" though Git is clean, and `status` lists a removal Git committed.
+  - C: `nv git switch -c` killed at its first write leaves the branch made; run again, 128.
+  - D: after a sync killed at `arrive-written`/`-standing`, `pending --wait` and `publish` call
+    the ref's half-written changes the writer's own, and advise what refuses.
+  - E: the first `nv git commit` of a repository, killed at `commit-head-saved`, never makes
+    `main`; every later commit says the branch moved, yet commits.
+  - F: `nv git reset HEAD~1` (mixed) killed between moving HEAD and writing the index, run again,
+    goes back twice (Git writes the index first).
+  - G: `nv git reset --hard HEAD~1` killed while writing files, run again, finishes and then goes
+    back once more.
+  - Not reproduced: seed 98347, `restore ~4 --recorded` killed at `restore-done` with a watcher.
 - First-class conflicts (`docs/conflicts.md`): the versions a file left with both was merged from
   are kept in the store and noted. A sync over a conflict nobody touched, merging again from
   them, and a restore that finds them again, are not built yet.
