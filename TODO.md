@@ -5,9 +5,6 @@
 - Many writers (class 4): a twin told its push was "landed by an earlier push of the same commit";
   the server's "(yours: ...)" wording.
 - Snapshots and kills (the states reviewer's `r99/states/p99/`), no loss:
-  - A (class 2): a partial `restore . pushed` over an edit does not say the edit was set aside.
-  - D (class 3): a commit refused after a cut sync removes `.nv/conflicts-markers` and
-    `.nv/conflicts-sides`.
   - Class 4: "What was on disk ... kept" said twice; "left as they were" for a file that already
     holds the state's bytes; `nv mark` takes `checkpoint-<name>`; a path over 1,024 bytes stops
     snapshots of everything else.

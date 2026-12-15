@@ -828,6 +828,72 @@ fn the_versions_a_file_left_with_both_was_merged_from_are_kept() {
   assert_eq!(workspace::conflict_of(&mut bob.store, &bob.ws, b"shared.txt").unwrap(), None);
 }
 
+/// Ninety-ninth round (states, D): a sync cut short once it had noted the markers of a file left
+/// with both versions, and before it listed the file. A command that looked at what was left to
+/// settle found nothing listed, and let go of the notes the sync had written for it (the markers'
+/// length, and the versions the file was merged from): `nv commit`, which then refused for the sync
+/// cut short. The sync that finishes the cut keeps what was merged.
+#[test]
+fn a_command_refused_after_a_cut_sync_keeps_what_the_sync_noted_of_its_conflicts() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  for (n, next) in ["status .", "commit . settle", "snapshot .", "mark . m"].into_iter().enumerate() {
+    let (_root, run) = two_writers(&format!("cut-notes-{n}"));
+    assert_eq!(run("w1", "printf 'l1\\nl2\\nl3\\n' > a && $NV commit . c1 >/dev/null && $NV push . >/dev/null").0, 0);
+    assert_eq!(
+      run("w2", "$NV sync . >/dev/null && printf 'l1\\nTHEIRS\\nl3\\n' > a && $NV commit . theirs >/dev/null && $NV push . >/dev/null").0,
+      0
+    );
+    let (_, said) = run(
+      "w1",
+      &format!(
+        "printf 'l1\\nMINE\\nl3\\n' > a && $NV commit . mine >/dev/null; NV_DIE_AT=unsettled-noted $NV sync . >/dev/null 2>&1; $NV {next} >/dev/null 2>&1; ls .nv | grep conflicts | tr '\\n' ' '; echo; $NV sync . 2>&1; ls .nv | grep conflicts | tr '\\n' ' '; echo; cut -f1 .nv/conflicts-sides"
+      ),
+    );
+    let lines: Vec<&str> = said.lines().collect();
+    assert!(
+      lines[0].contains("conflicts-markers") && lines[0].contains("conflicts-sides"),
+      "{next}: the sync's notes were let go of: {said}"
+    );
+    assert!(said.lines().last() == Some("a"), "{next}: what a was merged from is not kept once the sync is finished: {said}");
+  }
+}
+
+/// Ninety-ninth round (states, A): `nv restore . pushed` that could not write one file (immutable
+/// here; a directory made in its window does the same), with an edit not committed beside the
+/// commit not pushed, said only that what was on disk was kept: not that the commit was set aside,
+/// nor that the file it could not write still holds what was set aside, which the next commit
+/// then published under another message.
+#[test]
+fn a_restore_pushed_that_cannot_write_a_file_says_what_it_set_aside() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  for edit in [true, false] {
+    let (_root, run) = two_writers(&format!("aside-partly-{edit}"));
+    assert_eq!(run("w1", "mkdir d && echo x1 > d/x && echo y1 > d/y && $NV commit . c1 >/dev/null && $NV push . >/dev/null").0, 0);
+    assert_eq!(run("w1", "echo x2 > d/x && $NV commit . local >/dev/null").0, 0);
+    if edit {
+      assert_eq!(run("w1", "echo EDIT > d/y").0, 0);
+    }
+    if run("w1", "chattr +i d/x").0 != 0 {
+      eprintln!("no chattr here: left out");
+      return;
+    }
+    let (code, said) = run("w1", "$NV restore . pushed");
+    let _ = run("w1", "chattr -i d/x");
+    assert_eq!(code, 1, "{said}");
+    assert!(said.contains("set aside as"), "edit {edit}: what was set aside is not said: {said}");
+    assert!(
+      said.contains("What could not be written still holds what was set aside"),
+      "edit {edit}: the file not written is not said to hold it: {said}"
+    );
+  }
+}
+
 /// mizchi/newvcs#37: a path `.gitattributes` says is not to be merged (`-merge`) was merged line by
 /// line all the same. Changed on both sides it is now what a file without lines is: the sync says
 /// which, and touches nothing.

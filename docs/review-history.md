@@ -9023,7 +9023,11 @@ faults of a proxy, and every earlier repro. The server: about 16,000 requests to
   and dated by the file system's own clock; a checkout of a tree seen before dates its files by a
   file written beside them before they are put in place
   (`an_edit_made_while_a_checkout_is_placed_is_seen`,
-  `an_edit_made_as_a_restore_puts_a_file_in_place_is_seen`). Open, no loss: a partial
-  `restore . pushed` with an edit does not say what it set aside (A); a commit refused after a cut
-  sync removes the notes of its markers and sides (D); wording (TODO.md).
+  `an_edit_made_as_a_restore_puts_a_file_in_place_is_seen`). Also, no loss: a partial
+  `restore . pushed` with an edit did not say what it set aside, nor that what it could not write
+  still held it (A; `a_restore_pushed_that_cannot_write_a_file_says_what_it_set_aside`); and a
+  command that looked at the files left to settle, after a sync cut short before it listed them,
+  let go of what the sync had noted of them, its markers and the versions they were merged from
+  (D; `a_command_refused_after_a_cut_sync_keeps_what_the_sync_noted_of_its_conflicts`). Open:
+  wording (TODO.md).
 

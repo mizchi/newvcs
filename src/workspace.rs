@@ -8648,9 +8648,13 @@ pub fn set_aside(store: &mut Store, ws: &mut Workspace, author: &str, look: Look
   }
   let Some(mut done) = done else {
     let said = partly.unwrap_or_default();
+    // Said as set aside whether or not the state was named as what was on disk (ninety-ninth
+    // round: with an edit not committed, the state that keeps it was named as only that, and the
+    // commit set aside was not said to be), and what it could not write is said to hold it still:
+    // committed next, it is published under another message.
     return Err(match kept {
-      Some(kept) if !said.contains(&hex(&kept)) => format!(
-        "{said}\nWhat this workspace had and the ref does not is set aside as {}: `nv since <dir> {}` lists it.",
+      Some(kept) => format!(
+        "{said}\nWhat this workspace had and the ref does not is set aside as {}: `nv since <dir> {}` lists it. What could not be written still holds what was set aside: put it back as the ref has it before the next commit, or that commit publishes it.",
         hex(&kept),
         &hex(&kept)[..12]
       ),
@@ -9560,7 +9564,13 @@ pub fn unsettled(ws: &Workspace) -> Vec<String> {
       && read_regular(&ws.root.join(path)).is_some_and(|bytes| crate::drivers::holds_a_marker(&ws.root, path.as_bytes(), &bytes))
   };
   let left: Vec<String> = listed.lines().map(unnoted).filter(|p| marked(&p.as_str())).collect();
-  let _ = set_unsettled(ws, &left, &Default::default());
+  // Only where a file listed is settled: with nothing listed, what a sync cut short noted before
+  // it listed its files (the markers' lengths, what each was merged from) is the finishing sync's,
+  // not let go of by a look (ninety-ninth round: a commit refused for the cut sync took the notes
+  // away, and the finishing sync then kept nothing of what the file was merged from).
+  if left.len() != listed.lines().count() {
+    let _ = set_unsettled(ws, &left, &Default::default());
+  }
   left
 }
 
