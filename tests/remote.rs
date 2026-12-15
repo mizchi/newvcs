@@ -7740,12 +7740,31 @@ fn beside_git_a_commit_of_git_s_while_a_push_catches_up_keeps_the_ref_s_change()
   // And the same in the window of `nv restore . before-sync`, which goes back: there the ref's
   // change Git's commit took in is a revert of it, and is put back (a first fix of this round took
   // the going back for a catching up, and the revert was published).
+  // Ninety-second round: and a squash or an amend there, whose commit does not stand on the HEAD
+  // the going back began from: the restore had not seen Git move by its last file, noted nothing,
+  // and what it had written was taken for the writer's own change on Git's commit.
+  let slow = "MARK=$PWD/../mark NV_REAL_GIT=$PWD/../slowgit";
+  let back = "sync . >/dev/null && $NV restore . before-sync";
+  // The restore's own window, not the sync's: the variables go with the restore.
+  let back_slow = "sync . >/dev/null && MARK=$PWD/../mark NV_REAL_GIT=$PWD/../slowgit NV_NO_WATCH=1 $NV restore . before-sync";
+  let commit = "echo U > u.txt && git commit -qam user";
   let cases = [
-    ("slow", "MARK=$PWD/../mark NV_REAL_GIT=$PWD/../slowgit", "push ."),
-    ("killed", "NV_DIE_AT=mirror-held", "push ."),
-    ("back", "MARK=$PWD/../mark NV_REAL_GIT=$PWD/../slowgit", "sync . >/dev/null && $NV restore . before-sync"),
+    ("slow", slow, "push .", commit),
+    ("killed", "NV_DIE_AT=mirror-held", "push .", commit),
+    ("back", slow, back, commit),
+    ("back-squash", "", back_slow, "echo U > u.txt && git reset -q --soft HEAD~ && git add u.txt && git commit -qm user"),
+    ("back-amend", "", back_slow, "echo U > u.txt && git add u.txt && git commit -q --amend -m user"),
+    // And a `git reset --soft`, which takes no index lock, once Git's index is written for the
+    // going back and before its branch is moved: the move is refused, and the restore's note is
+    // made good (ninety-first round, left open then: the ref's change was published reverted).
+    (
+      "back-late-reset",
+      "",
+      "sync . >/dev/null && SLOW_ON='update-ref -m nv: where nv is HEAD' MARK=$PWD/../mark NV_REAL_GIT=$PWD/../slowgit NV_NO_WATCH=1 $NV restore . before-sync",
+      "git reset -q --soft HEAD~ && while ! grep -q '^end$' ../push.out; do sleep 0.2; done && echo U > u.txt && git add u.txt && git commit -qm user",
+    ),
   ];
-  for (n, (how, env, run)) in cases.iter().enumerate() {
+  for (n, (how, env, run, window)) in cases.iter().enumerate() {
     let Some((root, url)) = shared_file(&format!("git-commit-in-push-catch-up-{n}")) else { return };
     let wait = match *how {
       "killed" => "while ! grep -q '^end$' ../push.out; do sleep 1; done; rm -f .git/index.lock",
@@ -7754,7 +7773,7 @@ fn beside_git_a_commit_of_git_s_while_a_push_catches_up_keeps_the_ref_s_change()
     let (code, said) = script(
       &root,
       &format!(
-        "printf '#!/bin/sh\ncase \" $* \" in *\" update-ref refs/nv/mirroring \"*) touch \"$MARK\"; sleep 2 ;; esac\nexec {{git}} \"$@\"\n' > slowgit && sed -i \"s|{{git}}|$(command -v git)|\" slowgit && chmod +x slowgit && git clone -q repo c && cd c && echo u0 > u.txt && git add u.txt && $NV adopt . >/dev/null && $NV remote . {url} main && $NV commit . u >/dev/null && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && echo b1 > b.txt && git add b.txt && git commit -qm lb && $NV status . >/dev/null && cd ../c && echo theirs > a.txt && $NV commit . theirs >/dev/null && $NV push . >/dev/null && cd ../d && ( ({env} NV_NO_WATCH=1 $NV {run} > ../push.out 2>&1; echo end >> ../push.out) & ) && {wait} && echo U > u.txt && git commit -qam user && while ! grep -q '^end$' ../push.out; do sleep 1; done && ($NV push . >/dev/null 2>&1 || ($NV commit . next >/dev/null 2>&1; $NV push . >/dev/null 2>&1) || ($NV sync . >/dev/null 2>&1; $NV commit . fix >/dev/null 2>&1; $NV push . >/dev/null 2>&1); true) && cd ../c && $NV sync . >/dev/null 2>&1; echo a=$(cat a.txt) b=$(cat b.txt) u=$(cat u.txt)"
+        "printf '#!/bin/sh\ncase \" $* \" in *\" ${{SLOW_ON:-update-ref refs/nv/mirroring}} \"*) touch \"$MARK\"; sleep 2 ;; esac\nexec {{git}} \"$@\"\n' > slowgit && sed -i \"s|{{git}}|$(command -v git)|\" slowgit && chmod +x slowgit && git clone -q repo c && cd c && echo u0 > u.txt && echo a0 > a.txt && git add u.txt a.txt && $NV adopt . >/dev/null && $NV remote . {url} main && $NV commit . u >/dev/null && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && echo b1 > b.txt && git add b.txt && git commit -qm lb && $NV status . >/dev/null && cd ../c && echo theirs > a.txt && $NV commit . theirs >/dev/null && $NV push . >/dev/null && cd ../d && ( ({env} NV_NO_WATCH=1 $NV {run} > ../push.out 2>&1; echo end >> ../push.out) & ) && {wait} && {window} && while ! grep -q '^end$' ../push.out; do sleep 1; done && ($NV commit . next >/dev/null 2>&1; $NV push . >/dev/null 2>&1 || ($NV sync . >/dev/null 2>&1; $NV commit . fix >/dev/null 2>&1; $NV push . >/dev/null 2>&1); true) && cd ../c && $NV sync . >/dev/null 2>&1; echo a=$(cat a.txt) b=$(cat b.txt) u=$(cat u.txt)"
       ),
     );
     assert_eq!(code, 0, "{how}: {said}");
@@ -12969,6 +12988,69 @@ fn the_way_out_of_a_refused_merge_names_the_commits_made_after_it() {
   let (code, said) = run("w1", &format!("$NV git show --stat {shown}"));
   assert_eq!(code, 0, "{said}");
   assert!(said.contains("the later one") && said.contains("a.txt"), "{said}");
+}
+
+/// Ninety-second round (the reviewer of many writers): a merge that brought back a commit of the
+/// workspace's own, never pushed, from a line that also had a commit of the ref's. The way out the
+/// refusal named (a reset to the merge's first parent) took that commit off too, unsaid: after the
+/// sync and the push it was neither on the ref nor on disk. The commits the merge carried that the
+/// ref does not have are named, with the way to make them again.
+#[test]
+fn the_way_out_of_a_refused_merge_names_the_commits_it_carried() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("refused-merge-carried-commits");
+  assert_eq!(run("w1", "echo X1 >> a.txt && $NV commit . X1 >/dev/null && $NV push . >/dev/null").0, 0);
+  assert_eq!(run("w2", "$NV sync . >/dev/null && echo Y1 >> b.txt && $NV commit . Y1 >/dev/null && $NV push . >/dev/null").0, 0);
+  let (code, said) = run(
+    "w1",
+    "x1=$($NV git rev-parse HEAD) && $NV sync . >/dev/null && echo K1 > x.txt && $NV commit . 'the carried one' >/dev/null && k=$($NV git rev-parse HEAD) \
+     && $NV git reset -q --hard $x1 && echo X2 > x2.txt && $NV commit . X2 >/dev/null && $NV git merge -q --no-edit $k",
+  );
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("w2", "echo Y2 >> b.txt && $NV commit . Y2 >/dev/null && $NV push . >/dev/null").0, 0);
+  let (code, said) = run("w1", "$NV sync .");
+  assert_eq!(code, 2, "{said}");
+  assert!(said.contains("is a merge") && said.contains("the carried one"), "the commit the merge carried is not named: {said}");
+  let merged =
+    said.lines().find_map(|line| line.split("`nv git merge --no-edit ").nth(1)).and_then(|rest| rest.split('`').next()).map(str::to_string);
+  let Some(merged) = merged else { panic!("no way to bring it in again named: {said}") };
+  let undo =
+    said.lines().find_map(|line| line.split("(`nv git reset --hard ").nth(1)).and_then(|rest| rest.split('`').next()).map(str::to_string);
+  let Some(undo) = undo else { panic!("no undo named: {said}") };
+  let (code, said) = run(
+    "w1",
+    &format!(
+      "$NV git reset -q --hard {undo} && $NV sync . >/dev/null && $NV git merge -q --no-edit {merged} && $NV push --flatten . >/dev/null"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run("w2", "$NV sync . >/dev/null && cat x.txt x2.txt b.txt");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("K1") && said.contains("X2") && said.contains("Y2"), "the ref does not have them all: {said}");
+}
+
+/// Ninety-second round (the server's adversary): a commit that changes more than 1,000 files the
+/// rules merge by union was sent, and the server refused its statement as not well formed (400),
+/// every time, without saying why. The client refuses it before sending anything, and says the
+/// bound and the way on.
+#[test]
+fn a_push_of_more_union_files_than_the_server_takes_is_refused_before_it_is_sent() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("union-bound");
+  let (code, said) = run(
+    "w1",
+    "mkdir u && echo 'u/* merge=union' > .gitattributes && i=0; while [ $i -le 1000 ]; do echo $i > u/$i.txt; i=$((i+1)); done; \
+     $NV commit . rules >/dev/null && $NV push . >/dev/null && i=0; while [ $i -le 1000 ]; do echo more >> u/$i.txt; i=$((i+1)); done; $NV commit . many >/dev/null && $NV push .",
+  );
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("1,000") && said.contains("union") && said.contains("Nothing was sent"), "{said}");
+  assert!(!said.contains("not well formed"), "{said}");
 }
 
 /// Fifty-ninth round: beside Git, the ref's commits taken in with Git's own `git pull --no-rebase`

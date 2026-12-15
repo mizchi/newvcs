@@ -7981,7 +7981,14 @@ fn restore_noted_as(
   // `merge --no-commit`): Git is not brought along while it is in the middle of it, and the commit
   // that concludes it is the move (seventieth round: the files written were taken for the
   // workspace's own edit on Git's commit, a revert of what the ref brought).
-  if !resuming && (crate::colocated::where_git_is(&ws.root) != git_was || crate::colocated::bringing_in(&ws.root).is_some()) {
+  // Going back beside Git, what it wrote is noted whether or not Git has moved yet, as pending:
+  // Git may move after this look and before the restore brings Git along, which then finds Git
+  // moved, says so, and makes the note good (ninety-second round: a `reset --soft HEAD~` and a
+  // commit, or an amend, made in that window took the files written for the user's change, and
+  // the next push took the ref's change off it). Bringing Git along removes it.
+  let back = !matches!(going, Going::State);
+  let moved = crate::colocated::where_git_is(&ws.root) != git_was || crate::colocated::bringing_in(&ws.root).is_some();
+  if !resuming && (moved || (back && crate::colocated::shared(&ws.root))) {
     // With what each holds as written: what a writer wrote over one since is not put back.
     let wrote_from = root_of(store, &target)?;
     let mut wrote = Vec::with_capacity(written.len());
@@ -7992,7 +7999,7 @@ fn restore_noted_as(
       };
       wrote.push((path.clone(), entry.map(|e| e.id), git_before.remove(path).unwrap_or_default()));
     }
-    crate::colocated::note_restored_over(&ws.root, &wrote, !matches!(going, Going::State))?;
+    crate::colocated::note_restored_over(&ws.root, &wrote, back, !moved)?;
   }
   ws.log("restore", &target)?;
   if stand_on.is_some() {

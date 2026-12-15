@@ -156,7 +156,11 @@
   this workspace pushed and then made again) is refused by sync and push, with a reset to below
   it as the way out. The reset takes off the commits made after the merge as well: the refusal
   names them, and they are made again once the sync is done (with `git cherry-pick` beside Git;
-  without Git, by hand from the state the reset keeps). A commit of this workspace's own that it
+  without Git, by hand from the state the reset keeps). So does it name the commits the merge
+  brought in that the ref does not have, a commit of the workspace's own merged back by its id,
+  with the way to bring them in again (`git cherry-pick`, or `nv git merge` and
+  `nv push --flatten`), and the merge itself, for a conflict it settled (ninety-second round:
+  the reset took them off unsaid). A commit this workspace, or another on the same store,
   pushed, made again since, and merged back is not kept by undoing the merge: the sync takes it
   back from the ref, as commits made again in place of one pushed do (seventy-sixth round).
 - Beside Git, a `git revert -n` concluded by Git while a push caught up with the ref: following
@@ -1255,6 +1259,16 @@
       every repository for the walk of it (7.9 s for 393,216 files),
       though the push changes one path; a landing that fails does not
       count as the first. Later links take 0.06 s.
+    - A push of union paths on a ref that took a chain of commits since
+      its base costs the chain's length times the depth of the paths:
+      68–72 s for one push, every repository waiting (ninety-second
+      round, the server's adversary; the same paths one level deep, or
+      on a ref that took one commit, are under 2 s).
+  - A push changes at most 1,000 files that `.gitattributes` merges by
+    union: the server refuses a larger statement of them, and nv refuses
+    such a push before it sends anything, with the way on (commit them
+    in parts). Before the ninety-second round the push was refused by
+    the server as "not well formed", every time.
   - A large commit costs the Worker about its own size several times
     while it is answered: one commit of a 30 MiB message, answered by
     `since` as 60 MiB of JSON, took `workerd` (the object included) 121

@@ -4742,6 +4742,64 @@ fn a_merge_abort_killed_in_its_writes_is_finished_before_anything_commits() {
   }
 }
 
+/// Ninety-second round, G: a file of HEAD's let go of (`rm --cached`) where the commit a hard reset
+/// goes to has a directory was left in its way; the reset stopped at it with exit 128 and left
+/// its note, and the next command that wrote carried out the reset it had refused. It is kept and
+/// made way for, as Git removes an untracked file in the way of a tracked one; and a move that
+/// stops before it writes anything leaves no note.
+#[test]
+fn a_hard_reset_makes_way_for_a_directory_where_a_let_go_file_stands() {
+  for kind in ["file", "link"] {
+    let dir = fresh(&format!("hard-reset-let-go-over-dir-{kind}"));
+    ok(
+      &dir,
+      "mkdir w && cd w && $NV git init -q -b main . && echo a > a && mkdir d && echo y > d/y && echo e > e && $NV commit . c1 >/dev/null",
+    );
+    let w = dir.join("w");
+    let made = if kind == "file" { "echo dfile > d" } else { "ln -s a d" };
+    let edited = if kind == "file" { "echo changed > d" } else { "rm d && ln -s e d" };
+    ok(
+      &w,
+      &format!("rm -r d && {made} && echo e2 > e && $NV commit . c2 >/dev/null && $NV git rm -q --cached d && {edited} && echo e3 > e"),
+    );
+    let out = sh_with(&w, "$NV git reset -q --hard HEAD~1", "");
+    assert!(out.status.success(), "{kind}: {}", text(&out));
+    assert!(!text(&out).contains("meanwhile"), "{kind}: {}", text(&out));
+    assert_eq!(ok(&w, "$NV git log --format=%s"), "c1", "{kind}");
+    assert_eq!(ok(&w, "cat d/y e"), "y\ne", "{kind}");
+    assert_eq!(ok(&w, "$NV git status --porcelain"), "", "{kind}");
+    assert!(!w.join(".nv/git-moving").exists(), "{kind}");
+    // What stood there can be had again.
+    ok(&w, "$NV restore . $($NV log . | awk '$2==\"snapshot\"{i=$3} END{print i}') >/dev/null");
+    let back = if kind == "file" { "cat d" } else { "readlink d" };
+    assert_eq!(ok(&w, &format!("{back} && cat e")), if kind == "file" { "changed\ne3" } else { "e\ne3" }, "{kind}");
+  }
+}
+
+/// Ninety-second round, A: `branch` and `tag` that make a ref after a reset cut short between its
+/// note and HEAD's move made it at the commit the reset was leaving. They finish the reset first.
+#[test]
+fn a_branch_made_after_a_reset_cut_short_is_made_where_the_reset_went() {
+  for (mode, at) in [("--soft", "reset-noted"), ("--mixed", "reset-noted"), ("--soft", "soft-reset-between")] {
+    for make in ["branch x", "tag x"] {
+      let dir = fresh("branch-after-half-reset");
+      ok(
+        &dir,
+        "mkdir w && cd w && $NV git init -q -b main . && echo 0 > a && $NV commit . c0 >/dev/null && echo 1 > a && $NV commit . c1 >/dev/null",
+      );
+      let w = dir.join("w");
+      let killed = sh_with(&w, &format!("NV_DIE_AT={at} $NV git reset -q {mode} HEAD~1"), "");
+      assert!(!killed.status.success(), "{mode} {at}: {}", text(&killed));
+      // A look at the branches changes nothing.
+      ok(&w, "$NV git branch >/dev/null 2>&1");
+      assert!(w.join(".nv/git-resetting").exists(), "{mode} {at}: a look finished it");
+      ok(&w, &format!("$NV git {make}"));
+      assert_eq!(ok(&w, "$NV git log -1 --format=%s x"), "c0", "{mode} {at} {make}");
+      assert_eq!(ok(&w, "$NV git log -1 --format=%s"), "c0", "{mode} {at} {make}");
+    }
+  }
+}
+
 /// Ninety-first round, A: the mixed reset killed once HEAD had moved and before what was staged
 /// was let go of kept the staging on the commit it went to, and a commit of one file made after it
 /// published the file the reset had unstaged, and nothing said so. Finished by the next command

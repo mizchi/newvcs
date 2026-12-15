@@ -342,7 +342,8 @@ before:
   a span at a time (a push of 1,000 union paths merged in 0.6 s on the
   local workerd server, 3 commits of them in 0.8 s). Where pushes
   arrive at once, a merge made on a tip that moved is made again, up to
-  sixteen times. Macros of `.gitattributes` (`[attr]m merge=union`) are
+  sixteen times. A push states at most 1,000 union paths; nv refuses a
+  push of more before it sends it (`docs/limitations.md`). Macros of `.gitattributes` (`[attr]m merge=union`) are
   read as Git reads them, here and in a sync: set, a macro says what its
   attributes say; defined anywhere but the top file, it is not one. A
   file new on both sides, which the ref's history says was not there at

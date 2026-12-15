@@ -1,10 +1,28 @@
 # TODO
 
+## From the ninety-second round
+
+- Beside Git, a push or `before-sync` killed holding Git's index lock, the lock removed by the user
+  and a commit made (a squash, or `git add` and a commit): a false conflict between what nv had
+  staged and another writer's change, or a revert of the ref's change and its undo published
+  together. The tree on the ref ends right. An empty `HEAD.lock` can be left, and `git gc
+  --prune=now` in a sync's window is answered with Git's raw message.
+- `nv pending` and `nv since` say nothing of a `nv git reset` cut short.
+- `nv git rm` and `nv git mv` killed part-way leave what Git killed at the same point leaves;
+  `nv git switch -c` killed likewise.
+- What `nv push`, `nv sync` and other nv commands say after a `nv git merge --abort` was cut short
+  (the many-writers reviewer's `abortsaid.sh`, and the states reviewer's C).
+- `nv git reset -- d/e/z` where `d` became a file differs from Git.
+- A union push on a ref that took a chain of commits costs the chain times the depth of the paths
+  (`docs/limitations.md`).
+
 ## From the ninety-first round
 
 - Beside Git, a Git command that takes no index lock (`git reset --soft`, `git update-ref`, a
-  commit with another `GIT_INDEX_FILE`) in the window of a sync or `before-sync`: Git's index is
-  written for nv's move and HEAD is not, and Git's raw "cannot lock ref" message is what is said.
+  commit with another `GIT_INDEX_FILE`) in the window of a sync: Git's index is written for nv's
+  move and HEAD is not, and Git's raw "cannot lock ref" message is what is said. (In the window of
+  `before-sync` the ref's change is no longer published reverted since the ninety-second round;
+  the raw message is still what is said.)
 - Beside Git, `git switch -c side` in a sync's window: the move of Git's branch moves `side`,
   where the sync was bringing `main` along.
 - Beside Git, what is said of a lock left by a killed command: `nv check` blames a killed

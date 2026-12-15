@@ -8708,3 +8708,51 @@ restarted). Snapshots: about 1,014,000 commands, 17,141 kills and 377 twin seeds
   `TODO.md`, not fixed.
 
 Work was lost beside Git and in the snapshots, and the ninety-first round is not counted as clean.
+
+## The ninety-second round
+
+Four reviewers on 57837b5, in the safe range. Beside Git: 538 runs of a matrix of Git commands in
+nv's windows, about 360 kills and 13,000 commands. Many writers: 129 seeds, 73,686 commands, 1,224
+kills, 9,449 pushes, 5,146 syncs. Snapshots: about 1,900,000 commands and 69,000 kills. The server:
+about 30,000 requests.
+
+- **Beside Git**:
+  - **Work lost.** A Git amend, a squash (`git reset --soft HEAD~` and a commit), a mixed or kept
+    reset and a commit, or a fixup and an autosquash, made while `nv restore . before-sync` wrote
+    its files and before it brought Git along: the restore said Git had committed meanwhile, and
+    left nothing for the follow that took the commit in, which took the files written for the
+    user's change. The next push took the ref's change off it. A restore that goes back notes what
+    it wrote whether or not Git has moved yet, as pending; bringing Git along makes the note good
+    where it finds Git moved (or its move of Git's branch is refused because Git moved, which also
+    closes the ninety-first round's `git reset --soft` in the window of `before-sync`), and removes
+    it otherwise. A first version that kept every such note took a commit of Git's made after a
+    restore cut short for one made in its window, which an existing test caught
+    (`beside_git_a_commit_of_git_s_while_a_push_catches_up_keeps_the_ref_s_change`, four new
+    cases).
+  - Not fixed, in `TODO.md`: a push or `before-sync` killed holding Git's index lock, the lock
+    removed by hand and a commit made (a false conflict, or a revert and its undo published
+    together); an empty `HEAD.lock`; `git gc --prune=now` in the window.
+- **Snapshots, restores and kills**: nothing lost.
+  - `nv git reset --hard` refused where a file let go of (`rm --cached`) stood where the commit
+    has a directory, and left its note, so that a later command carried the reset out; with an
+    untracked link there, a false "written to meanwhile". The file is kept as a state and makes
+    way, as Git removes an untracked file in the way of a tracked one
+    (`a_hard_reset_makes_way_for_a_directory_where_a_let_go_file_stands`).
+  - `nv git branch x` and `nv git tag x` after a reset cut short made the name at the commit the
+    reset left, not where it went; they finish the reset first
+    (`a_branch_made_after_a_reset_cut_short_is_made_where_the_reset_went`).
+  - Not fixed, in `TODO.md`: `nv pending` and `nv since` on a half reset; `rm`, `mv` and
+    `switch -c` killed as Git is; words after an abort cut short; `reset -- d/e/z` under a file.
+- **Many writers**, against a model of the ref: nothing lost. Following a sync's advice to undo a
+  merge of the ref's commits took off a commit of the workspace's own, never pushed, that the merge
+  had brought back by its id, and a conflict the merge had settled, unsaid (both kept in the
+  state the reset keeps). The refusal names them, with the way to bring them in again
+  (`the_way_out_of_a_refused_merge_names_the_commits_it_carried`).
+- **The server, given its address and nothing else**: nothing lost or read. A push of more than
+  1,000 `merge=union` files was refused as "not well formed", every time; nv refuses it before
+  sending, with the bound and the way on
+  (`a_push_of_more_union_files_than_the_server_takes_is_refused_before_it_is_sent`). A union push
+  on a ref that took a chain of commits held every repository for 68–72 s; in
+  `docs/limitations.md` and `TODO.md`, not fixed.
+
+Work was lost beside Git, and the ninety-second round is not counted as clean.

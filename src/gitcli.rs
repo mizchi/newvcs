@@ -3043,8 +3043,13 @@ fn answered(args: &[String]) -> i32 {
     }
     // A reset killed between moving HEAD and what is staged is finished by a command that writes,
     // and said by one that only looks (ninety-first round).
+    // `branch` and `tag` that make, move or remove a ref read HEAD as the reset left it: it is
+    // finished first (ninety-second round: a branch was made at the commit the reset left).
+    let names = matches!(command.as_str(), "branch" | "tag")
+      && rest.iter().any(|a| !a.starts_with('-') || matches!(*a, "-d" | "-D" | "-m" | "-M" | "-c" | "-C" | "-f" | "--delete" | "--force"))
+      && !rest.iter().any(|a| matches!(*a, "-l" | "--list" | "--contains" | "--merged" | "--no-merged" | "--points-at" | "--show-current"));
     if workspace::resetting(&repo.ws).exists() {
-      if writes {
+      if writes || names {
         repo.finish_reset()?;
         eprintln!("nv: finished the `git reset` that was cut short here");
       } else {
@@ -5417,10 +5422,11 @@ fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
         // (seventeenth round: it was removed). Files let go of are few.
         let Some((mode, bytes)) = state.disk.clone().or_else(|| on_disk_as_is(&repo.ws.root, path)) else { continue };
         let path = path.clone();
-        let at = match target_root {
-          Some(root) => lookup(&mut repo.store, root, &path)?.filter(|e| !e.is_dir()),
+        let in_target = match target_root {
+          Some(root) => lookup(&mut repo.store, root, &path)?,
           None => None,
         };
+        let at = in_target.filter(|e| !e.is_dir());
         // One whose directory the commit has as a file goes, as Git removes it to write that file
         // (eighty-seventh round: nv wrote half the commit and stopped at the directory). It is
         // kept first, with what else the reset discards.
@@ -5437,8 +5443,12 @@ fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
           }
           None => false,
         };
+        // So does one where the commit has a directory, as Git removes an untracked file in the way
+        // of a tracked one (ninety-second round: it was left in the way, the reset stopped at it,
+        // and the next command that wrote carried out the reset that had been refused).
+        let over_a_directory = in_target.is_some_and(|e| e.is_dir());
         match at {
-          None if under_a_file => let_go_under_a_file.push((path, mode, bytes)),
+          None if under_a_file || over_a_directory => let_go_under_a_file.push((path, mode, bytes)),
           None => let_go.push((path, mode, bytes)),
           // The commit's content: Git checks it out all the same, by the rules as they are, which
           // may write it otherwise (fortieth round: nv left it with LF where Git writes CRLF).

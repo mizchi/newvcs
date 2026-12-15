@@ -609,6 +609,7 @@ fn mirror(store: &mut Store, ws: &Workspace, was: Option<Id>) -> Result<PutBack>
   // before the lock was taken, and that is taken in first by the next command.
   let (_, git_was) = git_head(&ws.root);
   if read_point(&ws.root).is_some_and(|point| point.git != git_was) {
+    moved_in_window(&ws.root);
     return Err(
       "Git committed while nv wrote: Git was not brought along, and nothing of Git's was changed. The files are as nv has them; the next command of nv's takes Git's commit in, then brings Git along"
         .into(),
@@ -701,7 +702,14 @@ fn mirror(store: &mut Store, ws: &Workspace, was: Option<Id>) -> Result<PutBack>
   if let Some(from) = &git_was {
     moving.push(from);
   }
-  run_git(&ws.root, &moving)?;
+  // Refused where Git moved without the index lock (`git reset --soft`, `git update-ref`): a move
+  // in the window as well, for what a restore noted pending.
+  if let Err(e) = run_git(&ws.root, &moving) {
+    if git_head(&ws.root).1 != git_was {
+      moved_in_window(&ws.root);
+    }
+    return Err(e);
+  }
   drop(held);
   let _ = run_git(&ws.root, &["update-ref", "-d", "refs/nv/mirroring"]);
   let (branch, _) = git_head(&ws.root);
@@ -2070,6 +2078,7 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
       if bringing_in(&root).is_none() {
         let _ = std::fs::remove_file(meta(&root, RESTORED));
         let _ = std::fs::remove_file(meta(&root, WENT_BACK));
+        let _ = std::fs::remove_file(meta(&root, WENT_BACK_PENDING));
       }
       Ok(None)
     }
@@ -2079,6 +2088,7 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
       // that was under way was given up).
       let _ = std::fs::remove_file(meta(&root, RESTORED));
       let _ = std::fs::remove_file(meta(&root, WENT_BACK));
+      let _ = std::fs::remove_file(meta(&root, WENT_BACK_PENDING));
       Some(format!("Git brought along to where nv is{}", put_back.said()))
     }),
     Drift::GitMoved(oid) | Drift::BothMoved(oid) => {
@@ -2249,6 +2259,9 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
         // that put the workspace's own commit on the ref's, what `before-sync` goes back to is not
         // below the point the two last agreed, and a commit, an amend or a reset back of Git's
         // was left with A's work reverted on disk, which the next push published).
+        // A note a restore left pending and no refusal of its own made good: the restore was cut
+        // short before it found Git moved, and Git's move is not known to have been in its window.
+        let _ = std::fs::remove_file(meta(&root, WENT_BACK_PENDING));
         let went_back = still_as_noted(&root, WENT_BACK);
         if kept.is_none()
           && let (Some(was), Some(theirs), Some(mine)) = (was, id, ws.base)
@@ -2385,6 +2398,7 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
       if bringing_in(&root).is_none() {
         let _ = std::fs::remove_file(meta(&root, RESTORED));
         let _ = std::fs::remove_file(meta(&root, WENT_BACK));
+        let _ = std::fs::remove_file(meta(&root, WENT_BACK_PENDING));
       }
       if stands.is_none() {
         let _ = std::fs::remove_file(meta(&root, STANDING));
@@ -5175,6 +5189,21 @@ const FOLLOWING: &str = "git-following";
 /// has them. Removed once the two agree.
 const RESTORED: &str = "git-restored-over";
 const WENT_BACK: &str = "git-went-back-over";
+/// What a restore that went back wrote, noted before it brings Git along whether or not Git has
+/// moved by then: made `WENT_BACK` where bringing Git along finds that Git moved in the window, and
+/// removed otherwise (ninety-second round: an amend or a squash of Git's made after the restore's
+/// last look and before the lock left nothing for the follow, which took the files written for
+/// the user's change). A restore cut short before then leaves it pending, and it is not taken:
+/// a commit of Git's after the kill was made of what the restore had written.
+const WENT_BACK_PENDING: &str = "git-went-back-pending";
+
+/// Make good what a restore left pending, where bringing Git along found that Git moved.
+fn moved_in_window(root: &Path) {
+  let pending = meta(root, WENT_BACK_PENDING);
+  if pending.exists() {
+    let _ = std::fs::rename(&pending, meta(root, WENT_BACK));
+  }
+}
 
 /// Note, before the restore says it is done, the files it wrote while Git moved (sixty-eighth
 /// round: the restore took Git's commit in and left its own files over the commit's, and the next
@@ -5188,7 +5217,7 @@ const WENT_BACK: &str = "git-went-back-over";
 /// And what Git's index had staged at the path just before it was written, where Git's index had
 /// changed since the restore began: a commit Git made of that index after the write took nothing
 /// of the file in from nv.
-pub(crate) fn note_restored_over(root: &Path, paths: &[(Vec<u8>, Option<Id>, GitBefore)], back: bool) -> Result<()> {
+pub(crate) fn note_restored_over(root: &Path, paths: &[(Vec<u8>, Option<Id>, GitBefore)], back: bool, pending: bool) -> Result<()> {
   let text: String = paths
     .iter()
     .map(|(path, id, (git, staged))| {
@@ -5201,6 +5230,10 @@ pub(crate) fn note_restored_over(root: &Path, paths: &[(Vec<u8>, Option<Id>, Git
       }
     })
     .collect();
+  if pending {
+    return crate::write_durable(&meta(root, WENT_BACK_PENDING), text);
+  }
+  let _ = std::fs::remove_file(meta(root, WENT_BACK_PENDING));
   crate::write_durable(&meta(root, if back { WENT_BACK } else { RESTORED }), text)
 }
 
