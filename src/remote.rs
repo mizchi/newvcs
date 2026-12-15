@@ -5289,6 +5289,9 @@ fn arrive_from(
   };
   // `merge=union` paths, as `.gitattributes` on disk says: both sides' lines, and merged.
   let ws_root = ws.root.clone();
+  // What each file left with both versions was merged from, and the bytes merged: kept in the
+  // store as its conflict once the arrival is written (`docs/conflicts.md`).
+  let sides: std::cell::RefCell<std::collections::HashMap<Vec<u8>, (Option<Entry>, Entry, Entry, Id)>> = Default::default();
   let three_way =
     |store: &mut Store, path: &[u8], was: Option<Entry>, ours: Entry, theirs: Entry| -> Result<Option<(Vec<u8>, bool, u32)>> {
       // The mode is merged as the text is: whoever changed it from what both had, has it.
@@ -5296,6 +5299,7 @@ fn arrive_from(
         Some(was) if was.mode == ours.mode => theirs.mode,
         _ => ours.mode,
       };
+      let given = (was.filter(|e| !e.is_dir()), ours, theirs);
       let (was, ours, theirs) = (content(store, was.filter(|e| !e.is_dir()))?, content(store, Some(ours))?, content(store, Some(theirs))?);
       // A driver the configuration defines is given the file whatever it holds, as Git gives it.
       let how = crate::drivers::merge_of(&ws_root, path);
@@ -5312,6 +5316,9 @@ fn arrive_from(
         return Ok(Some((text, true, mode)));
       }
       let (text, clean) = crate::drivers::merge_file_marked(&ws_root, path, &was, &ours, &theirs)?;
+      if !clean {
+        sides.borrow_mut().insert(path.to_vec(), (given.0, given.1, given.2, crate::store::object_id(Kind::Blob, &text)));
+      }
       Ok(Some((text, clean, mode)))
     };
   let mut clash: Vec<String> = Vec::new();
@@ -6668,6 +6675,18 @@ compared
   // a look that trusts reported writes to read it (forty-sixth round: a mark given `--recorded`
   // took it for the commit's, and going back to the mark wrote the ref's version over it).
   ws.note(&done.conflicts.iter().map(|path| path.as_bytes().to_vec()).collect::<Vec<_>>())?;
+  // What each was merged from, where this arrival merged it, before the list names it.
+  let mut kept: Vec<(Vec<u8>, Id)> = Vec::new();
+  for (path, (base, ours, theirs, written)) in sides.borrow().iter() {
+    if let Some(markers) = given.get(path).copied().filter(|_| done.conflicts.contains(&name(path))) {
+      let conflict = crate::conflict::Conflict { markers, written: *written, base: *base, ours: Some(*ours), theirs: Some(*theirs) };
+      kept.push((path.clone(), conflict.store(store)?));
+    }
+  }
+  if !kept.is_empty() {
+    store.flush()?;
+    workspace::note_conflicts(ws, &kept)?;
+  }
   workspace::set_unsettled(ws, &done.conflicts, &given)?;
   if !done.conflicts.is_empty() {
     // What the files were settled against is named by Git's ids: what Git does not have of

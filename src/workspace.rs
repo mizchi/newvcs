@@ -8456,7 +8456,15 @@ pub fn set_aside(store: &mut Store, ws: &mut Workspace, author: &str, look: Look
   // The workspace stands on the ref's commit in the same write that says it is at it: killed
   // between two writes, it stood on its own commits with the ref's files, and the next commit
   // undid them (`formal/loss`).
-  let mut done = restore_noted(store, ws, pushed, author, look, Going::Aside, Some(pushed))?;
+  // Gone through but for files it could not write or remove, the workspace stands on the ref's
+  // commit all the same: what it set aside is noted and named as when all was written (ninety-
+  // eighth round: beside Git, with nothing uncommitted, it named no state, and what Git did next
+  // left Git's commit on no branch).
+  let (done, partly) = match restore_noted(store, ws, pushed, author, look, Going::Aside, Some(pushed)) {
+    Ok(done) => (Some(done), None),
+    Err(said) if restore_did_something(&said) && !said.contains(RESTORE_CUT_SHORT) => (None, Some(said)),
+    Err(said) => return Err(said),
+  };
   crate::limits::die_at("set-aside-restored");
   take_branch_along(store, ws, based)?;
   set_unsettled(ws, &[], &Default::default())?;
@@ -8466,10 +8474,21 @@ pub fn set_aside(store: &mut Store, ws: &mut Workspace, author: &str, look: Look
   let _ = std::fs::remove_file(ws.root.join(META).join("git-staged"));
   // An edit made after a kill, recorded as the setting aside was finished, is in what is set aside
   // (a review of mizchi/newvcs#44: the state from before the kill was named).
-  let kept = done.kept.or(was);
+  let kept = done.as_ref().and_then(|done| done.kept).or(was);
   if let Some(kept) = kept {
     ws.log("set-aside", &kept)?;
   }
+  let Some(mut done) = done else {
+    let said = partly.unwrap_or_default();
+    return Err(match kept {
+      Some(kept) if !said.contains(&hex(&kept)) => format!(
+        "{said}\nWhat this workspace had and the ref does not is set aside as {}: `nv since <dir> {}` lists it.",
+        hex(&kept),
+        &hex(&kept)[..12]
+      ),
+      _ => said,
+    });
+  };
   done.kept = kept;
   // That state has the files as they are after the edit, over what the setting aside wrote: what
   // it was asked to set aside is the state it began with, and is named too (thirty-sixth round: only
@@ -9251,6 +9270,7 @@ pub(crate) fn set_unsettled(ws: &Workspace, paths: &[String], given: &std::colle
   if paths.is_empty() {
     let _ = std::fs::remove_file(unsettled_file(ws));
     let _ = std::fs::remove_file(lengths);
+    let _ = std::fs::remove_file(sides_file(ws));
     return Ok(());
   }
   let before = all_markers_noted(&ws.root);
@@ -9265,7 +9285,56 @@ pub(crate) fn set_unsettled(ws: &Workspace, paths: &[String], given: &std::colle
   crate::write_whole(&lengths, lines(&mut known.iter().copied().chain(leaving)))?;
   crate::limits::die_at("unsettled-noted");
   crate::write_whole(&unsettled_file(ws), paths.iter().map(|p| noted(p) + "\n").collect::<String>())?;
-  crate::write_whole(&lengths, lines(&mut known.iter().copied()))
+  crate::write_whole(&lengths, lines(&mut known.iter().copied()))?;
+  // The conflicts of the files no longer listed are let go of, last.
+  let sides = conflicts_noted(ws);
+  if sides.keys().any(|path| !paths.contains(path)) {
+    write_conflicts(ws, sides.iter().filter(|(path, _)| paths.contains(path)))?;
+  }
+  Ok(())
+}
+
+fn sides_file(ws: &Workspace) -> PathBuf {
+  ws.root.join(META).join("conflicts-sides")
+}
+
+/// The conflict noted for each file a sync left with both versions, listed or about to be.
+fn conflicts_noted(ws: &Workspace) -> std::collections::BTreeMap<String, Id> {
+  let text = std::fs::read_to_string(sides_file(ws)).unwrap_or_default();
+  text
+    .lines()
+    .filter_map(|line| line.rsplit_once('\t'))
+    .filter_map(|(path, id)| Some((unnoted(path), Id::try_from(unhex(id)?.as_slice()).ok()?)))
+    .collect()
+}
+
+fn write_conflicts<'a>(ws: &Workspace, of: impl Iterator<Item = (&'a String, &'a Id)>) -> Result<()> {
+  crate::write_whole(&sides_file(ws), of.map(|(path, id)| format!("{}\t{}\n", noted(path), hex(id))).collect::<String>())
+}
+
+/// Note the conflict each of `kept` stands for, before the list of files left with both
+/// versions names them: killed in between, a conflict is noted for a file not listed, and let
+/// go of by the next change of the list. The conflicts are in the store already.
+pub(crate) fn note_conflicts(ws: &Workspace, kept: &[(Vec<u8>, Id)]) -> Result<()> {
+  let mut all = conflicts_noted(ws);
+  for (path, id) in kept {
+    all.insert(String::from_utf8_lossy(path).into_owned(), *id);
+  }
+  write_conflicts(ws, all.iter())
+}
+
+/// What the file at `path`, left by a sync with both versions and still holding them, was merged
+/// from (`docs/conflicts.md`). `None` for a file not left so, or settled, or left so before the
+/// versions were kept.
+pub fn conflict_of(store: &mut Store, ws: &Workspace, path: &[u8]) -> Result<Option<crate::conflict::Conflict>> {
+  let Ok(path) = std::str::from_utf8(path) else { return Ok(None) };
+  if !unsettled(ws).iter().any(|p| p == path) {
+    return Ok(None);
+  }
+  match conflicts_noted(ws).get(path) {
+    Some(id) => crate::conflict::Conflict::load(store, id).map(Some),
+    None => Ok(None),
+  }
 }
 
 /// The length of the markers of each file a sync left to settle, as noted with the files.

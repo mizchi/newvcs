@@ -1,5 +1,18 @@
 # TODO
 
+## From the ninety-eighth round
+
+- Beside Git, `nv restore . pushed` that could not write one of the ref's files (a directory made
+  in its window, or a limit on file size), with nothing uncommitted: it now names the state it set
+  aside, and logs it as set aside. But Git's commit it went back over is still on no branch after
+  `nv reconcile`, a sync, the restore again or a commit (only in Git's reflog and in that state):
+  the `nv-kept-…` branch the finished restore gives it is not made
+  (`a_restore_pushed_that_cannot_write_a_file_still_keeps_the_commit_it_sets_aside`, the reviewer's
+  `p1-pushed-cut-by-dir.sh`). Open, a loss beside Git.
+- First-class conflicts (`docs/conflicts.md`): the versions a file left with both was merged from
+  are kept in the store and noted. A sync over a conflict nobody touched, merging again from
+  them, and a restore that finds them again, are not built yet.
+
 ## From the ninety-seventh round
 
 - Beside Git, `nv restore . before-sync` after a plain sync that left a file with both versions

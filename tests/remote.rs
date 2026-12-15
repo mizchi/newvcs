@@ -796,6 +796,38 @@ fn the_same_lines_changed_on_both_sides_are_left_for_a_person_with_both_versions
   assert!(bob.read("shared.txt").unwrap().contains("ann's five"));
 }
 
+/// What a file left with both versions was merged from is kept in the store (`docs/conflicts.md`):
+/// the version the two sides had in common, this workspace's and the ref's, and the bytes the sync
+/// wrote, by which the file is known to be untouched.
+#[test]
+fn the_versions_a_file_left_with_both_was_merged_from_are_kept() {
+  let Some((root, url)) = shared_file("conflict-kept") else { return };
+  let (mut ann, mut bob) = (Peer::new(&root, "ann", &[], &url), Peer::new(&root, "bob", &[], &url));
+  let common = bob.read("shared.txt").unwrap();
+  replace_line(&ann, "shared.txt", 10, "ann's ten");
+  ann.commit("ann");
+  ann.push().unwrap();
+  replace_line(&bob, "shared.txt", 10, "bob's ten");
+  let mine = bob.read("shared.txt").unwrap();
+  bob.commit("bob");
+  let synced = bob.sync().unwrap();
+  assert_eq!(synced.conflicts, vec!["shared.txt".to_string()]);
+  let conflict = workspace::conflict_of(&mut bob.store, &bob.ws, b"shared.txt").unwrap().expect("a conflict noted for the file");
+  let blob = |store: &mut newvcs::store::Store, entry: Option<newvcs::manifest::Entry>| {
+    String::from_utf8(store.get(&entry.expect("a side").id).unwrap().unwrap().to_vec()).unwrap()
+  };
+  assert_eq!(blob(&mut bob.store, conflict.base), common);
+  assert_eq!(blob(&mut bob.store, conflict.ours), mine);
+  assert_eq!(blob(&mut bob.store, conflict.theirs), ann.read("shared.txt").unwrap());
+  assert_eq!(conflict.markers, 7);
+  let on_disk = bob.read("shared.txt").unwrap();
+  assert_eq!(conflict.written, newvcs::store::object_id(newvcs::store::Kind::Blob, on_disk.as_bytes()));
+  // Settled, the file has no conflict any more.
+  bob.write("shared.txt", &mine);
+  assert!(workspace::unsettled(&bob.ws).is_empty());
+  assert_eq!(workspace::conflict_of(&mut bob.store, &bob.ws, b"shared.txt").unwrap(), None);
+}
+
 /// mizchi/newvcs#37: a path `.gitattributes` says is not to be merged (`-merge`) was merged line by
 /// line all the same. Changed on both sides it is now what a file without lines is: the sync says
 /// which, and touches nothing.
@@ -4583,6 +4615,41 @@ fn a_restore_pushed_cut_short_by_a_full_disk_names_what_finishes_it() {
   let (code, said) = run("w2", "$NV restore . pushed && ls many | wc -l");
   assert_eq!(code, 0, "{said}");
   assert!(said.ends_with("3000\n"), "{said}");
+}
+
+/// Ninety-eighth round, beside Git: `nv restore <dir> pushed` that could not write one of the
+/// ref's files, with nothing uncommitted, wrote the rest, named no state for the commit it set
+/// aside and left no note of being unfinished; what was then advised (`nv reconcile`), a sync, the
+/// restore again or a commit left Git's commit on no branch. What it set aside is named whatever
+/// it could not write.
+#[test]
+fn a_restore_pushed_that_cannot_write_a_file_still_keeps_the_commit_it_sets_aside() {
+  for then in ["$NV reconcile .", "$NV restore . pushed", "$NV sync .", "echo z > z.txt && $NV commit . after"] {
+    let Some((root, url)) = shared_file("restore-pushed-unwritten") else { return };
+    let (code, said) = script(
+      &root,
+      &format!(
+        "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. \
+         && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null \
+         && cd ../c && head -c 300000 /dev/zero | tr '\\0' x > big.txt && echo B1 > a.txt && $NV commit . big >/dev/null && $NV push . >/dev/null \
+         && cd ../d && $NV sync . >/dev/null && git rm -q big.txt && echo BL > a.txt && git commit -qam lc && git rev-parse HEAD > ../lc"
+      ),
+    );
+    assert_eq!(code, 0, "{said}");
+    let lc = std::fs::read_to_string(root.join("lc")).unwrap().trim().to_string();
+    // The ref as last seen has the big file, which a limit on the size of files keeps from being written.
+    let (code, said) = script(&root, "cd d && trap '' XFSZ && ulimit -f 100 && $NV restore . pushed");
+    assert_ne!(code, 0, "{said}");
+    let (_, after) = script(
+      &root,
+      &format!(
+        "cd d && {{ {then}; }} >/dev/null 2>&1; git for-each-ref --format='%(refname)' | while read r; do git merge-base --is-ancestor {lc} $r && echo HELD $r; done; true"
+      ),
+    );
+    // What it set aside is named. That Git's commit then stays on a branch is not yet so (TODO.md,
+    // "From the ninety-eighth round").
+    assert!(said.contains("is set aside as "), "{then}: the commit set aside is named nowhere\n{said}\n{after}");
+  }
 }
 
 /// Seventy-second round: a sync that left a file with both versions, killed once it had written
