@@ -706,6 +706,27 @@ test("a file below an adopted directory whose id is a directory's is refused, no
   assert.match(((await answer.json()) as { error: string }).error, /directory/);
 });
 
+test("an adoption names the files below a directory handed over before that the repository still lacks, and takes them over", async () => {
+  // Ninetieth round: a directory holding one handed over in an earlier adoption was answered with
+  // nothing missing, and a push setting it whole was then refused for a file below it.
+  const { ask } = server();
+  const lacking = text("never sent\n");
+  const inner = tree([["n.txt", 0o100644, blobIdOf(lacking)]]);
+  const outer = tree([["u", 0o040000, treeId(inner)]]);
+  const missingOf = async (path: string, body: Uint8Array) => {
+    const answer = await ask(path, { method: "POST", body });
+    assert.equal(answer.status, 200, await answer.clone().text());
+    return (await answer.json()) as { adopted: number; missing: string[] };
+  };
+  assert.deepEqual((await missingOf("/o/t/adopt/trees", frame(inner))).missing, [hex(blobIdOf(lacking))]);
+  assert.deepEqual((await missingOf("/o/t/adopt/trees", frame(outer))).missing, [hex(blobIdOf(lacking))]);
+  // And taken over from a repository that has it, as it would be with the directory below handed over too.
+  const first = commit(null, [["n.txt", lacking]]);
+  assert.equal((await ask("/o/s/push/main?after=0", { method: "POST", body: frame(first, lacking) })).status, 200);
+  assert.deepEqual(await missingOf("/o/t/adopt/trees?from=/o/s", frame(outer)), { adopted: 1, missing: [] });
+  assert.deepEqual((await missingOf("/o/t/adopt/trees", frame(outer))).missing, []);
+});
+
 test("a repository is named in lowercase letters, digits, `.`, `_` and `-`, and nothing is made under any other name", async () => {
   // Round 30: a repository was made under a name with a NUL, a line end, a space, a zero-width
   // space, a quote, a backslash or 3,000 letters in it, and `qé` and `qe` with a combining accent

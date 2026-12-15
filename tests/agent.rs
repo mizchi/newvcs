@@ -4620,6 +4620,47 @@ fn a_killed_commit_in_gits_terms_is_finished_where_git_looks_or_never() {
   }
 }
 
+/// Ninetieth round: a command of nv's own that takes up again the snapshots a look in Git's terms
+/// set aside, killed after it wrote the index and before the workspace's head, left an index of the
+/// snapshots under a head of the commit. Every `nv git` command after it took the index for HEAD:
+/// a staged file showed as committed, `reset --hard` left it on disk, and `commit -am` left it out
+/// of the commit and hid it from every command after.
+#[test]
+fn a_killed_take_up_of_set_aside_snapshots_leaves_git_s_view_as_it_was() {
+  let dir = fresh("unfold-killed");
+  ok(&dir, "mkdir w && cd w && $NV git init -q -b main . && echo v1 > a && echo b > b && $NV commit . c1 >/dev/null");
+  let w = dir.join("w");
+  ok(&w, "echo v2 > a && $NV snapshot . >/dev/null && $NV git add a");
+  let killed = sh_with(&w, "NV_DIE_AT=unfold-index-saved $NV status .", "");
+  assert!(!killed.status.success(), "{}", text(&killed));
+  assert_eq!(ok(&w, "$NV git status --short"), "M  a", "what was staged is no longer shown as staged");
+  ok(&w, "echo b2 > b && $NV git commit -q -am both");
+  assert_eq!(ok(&w, "$NV git show HEAD:a"), "v2", "the staged file was left out of the commit");
+  assert_eq!(ok(&w, "$NV git status --short"), "", "{}", ok(&w, "$NV status ."));
+}
+
+/// Ninetieth round: `nv git reset --soft HEAD~1` killed between moving HEAD and noting what is
+/// staged left HEAD on the commit before with nothing staged, a mixed reset, and the commit made
+/// again with `commit -am` left out the file the undone commit had added. Killed between its two
+/// writes, the reset is either not made or made whole.
+#[test]
+fn a_soft_reset_killed_half_way_is_not_a_mixed_one() {
+  let dir = fresh("soft-reset-killed");
+  ok(
+    &dir,
+    "mkdir w && cd w && $NV git init -q -b main . && echo v1 > a && $NV commit . c1 >/dev/null && echo v2 > a && echo n > n && $NV commit . c2 >/dev/null",
+  );
+  let w = dir.join("w");
+  let killed = sh_with(&w, "NV_DIE_AT=soft-reset-between $NV git reset -q --soft HEAD~1", "");
+  assert!(!killed.status.success(), "{}", text(&killed));
+  ok(&w, "$NV status . >/dev/null");
+  let (log, status) = (ok(&w, "$NV git log --format=%s"), ok(&w, "$NV git status --short"));
+  assert!(
+    (log == "c2\nc1" && status.is_empty()) || (log == "c1" && status == "M  a\nA  n"),
+    "neither before nor after the reset: {log:?} {status:?}"
+  );
+}
+
 /// Fifty-first round: a restore that had kept what was on disk and written some files, and then
 /// could not write one (an immutable file here; a full disk or an I/O error elsewhere), stopped
 /// with "cannot write" and exit 2, and named the state that kept the files it had written over

@@ -206,6 +206,10 @@ const IDS_MAX = 4096;
 /// serialized, and an id with what is said of it is a hundred bytes or two.
 const IDS_PER_CALL = 16_384;
 
+/// How many entries of directories handed over before one call of an adoption reads for the files
+/// below them still to be sent, before others are let in.
+const ADOPT_WALK_ENTRIES = 65_536;
+
 /// A list asked of the repository a part at a time, each part a call of its own.
 async function inParts<T>(ids: Uint8Array[], ask: (part: Uint8Array[]) => Promise<Iterable<T>>): Promise<T[]> {
   const out: T[] = [];
@@ -1906,6 +1910,24 @@ export default {
           const asTrees = Array.from({ length: heldIds.length / 32 }, (_, i) => heldIds.slice(32 * i, 32 * i + 32));
           if ((await inParts(asTrees, (part) => repo.trees(part))).length > 0) return json({ error: "a file below these has a directory's id" }, 400);
           let missing = picked(files, held, 0);
+          // And the files below the directories handed over before these that the repository still
+          // lacks: a push setting these whole needs them as much (ninetieth round: none of them
+          // was named, and the push was then refused for one).
+          {
+            const lacking: Uint8Array[] = [missing];
+            let todo: Uint8Array = idsEndToEnd(outside);
+            let seen: Uint8Array = new Uint8Array(0);
+            while (todo.length > 0) {
+              await letOthersIn();
+              const part = await repo.lackingBelow(todo, seen, ADOPT_WALK_ENTRIES);
+              lacking.push(part.lacking);
+              todo = part.todo;
+              seen = part.seen;
+            }
+            if (lacking.length > 1) missing = uniqueIds(idsEndToEnd(lacking));
+            // A link among them taken over is held to what a file system can write, as one in these is.
+            if (from && outside.length > 0) for (const link of (await repo.linksBelow(outside)).links) linkIds.set(hex(link), link);
+          }
           let adopted = 0;
           const theirs: Spots[] = [];
           if (from && missing.length > 0) {

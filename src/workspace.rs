@@ -9482,7 +9482,7 @@ pub fn since(store: &mut Store, ws: &Workspace, state: Id, look: Look) -> Result
 pub fn fold(store: &mut Store, ws: &mut Workspace) -> Result<()> {
   lost_to_a_crash(store, ws)?;
   if ws.head == ws.base {
-    return Ok(());
+    return half_unfolded(store, ws);
   }
   // What the snapshots held is, from here on, a difference between the files and the commit
   // like any other: a command that trusts reported writes is told of those paths again.
@@ -9500,6 +9500,48 @@ pub fn fold(store: &mut Store, ws: &mut Workspace) -> Result<()> {
   }
   let base = ws.base;
   move_head(store, ws, base)
+}
+
+/// Snapshots set aside, whose taking up again (`unfold`) was killed after the index and before the
+/// head: the index has the snapshots' entries of the paths they held, under a head that is the
+/// commit, where a look in Git's terms takes the index for HEAD (ninetieth round: a staged file
+/// showed as committed, and `commit -am` left it out and hid it). Those entries are put back as the
+/// commit has them, to be looked at; the note stays, for nv's own commands to take them up again.
+/// Nothing is written where the index already says what the commit has.
+fn half_unfolded(store: &mut Store, ws: &Workspace) -> Result<()> {
+  let Ok(text) = std::fs::read_to_string(ws.root.join(META).join("folded")) else { return Ok(()) };
+  let mut words = text.split_whitespace();
+  let id = |word: Option<&str>| word.and_then(unhex).and_then(|bytes| Id::try_from(bytes).ok());
+  let (aside, from) = (id(words.next()), words.next().map(|word| if word == "-" { None } else { id(Some(word)) }));
+  let (Some(aside), Some(from)) = (aside, from) else { return Ok(()) };
+  if from != ws.base || !store.contains(&aside) {
+    return Ok(());
+  }
+  let base = match ws.base {
+    Some(base) => root_of(store, &base)?,
+    None => None,
+  };
+  let set_aside = root_of(store, &aside)?;
+  let mut index = ws.load_index();
+  let mut changed = false;
+  for (path, _) in crate::manifest::diff(store, base, set_aside)? {
+    if !crate::manifest::in_view(&ws.prefixes, &path, true) {
+      continue;
+    }
+    let committed = base.map_or(Ok(None), |at| crate::manifest::lookup(store, at, &path))?;
+    if index.get(&path).map(|known| known.entry) == committed {
+      continue;
+    }
+    changed = true;
+    match committed {
+      Some(entry) => index.insert(path, Indexed { entry, size: 0, mtime: 0, ctime: 0 }),
+      None => index.remove(&path),
+    }
+  }
+  if changed {
+    index.save()?;
+  }
+  Ok(())
 }
 
 /// The last operation the workspace's log has whole, read from its end.
@@ -9757,6 +9799,7 @@ pub fn unfold(store: &mut Store, ws: &mut Workspace) -> Result<()> {
       }
     }
     index.save()?;
+    crate::limits::die_at("unfold-index-saved");
     ws.head = Some(head);
     ws.save()?;
   }

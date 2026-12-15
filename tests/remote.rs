@@ -7703,6 +7703,32 @@ fn beside_git_what_is_staged_in_a_syncs_window_is_kept_whenever_it_was_staged() 
   }
 }
 
+/// Ninetieth round: Git's index lock was not held while Git was brought along. A `git add` made
+/// between nv's look at what was staged and its writing of Git's index was replaced by the ref's
+/// version and kept nowhere; a `git commit` made before HEAD was moved was left on no branch. Git's
+/// own `git pull` holds the lock throughout, and Git refuses both; so does nv.
+#[test]
+fn beside_git_what_git_does_while_it_is_brought_along_is_refused_or_kept() {
+  let cases = [
+    ("update-index -z --index-info", "printf 'G3\\n' > a.txt && git add a.txt", "staged=G3"),
+    ("update-ref -m nv: where nv is HEAD", "echo GU > u.txt && git commit -qam user", "on-main=yes"),
+  ];
+  for (n, (at, op, kept)) in cases.iter().enumerate() {
+    let Some((root, url)) = shared_file(&format!("git-during-bring-along-{n}")) else { return };
+    let (code, said) = script(
+      &root,
+      &format!(
+        "printf '#!/bin/sh\\ncase \" $* \" in *\" {at} \"*) touch \"$MARK\"; sleep 2 ;; esac\\nexec {{git}} \"$@\"\\n' > slowgit && sed -i \"s|{{git}}|$(command -v git)|\" slowgit && chmod +x slowgit && git clone -q repo c && cd c && echo u0 > u.txt && git add u.txt && $NV adopt . >/dev/null && $NV remote . {url} main && $NV commit . u >/dev/null && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && cd ../c && echo theirs > a.txt && $NV commit . theirs >/dev/null && $NV push . >/dev/null && cd ../d && ( (MARK=$PWD/../mark NV_REAL_GIT=$PWD/../slowgit NV_NO_WATCH=1 $NV sync . > ../sync.out 2>&1; echo end >> ../sync.out) & ) && while [ ! -e ../mark ]; do sleep 0.1; done && if {op} 2>/dev/null; then echo done=yes; uc=$(git rev-parse HEAD); else echo done=refused; uc=; fi && while ! grep -q '^end$' ../sync.out; do sleep 1; done && cat ../sync.out && echo staged=$(git show :a.txt) && echo on-main=$([ -n \"$uc\" ] && git merge-base --is-ancestor $uc main && echo yes)"
+      ),
+    );
+    assert_eq!(code, 0, "{op}: {said}");
+    assert!(
+      said.contains("done=refused\n") || said.contains(&format!("{kept}\n")),
+      "{op}: what Git did while it was brought along was lost: {said}"
+    );
+  }
+}
+
 /// Seventy-second round: in a sync's window Git ran a cherry-pick of two whose first step moved
 /// HEAD and whose second stopped on another file, with a file the ref had changed staged clean.
 /// The sync's end put the file "back as Git's commit has it", HEAD's, over the version the second
@@ -10734,6 +10760,41 @@ fn a_push_stopped_while_it_gives_a_ref_its_history_goes_on_from_there() {
   assert_eq!(code, 0, "{said}");
   let theirs = sh(&root.join("repo"), "git log --format=%H");
   assert!(said.ends_with(&theirs) && said.lines().count() == 53, "{said} does not end in Git's own history {theirs}");
+}
+
+/// Ninetieth round: a push that gives a ref its history, stopped once the first part had landed,
+/// and another writer's commit on the ref meanwhile: the next part of the history was put on that
+/// commit by the server ("rebased", landed) and taken by the client for a refusal, "the server
+/// refused the history". What the ref took is said as what it is, and a sync and a push then give
+/// the ref everything once.
+#[test]
+fn a_part_of_history_the_server_put_on_another_writer_s_commit_is_not_called_refused() {
+  let Some((root, url)) = shared_file("wordy-rebased") else { return };
+  let _ = std::fs::remove_dir_all(root.join("repo"));
+  wordy_history(&root, 52, None);
+  let zed = Peer::new(&root, "zed", &[], &url);
+  zed.write("z.txt", "z\n");
+  let (code, said) = script(&zed.dir, "$NV commit . one >/dev/null && NV_DIE_AT=push-history-part $NV push .");
+  assert_eq!(code, 137, "{said}");
+  let (code, said) =
+    script(&root, &format!("$NV clone {url} main oz >/dev/null && echo o > oz/o.txt && $NV commit oz other >/dev/null && $NV push oz"));
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = script(&zed.dir, "$NV push .");
+  assert!(!said.contains("refused the history"), "{code}: {said}");
+  if code != 0 {
+    assert!(said.contains("took other commits") && said.contains("nv sync"), "{code}: {said}");
+    let (code, said) = script(&zed.dir, "$NV sync . && $NV push .");
+    assert_eq!(code, 0, "{said}");
+  }
+  let (code, said) = script(
+    &root,
+    &format!(
+      "$NV clone {url} main fay >/dev/null && cd fay && for i in 1 2 3 4; do $NV sync . >/dev/null || exit 1; done && cat z.txt o.txt && $NV git log --format=%s | grep -c .",
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  // Every commit once: the 52 of history, and the two writers' own.
+  assert_eq!(said.trim_end(), "z\no\n54", "{said}");
 }
 
 /// A review of the thirty-second round's pull request: a push that gives a ref the history the

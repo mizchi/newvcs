@@ -5443,14 +5443,33 @@ fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
       // Only HEAD moves. The index keeps saying what it said, which is now a difference from HEAD.
       let mut staged = repo.staged();
       let (from, to) = (root(&mut repo.store, target)?, root(&mut repo.store, before)?);
+      let mut moving = std::collections::BTreeSet::new();
       for (path, entry) in diff(&mut repo.store, from, to)? {
+        moving.insert(path.clone());
         staged.entry(path).or_insert(entry);
       }
-      workspace::move_head(&mut repo.store, &mut repo.ws, target)?;
-      // An entry the new HEAD agrees with is no longer a difference.
+      // An entry the new HEAD agrees with is no longer a difference: what the new HEAD has where
+      // it moves, what the index has elsewhere.
       let now = repo.ws.load_index();
-      staged.retain(|path, entry| now.get(path).map(|known| known.entry) != *entry);
+      let mut agreed = Vec::new();
+      for (path, entry) in &staged {
+        let at_head = match moving.contains(path) {
+          true => from.map_or(Ok(None), |at| crate::manifest::lookup(&mut repo.store, at, path))?,
+          false => now.get(path).map(|known| known.entry),
+        };
+        if at_head == *entry {
+          agreed.push(path.clone());
+        }
+      }
+      for path in agreed {
+        staged.remove(&path);
+      }
+      // The index first, as the files do not move: killed before HEAD moved, what is staged is
+      // HEAD's own, and nothing is lost of it (ninetieth round: HEAD moved first, and killed then,
+      // the reset was a mixed one, and the commit made again left out the files it added).
       repo.set_staged(&staged)?;
+      crate::limits::die_at("soft-reset-between");
+      workspace::move_head(&mut repo.store, &mut repo.ws, target)?;
     }
     _ => {
       workspace::move_head(&mut repo.store, &mut repo.ws, target)?;

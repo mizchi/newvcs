@@ -2131,7 +2131,9 @@ fn send_ahead(store: &mut Store, ws: &Workspace, url: &str, name: &str, history:
     let answer = json(&answer)?;
     let last = object_id(Kind::Commit, &part.last().expect("a part carries a commit").encode());
     let landed = match answer["status"].as_str() {
-      Some("updated") => id_of(&answer["commit"])?,
+      // Put on what another writer pushed meanwhile ("rebased") is landed too, and not as sent: said
+      // below as what it is (ninetieth round: it was said as a refusal).
+      Some("updated" | "rebased") => id_of(&answer["commit"])?,
       _ => {
         return Err(format!(
           "the server refused the history this workspace stands on, sent ahead of the push as a ref begins on a commit the repository has or on nothing ({} of its {} commits taken before): {answer}",

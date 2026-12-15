@@ -1045,7 +1045,13 @@ What the fifteenth round's server reviewer asked to have written down:
   repository: a directory the repository knows has every directory below
   it known. One it knows already, handed over again, is neither checked
   nor noted again: only where its entries begin is read, for the files
-  below it still to be sent. Before (sixty-fourth round), a flat
+  below it still to be sent. That reaches below it too: a directory
+  handed over in an earlier adoption, whose files were never sent, is
+  walked for them when a directory above it is handed over alone, 65,536
+  entries a step with other repositories let in between, and they are
+  named as missing, or taken over with `from=` (ninetieth round: they
+  were not named, and the push that set the directory was refused for
+  them). The walk was not timed on a chain of wide directories. Before (sixty-fourth round), a flat
   directory of 520,000 entries handed over again took 4.5 s, and four at
   once 15–16 s while another repository waited 8–10 s; now four at once
   take 1.5 s, and the other waited 0.8 s (`cf dev`, the 4-core Linux VM).

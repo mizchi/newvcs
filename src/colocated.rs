@@ -593,6 +593,32 @@ fn mirror(store: &mut Store, ws: &Workspace, was: Option<Id>) -> Result<PutBack>
   // is where it was with the new commit staged, and the next command, finding nv ahead of Git,
   // does all of it again.
   let (oid, _) = crate::git::export(store, &head, &ws.root, "refs/nv/mirroring")?;
+  // Git's index lock is held from the look at what Git has staged until HEAD is moved, as `git
+  // pull` holds it: a `git add` or a `git commit` meanwhile is refused, as Git refuses it
+  // (ninetieth round: an add between the look and the write was replaced by nv's version and kept
+  // nowhere; a commit before HEAD moved was left on no branch). Git's index is written as a copy
+  // that takes its place; a kill leaves the lock as nv's, which the next command lets go of.
+  let held = hold_index(&ws.root).map_err(|e| {
+    e.replace(
+      "Nothing was touched.\nOnce no Git is running here, remove it and try again.",
+      "The files are as nv has them, and Git was not brought along to them.\nOnce no Git is running here (remove the lock if one was stopped and left it), the next `nv commit` brings Git along.",
+    )
+  })?;
+  // Where Git is, now that no commit of Git's can be made: where the two last agreed, or Git moved
+  // before the lock was taken, and that is taken in first by the next command.
+  let (_, git_was) = git_head(&ws.root);
+  if read_point(&ws.root).is_some_and(|point| point.git != git_was) {
+    return Err(
+      "Git committed while nv wrote: Git was not brought along, and nothing of Git's was changed. The files are as nv has them; the next command of nv's takes Git's commit in, then brings Git along"
+        .into(),
+    );
+  }
+  let index_copy = copy_of_index(&ws.root)?;
+  let _left = IndexCopy(Some(index_copy.clone()));
+  let in_copy = |mut command: std::process::Command| {
+    command.env("GIT_INDEX_FILE", &index_copy);
+    command
+  };
   let mut put_back = put_back_undone(store, ws, was, head)?;
   let mut lines = Vec::new();
   match was.filter(|was| *was != head) {
@@ -626,7 +652,7 @@ fn mirror(store: &mut Store, ws: &Workspace, was: Option<Id>) -> Result<PutBack>
         lines.extend_from_slice(&path);
         lines.push(0);
       }
-      let mut child = git(&ws.root)
+      let mut child = in_copy(git(&ws.root))
         .args(["update-index", "-z", "--index-info"])
         .stdin(std::process::Stdio::piped())
         .spawn()
@@ -644,7 +670,7 @@ fn mirror(store: &mut Store, ws: &Workspace, was: Option<Id>) -> Result<PutBack>
         if names.is_empty() {
           continue;
         }
-        let mut child = git(&ws.root)
+        let mut child = in_copy(git(&ws.root))
           .env("GIT_LITERAL_PATHSPECS", "1")
           .args(["update-index", &format!("--{how}"), "-z", "--stdin"])
           .stdin(std::process::Stdio::piped())
@@ -657,11 +683,25 @@ fn mirror(store: &mut Store, ws: &Workspace, was: Option<Id>) -> Result<PutBack>
       }
     }
     None => {
-      run_git(&ws.root, &["read-tree", "--reset", &hex(&oid)])?;
+      let out = in_copy(git(&ws.root)).args(["read-tree", "--reset", &hex(&oid)]).output().map_err(|e| format!("cannot run git: {e}"))?;
+      if !out.status.success() {
+        return Err(format!("git read-tree failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+      }
     }
   }
-  // `HEAD` is the branch Git is on, or HEAD itself when it is on none.
-  run_git(&ws.root, &["update-ref", "-m", "nv: where nv is", "HEAD", &hex(&oid)])?;
+  if index_copy.exists() {
+    std::fs::rename(&index_copy, ws.root.join(".git").join("index")).map_err(|e| format!("cannot put Git's index in place: {e}"))?;
+  }
+  // `HEAD` is the branch Git is on, or HEAD itself when it is on none; moved only from where it was
+  // looked at under the lock.
+  let mut moving = vec!["update-ref", "-m", "nv: where nv is", "HEAD"];
+  let to = hex(&oid);
+  moving.push(&to);
+  if let Some(from) = &git_was {
+    moving.push(from);
+  }
+  run_git(&ws.root, &moving)?;
+  drop(held);
   let _ = run_git(&ws.root, &["update-ref", "-d", "refs/nv/mirroring"]);
   let (branch, _) = git_head(&ws.root);
   write_point(&ws.root, &Point { git: Some(hex(&oid)), branch, nv: Some(head) })?;

@@ -8614,3 +8614,50 @@ that shows no environment is now waited for unless the system says it has ended.
 
 Work was lost beside Git and in the snapshots, and the eighty-ninth round is not counted as
 clean.
+
+## The ninetieth round
+
+Four reviewers on 240f833, in the safe range. Beside Git: 50 seeds of a random tester against a
+Git twin (581 nv commands, 319 Git commands, 10 kills), about 45 scripted runs, and a race loop
+of about 30 runs of 700 `git add` or `git commit` each during a 2,000-path sync. Many writers: 320
+seeds, 176,702 commands, 2,443 kills, 22,860 pushes, 12,185 syncs, 3,270 hops to other refs, and
+26 directed scripts with a matrix of 96 runs. Snapshots: about 578,000 commands and 21,600 kills,
+3,210 single and 6,083 double kill points of `nv git commit`. The server: about 2,200 requests
+from new probes and a fuzzer, and the regressions of earlier rounds.
+
+- **Beside Git**, against real Git in a twin directory:
+  - **Work lost.** A `git add` between nv's look at what Git had staged and its write of Git's
+    index, as Git was brought along after a sync, `before-sync` or a push's catching up, was
+    replaced by nv's version and kept nowhere. Git's index lock is now held from the look to
+    the move of Git's branch, as `git pull` holds it, and the index is written in a copy put in
+    place under the lock (`beside_git_what_git_does_while_it_is_brought_along_is_refused_or_kept`).
+  - A `git commit` made as Git was brought along was left on no branch, and its changes staged
+    for nv's next commit. The same lock refuses it, and Git's branch is moved only from where it
+    was; a commit made before is taken in by the next command.
+  - Not fixed, in `TODO.md`: a sync killed after it kept states names them nowhere but the log;
+    `git add -N` in the window is said to be staged.
+- **Snapshots, restores and kills**:
+  - **Work lost.** A save killed after it had taken snapshots set aside for `nv git` up again
+    into the index and before it named the head hid what `nv git add` had staged: `nv git status`
+    was clean, `nv git reset --hard` kept the file, and `nv git commit -am` left the staged file
+    out and then called it committed, so a sync wrote over it. What is staged is put back in
+    Git's view where the snapshots were set aside
+    (`a_killed_take_up_of_set_aside_snapshots_leaves_git_s_view_as_it_was`).
+  - `nv git reset --soft` killed between its two writes was a mixed reset, and the commit made
+    again left out the file the undone commit added. The staging is written before HEAD moves
+    (`a_soft_reset_killed_half_way_is_not_a_mixed_one`).
+  - Not fixed, in `TODO.md`: `restore ~1` after a killed `--amend`; a fork after a killed
+    `nv git commit`.
+- **Many writers**, against a model of the ref: nothing lost. A part of the history sent ahead of
+  a push that the server put on another writer's commit ("rebased", landed) was said to be
+  refused, push after push, without naming `nv sync`. It is said as what it is, and a sync and a
+  push give the ref every commit once
+  (`a_part_of_history_the_server_put_on_another_writer_s_commit_is_not_called_refused`). Not
+  fixed, in `TODO.md`: a merge's wording where another workspace moved the branch.
+- **The server, given its address and nothing else**: nothing lost or read. An adoption that
+  handed over a directory above one handed over before named none of the files still lacking
+  below, and the push that then set it was refused for them. They are named, or taken over with
+  `from=` (`an adoption names the files below a directory handed over before that the repository
+  still lacks, and takes them over`, in `server/test/worker.test.ts`).
+
+Work was lost beside Git and in the snapshots, and the ninetieth round is not counted as clean.

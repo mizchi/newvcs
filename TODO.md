@@ -1,5 +1,23 @@
 # TODO
 
+## From the ninetieth round
+
+- Beside Git, a sync killed after it kept what Git had staged as a state, and before Git's branch
+  moved: the command that finishes it names neither that state nor the snapshot of the version on
+  disk the sync wrote over. Both are in `nv log` only. Unkilled, the sync names both.
+- Beside Git, `git add -N` in a sync's window is said to be staged, and kept as an empty file.
+- `nv restore . ~1` after a killed `nv git commit --amend` goes to the state before the amend's
+  log line and does not say that the workspace no longer stands on the amended commit; it leaves
+  the staging, where the unkilled restore unstages it. Nothing is lost.
+- `nv fork` as the first command after a killed `nv git commit` forks what the commit left and
+  does not finish it; the parent's next command makes the commit. Nothing is lost.
+- A push whose history is refused by the server for a conflict with another writer's commit does
+  not name `nv sync`, and the settling commit that follows prints every joined message on one line.
+- `nv git merge` says "branch 'main' moved while this command ran" where another workspace on the
+  same store moved it before; `nv git commit` says it right, and `nv git reset --hard` moves the
+  shared branch without a word.
+- The server: the cost of an adoption that walks a chain of wide directories handed over before.
+
 ## From the eighty-ninth round
 
 - Beside Git, `git rm --cached a; mkdir a; git add a/x` in a sync's window, where the ref changed

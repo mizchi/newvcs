@@ -1748,6 +1748,40 @@ export class Repo extends DurableObject<Env> {
     return { files, not: [...wanted.values()] };
   }
 
+  /// Of the files below these directories, those this repository lacks, each once, from those not
+  /// known whole: a directory at a time, until about `budget` entries were read, with the
+  /// directories still to walk and those walked, ids end to end, for the next call to go on from
+  /// (ninetieth round: an adoption of a directory holding one handed over before named none of the
+  /// files below that one as missing, and a push setting it whole was refused for them).
+  lackingBelow(todoIds: Uint8Array, seenIds: Uint8Array, budget: number): { lacking: Uint8Array; todo: Uint8Array; seen: Uint8Array } {
+    this.schema();
+    const sql = this.ctx.storage.sql;
+    const split = (ids: Uint8Array) => Array.from({ length: ids.length / 32 }, (_, i) => ids.slice(32 * i, 32 * i + 32));
+    const todo = split(todoIds);
+    const seen = new Map(split(seenIds).map((id) => [hex(id), id]));
+    const lacking = new Map<string, Uint8Array>();
+    let read = 0;
+    while (todo.length > 0 && read < budget) {
+      const dir = todo.pop()!;
+      if (seen.has(hex(dir))) continue;
+      seen.set(hex(dir), dir);
+      if (sql.exec("SELECT 1 FROM trees_whole WHERE id = ?", dir).toArray().length > 0) continue;
+      for (const row of sql.exec<{ child: ArrayBuffer; dir: number }>("SELECT child, dir FROM tree_entries WHERE tree = ?", dir).toArray()) {
+        read++;
+        const child = new Uint8Array(row.child);
+        if (row.dir === 1) todo.push(child);
+        else if (row.dir === 0 && !lacking.has(hex(child)) && this.where([child]).length === 0) lacking.set(hex(child), child);
+      }
+    }
+    const endToEnd = (ids: Iterable<Uint8Array>) => {
+      const list = [...ids];
+      const out = new Uint8Array(32 * list.length);
+      list.forEach((id, i) => out.set(id, 32 * i));
+      return out;
+    };
+    return { lacking: endToEnd(lacking.values()), todo: endToEnd(todo), seen: endToEnd(seen.values()) };
+  }
+
   /// Note directories whose links below were all found sound.
   linksSound(dirs: Uint8Array[]): void {
     this.schema();
