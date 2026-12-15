@@ -4646,9 +4646,12 @@ fn a_restore_pushed_that_cannot_write_a_file_still_keeps_the_commit_it_sets_asid
         "cd d && {{ {then}; }} >/dev/null 2>&1; git for-each-ref --format='%(refname)' | while read r; do git merge-base --is-ancestor {lc} $r && echo HELD $r; done; true"
       ),
     );
-    // What it set aside is named. That Git's commit then stays on a branch is not yet so (TODO.md,
-    // "From the ninety-eighth round").
-    assert!(said.contains("is set aside as "), "{then}: the commit set aside is named nowhere\n{said}\n{after}");
+    // Git's commit is on no branch then, as after a restore that wrote everything: what it held is
+    // the state named, which has its files.
+    let id = said.split("is set aside as ").nth(1).and_then(|rest| rest.get(..64)).unwrap_or_else(|| panic!("{then}: named nowhere\n{said}\n{after}"));
+    let (code, files) = script(&root, &format!("rm -rf co && $NV checkout d/.nv/store {id} co >/dev/null && cat co/a.txt && ls co"));
+    assert_eq!(code, 0, "{files}");
+    assert!(files.starts_with("BL\n") && !files.contains("big.txt"), "{then}: the state named is not Git's commit\n{files}");
   }
 }
 

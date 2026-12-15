@@ -2,13 +2,6 @@
 
 ## From the ninety-eighth round
 
-- Beside Git, `nv restore . pushed` that could not write one of the ref's files (a directory made
-  in its window, or a limit on file size), with nothing uncommitted: it now names the state it set
-  aside, and logs it as set aside. But Git's commit it went back over is still on no branch after
-  `nv reconcile`, a sync, the restore again or a commit (only in Git's reflog and in that state):
-  the `nv-kept-…` branch the finished restore gives it is not made
-  (`a_restore_pushed_that_cannot_write_a_file_still_keeps_the_commit_it_sets_aside`, the reviewer's
-  `p1-pushed-cut-by-dir.sh`). Open, a loss beside Git.
 - Many writers, a twin commit not sent (or not arrived) from here taken for this workspace's own
   (class 1, the many-writers reviewer's `twinnever.sh sync|push`, `twinrule.sh reset sync
   rule|readkey`, `twinwd.sh sync|push`). X and Y make one commit object; Y lands it. X never

@@ -8962,3 +8962,21 @@ with a model of the ref, 63,604 commands and 836 kills. Snapshots: about 1.1 mil
 
 Work was lost beside Git and among many writers, and the ninety-sixth round is not counted as
 clean.
+
+## The ninety-eighth round
+
+Four reviewers on 3479099, in the safe range. Beside Git: 312 runs of a window matrix and 19 seeds
+of a random tester (1,140 steps, 24 kills). Many writers: 69 seeds of a random tester, 46,377
+commands and 669 kills, and 172 runs of a matrix of twin commits. Snapshots: about 207,000
+commands and 6,900 kills, and 858 seeds of a tester against real Git. The server: about 16,000
+requests to about 450 repositories.
+
+- **Beside Git**, `nv restore . pushed` that could not write one of the ref's files (a directory
+  made in its window), with nothing uncommitted: it wrote the rest, named no state for the commit
+  it went back over, and did not log a setting aside; what was advised next left Git's commit in
+  Git's reflog alone. What it set aside is now logged and named, whatever it could not write, as
+  when it writes everything (`a_restore_pushed_that_cannot_write_a_file_still_keeps_the_commit_it_sets_aside`).
+- **Many writers**, a twin commit this workspace never sent, or whose sending never arrived, taken
+  for its own and taken back off the ref: open (TODO.md).
+- The server's answers to withdrawals, its cost with many commits in one push, and seven
+  wrong states after kills in snapshots and `nv git`: open (TODO.md). None lost work.
