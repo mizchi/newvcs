@@ -9736,6 +9736,7 @@ fn spend_staging(ws: &Workspace) -> Result<()> {
 /// The index goes first, since it may say a file is a content the store lost.
 pub fn lost_to_a_crash(store: &mut Store, ws: &mut Workspace) -> Result<()> {
   commit_killed_finished(store, ws)?;
+  ahead_finished(ws)?;
   let missing = |store: &Store, id: Option<Id>| id.is_some_and(|id| !store.contains(&id));
   let gone = missing(store, ws.head) || missing(store, ws.base);
   // A file system that keeps writes in no order (APFS) may have kept the index's log and lost the
@@ -9995,6 +9996,36 @@ pub fn commit_entries_as(
 /// A commit's `index-ahead` note, let go once what it was made of is: the index has its entries.
 pub fn ahead_let_go(ws: &Workspace) {
   let _ = std::fs::remove_file(ws.root.join(META).join(INDEX_AHEAD));
+}
+
+/// A `nv git commit` killed once it was the head and before it let go of what it was made of:
+/// before anything moves the head on (a snapshot, a mark, a commit, a restore), what is staged as
+/// the commit has it is staged no more, the merge it concluded is over, and the note goes
+/// (ninety-fourth round: a snapshot let the note stand for nothing, and the staging and the merge
+/// came back: a `switch` carried what the commit took to another branch, and the next commit was
+/// a merge again). In this order, so that a kill leaves the note to do it again.
+pub fn ahead_finished(ws: &Workspace) -> Result<()> {
+  if !ws.index_ahead() {
+    return Ok(());
+  }
+  let index = ws.load_index();
+  let file = ws.root.join(META).join("git-staged");
+  if let Ok(text) = std::fs::read_to_string(&file) {
+    let kept: String = staged_entries(&ws.root, &staged_paths(&ws.root))
+      .into_iter()
+      .filter(|(path, entry)| index.get(path).map(|known| known.entry) != *entry)
+      .map(|(path, entry)| match entry {
+        Some(entry) => format!("{} {:o} {}\n", hex(&path), entry.mode, hex(&entry.id)),
+        None => format!("{} -\n", hex(&path)),
+      })
+      .collect();
+    if kept != text {
+      crate::write_whole(&file, kept)?;
+    }
+  }
+  let _ = std::fs::remove_file(ws.root.join(META).join("git-merge"));
+  let _ = std::fs::remove_file(ws.root.join(META).join("git-unmerged"));
+  ahead_kept(ws)
 }
 
 /// A commit killed before it let go of its note: the index is saved as the note says, and the

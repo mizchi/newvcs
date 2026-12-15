@@ -394,6 +394,9 @@ fn a_commit_killed_after_it_was_made_leaves_nothing_staged_and_no_merge() {
   ok("echo b2 > b && echo e > e && $NV git add b e");
   let (code, ..) = sh("NV_DIE_AT=commit-all-made $NV git commit -qm g2");
   assert_eq!(code, Some(137), "the commit was killed");
+  // And a command that records in between (ninety-fourth round: it let go of the commit's note,
+  // and what the commit took was staged again).
+  ok("echo t > t && $NV snapshot . >/dev/null && rm t");
   assert_eq!(ok("$NV git log --format=%s"), "g2\nc1\n");
   assert_eq!(ok("$NV git status --short"), "");
   ok("$NV git switch -q o");
@@ -409,6 +412,7 @@ fn a_commit_killed_after_it_was_made_leaves_nothing_staged_and_no_merge() {
   ok("echo resolved > a && $NV git add a");
   let (code, ..) = sh("NV_DIE_AT=commit-all-made $NV git commit -qm m");
   assert_eq!(code, Some(137), "the commit was killed");
+  ok("echo t > t && $NV snapshot . >/dev/null && rm t");
   assert_eq!(ok("$NV git log -1 --format=%s%n%p | wc -w").trim(), "3", "the merge commit, with its two parents");
   assert!(!ok("$NV git status").contains("merging"), "the merge is concluded");
   let (code, out, err) = sh("$NV git merge o");

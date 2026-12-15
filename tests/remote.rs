@@ -13104,6 +13104,33 @@ fn a_refused_merge_names_its_own_commits_and_no_older_ones() {
   }
 }
 
+/// Ninety-fourth round (many writers): a commit of the workspace's own that its push put on a
+/// newer tip, kept on a branch, merged back with a branch made on it. The refusal of the merge named
+/// it among the commits the ref does not have, to be made again: the ref has it, made again, and
+/// `git cherry-pick` of it put back what another writer had since taken off the ref.
+#[test]
+fn a_refused_merge_does_not_name_a_commit_the_ref_has_made_again() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("refused-merge-copied");
+  assert_eq!(run("w1", "echo X1 >> a.txt && $NV commit . 'the copied one' >/dev/null && $NV git branch z").0, 0);
+  assert_eq!(run("w2", "$NV sync . >/dev/null && echo Y1 >> b.txt && $NV commit . Y1 >/dev/null && $NV push . >/dev/null").0, 0);
+  let (code, said) = run(
+    "w1",
+    "$NV push . >/dev/null && $NV sync . >/dev/null && x=$($NV git rev-parse HEAD) && $NV git switch -q z && echo Z > z.txt && $NV commit . 'made on z' >/dev/null \
+     && $NV git switch -q main && $NV git merge -q --no-ff --no-edit z && k=$($NV git rev-parse HEAD) \
+     && $NV git reset -q --hard $x~1 && echo X2 > x2.txt && $NV commit . X2 >/dev/null && $NV git merge -q --no-edit $k",
+  );
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("w2", "$NV sync . >/dev/null && echo Y2 >> b.txt && $NV commit . Y2 >/dev/null && $NV push . >/dev/null").0, 0);
+  let (code, said) = run("w1", "$NV sync .");
+  assert_eq!(code, 2, "{said}");
+  assert!(said.contains("is a merge") && said.contains("made on z"), "{said}");
+  assert!(!said.contains("the copied one"), "a commit the ref has made again is named to be made again: {said}");
+}
+
 /// Ninety-second round (the server's adversary): a commit that changes more than 1,000 files the
 /// rules merge by union was sent, and the server refused its statement as not well formed (400),
 /// every time, without saying why. The client refuses it before sending anything, and says the
@@ -14052,6 +14079,88 @@ fn a_stash_and_a_record_over_a_cut_before_sync_do_not_publish_its_revert() {
     assert_eq!(ann.read("m").as_deref(), Some(format!("A{n}\n").as_str()), "{look}: {said}");
     assert_eq!(ann.read("n").as_deref(), Some(format!("nU{n}\n").as_str()), "{look}: {said}");
   }
+}
+
+/// Ninety-fourth round, beside Git: `nv restore <dir> before-sync` killed once nv stood where it
+/// went and before Git was brought along, with the ref's m taken back on disk. The user moved Git
+/// back onto the ref's commit itself (`git reset --soft HEAD~`, `git update-ref`, a mixed reset)
+/// and committed a file of their own. Git's commit stands on what nv went back over, below where
+/// the two last agreed; it was taken in as nothing of the sort, and the next push published m
+/// taken back, unsaid.
+#[test]
+fn a_git_commit_on_what_a_cut_before_sync_went_back_over_does_not_publish_its_revert() {
+  let Some((root, url)) = shared_file("cut-undo-below") else { return };
+  let mut ann = Peer::new(&root, "ann", &[], &url);
+  ann.write("m", "1\n");
+  ann.commit("start");
+  ann.push().unwrap();
+  for (n, back) in ["git reset -q --soft HEAD~", "git update-ref refs/heads/main HEAD~", "git reset -q HEAD~"].into_iter().enumerate() {
+    let dir = format!("c{n}");
+    let (code, said) = script(
+      &root,
+      &format!(
+        "git clone -q repo {dir} && cd {dir} && git config user.name c && git config user.email c@example.com && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && echo own{n} > own && git add own && git commit -qm own"
+      ),
+    );
+    assert_eq!(code, 0, "{said}");
+    ann.write("m", &format!("A{n}\n"));
+    ann.commit("a1");
+    ann.push().unwrap();
+    let (_, said) = script(
+      &root.join(&dir),
+      &format!(
+        "$NV sync . >/dev/null 2>&1; NV_DIE_AT=undo-done $NV restore . before-sync >/dev/null 2>&1; {back} && echo U{n} > u && git add u && git commit -qm user; $NV reconcile . 2>&1; $NV commit . next 2>&1; $NV push . 2>&1"
+      ),
+    );
+    ann.sync().unwrap();
+    assert_eq!(ann.read("m").as_deref(), Some(format!("A{n}\n").as_str()), "{back}: {said}");
+    assert_eq!(ann.read("u").as_deref(), Some(format!("U{n}\n").as_str()), "{back}: {said}");
+  }
+}
+
+/// Ninety-fourth round (many writers), beside Git: the same, with the copy below where the
+/// workspace last saw the ref, as it is once it synced after its push. Named to be made again,
+/// `git cherry-pick` of it put back the line another writer had since taken off the ref.
+#[test]
+fn beside_git_a_refused_merge_does_not_name_a_commit_the_ref_has_made_again() {
+  let Some((root, url)) = shared_file("refused-merge-copied-git") else { return };
+  let mut ann = Peer::new(&root, "ann", &[], &url);
+  ann.write("b.txt", "b1\n");
+  ann.commit("start");
+  ann.push().unwrap();
+  let (code, said) = script(
+    &root,
+    &format!(
+      "git clone -q repo c && cd c && git config user.name c && git config user.email c@example.com && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && echo X1 >> a.txt && git commit -qam X1 && git branch z"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  ann.write("b.txt", "b1\nY1\n");
+  ann.commit("Y1");
+  ann.push().unwrap();
+  let (code, said) = script(
+    &root.join("c"),
+    "$NV push . >/dev/null && git rev-parse HEAD > ../x && git checkout -q z && echo Z > z.txt && git add z.txt && git commit -qm Z && git checkout -q main",
+  );
+  assert_eq!(code, 0, "{said}");
+  ann.write("b.txt", "b1\nY1\nY2\n");
+  ann.commit("Y2");
+  ann.push().unwrap();
+  let (code, said) = script(
+    &root.join("c"),
+    "$NV sync . >/dev/null && git merge -q --no-ff --no-edit z && k=$(git rev-parse HEAD) && git reset -q --hard $(cat ../x) && echo X2 > x2.txt && git add x2.txt && git commit -qm X2 && git merge -q --no-edit $k",
+  );
+  assert_eq!(code, 0, "{said}");
+  ann.sync().unwrap();
+  let text = ann.read("a.txt").unwrap();
+  assert!(text.contains("X1"), "{text}");
+  ann.write("a.txt", &text.replace("X1\n", ""));
+  ann.commit("X1 taken out");
+  ann.push().unwrap();
+  let (code, said) = script(&root.join("c"), "$NV sync .");
+  assert_eq!(code, 2, "{said}");
+  assert!(said.contains("is a merge") && said.contains("\"Z\""), "{said}");
+  assert!(!said.contains("\"X1\""), "a commit the ref has made again is named to be made again: {said}");
 }
 
 /// Seventy-ninth round: the writer committed a change to L and the ref changed the same line; a

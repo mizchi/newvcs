@@ -111,6 +111,33 @@ test("the rules of a file named with a byte-order mark before `.gitattributes` a
   assert.equal(stale.answer.status, "conflict", `merged by rules Git does not read: ${JSON.stringify(stale.answer)}`);
 });
 
+// Ninety-fourth round (the server's adversary): the names a push states, its `.gitattributes`
+// entries and its union paths, were not held to what a tree may have. At `.git/...`, `../...`, `/...`
+// or 2,000 bytes long, the push landed and the stated content was kept and readable.
+test("a push's statement is held to the names a tree may have", async () => {
+  for (const [kind, path] of [
+    ["attributes", ".git/.gitattributes"],
+    ["attributes", "../x/.gitattributes"],
+    ["attributes", "/abs/.gitattributes"],
+    ["attributes", "a\u0000b/.gitattributes"],
+    ["attributes", ".nv/.gitattributes"],
+    ["attributes", `${"d".repeat(2000)}/.gitattributes`],
+    ["union", ".git/L"],
+    ["union", "../L"],
+  ] as const) {
+    const repo = fresh();
+    const c0 = commit(null, [["f", "base\n"]]);
+    await push(repo, 0, [c0], ["base\n"]);
+    const said = "# stated\n";
+    const stated = {
+      attributes: kind === "attributes" ? [{ path, entry: { mode: 0o100644, id: hex(blobIdOf(text(said))) } }] : [],
+      union: kind === "union" ? [{ path, base: { mode: 0o100644, id: hex(blobIdOf(text(said))) } }] : [],
+    };
+    const answer = await push(repo, 1, [commit(idOf(c0), [["f", "base\nmine\n"]])], ["base\nmine\n", said], stated);
+    assert.equal(answer.status, 400, `${kind} at ${JSON.stringify(path.slice(0, 30))}: ${JSON.stringify(answer.answer)}`);
+  }
+});
+
 test("names deep in a linked directory are held to the ref's spellings; a commit of another repository in it is no directory", async () => {
   const blob = (s: string) => blobIdOf(text(s));
   const tree = (entries: [string, number, Uint8Array][]) => joined(entries.flatMap(([name, mode, id]) => [u32(mode), u32(text(name).length), text(name), id]));

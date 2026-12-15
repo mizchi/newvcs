@@ -4548,9 +4548,33 @@ fn arrive_from(
           // never pushed, which the reset takes off with the merge (ninety-second round: brought
           // back by a merge of their id, they were neither on the ref nor on disk after the sync
           // and the push, and nothing had said so).
+          // Not one the ref has made again, put on a newer tip as the workspace's push put it: its
+          // copy is the ref's (ninety-fourth round: named to be made again, `git cherry-pick` of it
+          // put back what another writer had since taken off the ref).
+          // The ref's line down from the common point too: the copy is there once the workspace
+          // has synced past it (the reviewer's own case).
+          let mut on_ref = Vec::new();
+          for id in refs.iter().take(10_000) {
+            on_ref.push(Commit::load(store, id)?);
+          }
+          let mut down = common;
+          while let Some(id) = down {
+            if on_ref.len() >= 20_000 {
+              break;
+            }
+            let commit = Commit::load(store, &id)?;
+            down = commit.parents.first().copied();
+            on_ref.push(commit);
+          }
+          let copied = |store: &mut Store, id: Id| -> Result<bool> {
+            let commit = Commit::load(store, &id)?;
+            Ok(on_ref.iter().any(|again| workspace::made_again_as(&commit, again)))
+          };
           let mut carried = Vec::new();
           for id in carried_by(store, &parents, &theirs_seen, common, &below)? {
-            name(store, id, &mut carried)?;
+            if !copied(store, id)? {
+              name(store, id, &mut carried)?;
+            }
           }
           // The commits made after it go with it, and are named (seventy-sixth round: the reset
           // took one off unsaid, and the push went without it); so are those a merge among them
@@ -4561,7 +4585,7 @@ fn arrive_from(
             let up = Commit::parents_of(store, id)?;
             if up.len() > 1 {
               for joined in carried_by(store, &up, &theirs_seen, common, &below)? {
-                if !unlanded.contains(&joined) {
+                if !unlanded.contains(&joined) && !copied(store, joined)? {
                   name(store, joined, &mut later)?;
                 }
               }

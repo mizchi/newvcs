@@ -235,6 +235,20 @@ fn set_aside_over(store: &mut Store, ws: &Workspace, wanted: Id) -> Result<bool>
   holds(store, kept, wanted)
 }
 
+/// Whether Git's commit `theirs` stands on some of what nv went back over from `was` to `mine`:
+/// on `was` itself, or on a commit below it that `mine` does not have (ninety-fourth round: after
+/// `before-sync` was cut short, Git was moved back onto the ref's commit itself and committed,
+/// and the files nv had written, a revert of that commit, were published).
+fn stands_on_what_went_back(store: &mut Store, mine: Id, theirs: Id, was: Id) -> Result<bool> {
+  if holds(store, theirs, was)? {
+    return Ok(true);
+  }
+  match first_parents_meet(store, theirs, was)? {
+    Some(met) => Ok(!holds(store, mine, met)?),
+    None => Ok(false),
+  }
+}
+
 fn holds(store: &mut Store, tip: Id, wanted: Id) -> Result<bool> {
   let mut seen = std::collections::HashSet::from([tip]);
   let mut todo = vec![tip];
@@ -2285,7 +2299,7 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
           // before a sync put it on the ref's (eighty-third round: `before-sync` cut short after
           // such a sync went to neither, and Git's commit took in a revert of the ref's).
           && (went_back.is_some()
-            || (!holds(store, mine, was)? && holds(store, theirs, was)? && !set_aside_over(store, ws, was)?))
+            || (!holds(store, mine, was)? && stands_on_what_went_back(store, mine, theirs, was)? && !set_aside_over(store, ws, was)?))
         {
           let base = root_of(store, ws.base)?;
           // As Git's index has them where Git is bringing something in (seventy-third round: a
@@ -4923,6 +4937,19 @@ fn made_unsaid(dir: &Path, before: &str, from: LogMark, after: Option<&str>, mes
     .into_iter()
     .find(|(made, said)| said.trim() == subject || (changed_what_nv_gave(dir, made) && holds_what_the_files_are(dir, made)))
     .map(|(made, _)| made)
+    .filter(|made| on_heads_line(dir, made, after))
+}
+
+/// Whether HEAD is at `made` or stands on it. Git writes HEAD's log before it moves the branch:
+/// killed between, the log names a commit no ref does (ninety-fourth round: taken for made, Git's
+/// index was brought up to it with HEAD still where it was, and the user's next `git commit` took
+/// in what nv had recorded and nobody had staged).
+fn on_heads_line(dir: &Path, made: &str, after: Option<&str>) -> bool {
+  let Some(after) = after else { return false };
+  if after == made {
+    return true;
+  }
+  looking(git(dir)).args(["merge-base", "--is-ancestor", made, after]).output().is_ok_and(|out| out.status.success())
 }
 
 /// Where the step keeps the index it hands Git, as it was then: a second name of the same file, or

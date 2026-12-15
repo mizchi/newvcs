@@ -2416,6 +2416,35 @@ fn the_git_a_step_killed_before_it_noted_it_is_waited_for() {
   assert_eq!(ok(&dir, "git ls-tree --name-only HEAD"), "a.txt\nd");
 }
 
+/// Ninety-fourth round: the Git `nv commit` runs killed after it wrote HEAD's log and before it
+/// moved the branch (Git writes the log first): the log names a commit no ref does. It was taken
+/// for made, and Git's index brought up to it with HEAD where it was, so that the user's next
+/// `git commit` took in what nv had recorded and nobody had staged. Git killed there by itself
+/// leaves the index as the user had it.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_git_commit_killed_before_its_branch_moved_is_not_taken_for_made() {
+  let dir = adopted("killed-before-ref");
+  let wrap = dir.parent().unwrap().join("killgit-before-ref.sh");
+  let _ = std::fs::remove_file(&wrap);
+  // The commit is made, its branch put back where it was with Git's lock on it, as a Git killed
+  // between its log and its branch leaves them, and the Git killed.
+  std::fs::write(
+    &wrap,
+    "#!/bin/sh\ncase \"$*\" in *\" commit \"*) if [ -n \"${GIT_INDEX_FILE:-}\" ]; then \
+     [ \"$1\" = -C ] && cd \"$2\"; was=$(git rev-parse HEAD); git \"$@\" >/dev/null 2>&1; \
+     printf '%s\\n' \"$was\" > .git/refs/heads/main; : > .git/refs/heads/main.lock; kill -9 $$; fi ;; esac\nexec git \"$@\"\n",
+  )
+  .unwrap();
+  std::fs::set_permissions(&wrap, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+  ok(&dir, "echo a2 >> a.txt && git add a.txt && echo b > b.txt && $NV snapshot . >/dev/null");
+  let out = sh(&dir, &format!("NV_REAL_GIT={} $NV commit . nc", wrap.display()));
+  assert!(!out.status.success(), "the commit was not made, and was said to be: {}", text(&out));
+  ok(&dir, "rm -f .git/refs/heads/main.lock .git/HEAD.lock && ($NV status . >/dev/null 2>&1; $NV reconcile . >/dev/null 2>&1; true)");
+  assert_eq!(ok(&dir, "git log --format=%s -1"), "base");
+  assert_eq!(ok(&dir, "git diff --cached --name-only"), "a.txt", "what nv recorded is staged in Git's index");
+}
+
 /// A restore cut short, and Git moved before it was finished: finishing it would put the state's
 /// files over what Git committed meanwhile, and the next `nv commit` would publish the undoing of
 /// it (twenty-second round). It is given up, as a fresh restore to that state is refused, and the

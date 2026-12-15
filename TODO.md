@@ -1,5 +1,20 @@
 # TODO
 
+## From the ninety-fourth round
+
+- Beside Git, `nv restore . pushed` whose own move of Git's branch failed because the user had
+  moved the branch to the restore's target: the next push or `reconcile` puts back the commit the
+  restore went back over, as "a revert nobody asked for", and the next commit publishes it (said in
+  its message). The beside-Git reviewer's `f4-restore-pushed-git-moved-to-target-lc2-put-back.sh`.
+- Beside Git, after a pushed root commit is amended, `nv push` advises `nv sync`, which refuses
+  ("history does not reach any commit").
+- A `.git/refs/nv/mirroring.lock` left by a process-group kill makes every command fail with Git's
+  raw message, and `nv check` does not name it; `nv check` says "both moved" when both are on the
+  same commit, and blames a killed `nv commit` for a lock a restore left.
+- The server: `DELETE rule/<ref>` and `DELETE scope/main/x` answer 204 for what is not there; a
+  byte-order mark is taken off the start of `say`; a `say` that is not UTF-8 is answered with the
+  runtime's "Failed to decode input." (the server reviewer's `repro-87.py`).
+
 ## From the ninety-third round
 
 - `nv git tag`, `nv git branch` and `nv git branch -D` do not finish a `reset --hard`, a merge or

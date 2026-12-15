@@ -8796,3 +8796,42 @@ kills. The server: about 15,000 requests.
   costs every other label's paths on the ref; in `docs/limitations.md`, not fixed.
 
 Work was lost beside Git, and the ninety-third round is not counted as clean.
+
+## The ninety-fourth round
+
+Four reviewers on d1c4bf9, in the safe range. Beside Git: about 2,600 commands and 290 kills. Many
+writers: 34 seeds, 23,258 commands and 281 kills. Snapshots: about 1.23 million commands against a
+twin and 12,425 kills. The server: about 38,000 requests.
+
+- **Beside Git**:
+  - **Work lost.** `nv restore . before-sync` killed before it moved Git, then a `git reset
+    --soft HEAD~` (or `update-ref`, or a mixed reset) onto the commit the restore went back to,
+    and a commit: taken in, the next commit published the ref's change reverted. Git's move went
+    below what the restore went back over, so the move did not hold the commit it had noted; it is
+    taken for one that stands on what went back when the two lines meet below where the
+    workspace stands
+    (`a_git_commit_on_what_a_cut_before_sync_went_back_over_does_not_publish_its_revert`).
+  - Not fixed, in `TODO.md`: a `restore . pushed` whose move of Git failed because the user moved
+    Git to its target puts the commit it went back over back, said; after a pushed root commit is
+    amended, `nv push` advises a sync that refuses; a mirroring lock a kill left, and what `nv
+    check` says of locks.
+- **Snapshots, restores and kills**: Git killed inside `nv commit` after it wrote HEAD's reflog
+  and before the branch moved: nv took the commit for made and brought Git's index up to it, and
+  the user's next `git commit` committed what was not staged. A commit is taken for made only on
+  the branch's line (`a_git_commit_killed_before_its_branch_moved_is_not_taken_for_made`). After a
+  `nv git commit` killed once it was made, any recording command brought the merge note and the
+  staging back (the ninety-third round's fix, undone by the next command that recorded): the note
+  of what the index is to say is finished by the command that finds a commit killed
+  (`a_commit_killed_after_it_was_made_leaves_nothing_staged_and_no_merge`).
+- **Many writers**, against a model of the ref: the way out of a refused merge named a commit the
+  ref had made again, put on a newer tip by the workspace's own push; once another writer had
+  taken its line off the ref, `git cherry-pick` of it put the line back, unsaid. A commit the ref
+  has made again, above or below where the workspace stands, is not named
+  (`a_refused_merge_does_not_name_a_commit_the_ref_has_made_again`,
+  `beside_git_a_refused_merge_does_not_name_a_commit_the_ref_has_made_again`).
+- **The server, given its address and nothing else**: nothing lost or read. The names a push
+  states (its `.gitattributes` entries and union paths) were not held to what a tree may have;
+  they are now, and a push that states `.git/...`, `../...` or a path of 2,000 bytes is refused
+  (`a push's statement is held to the names a tree may have`). Minors in `TODO.md`.
+
+Work was lost beside Git, and the ninety-fourth round is not counted as clean.

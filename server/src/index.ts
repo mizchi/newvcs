@@ -1001,7 +1001,10 @@ function statement(bytes: Uint8Array): Attested | null {
     v.union.every((u) => keys(u, "path", "base") && typeof u.path === "string" && entry(u.base)) &&
     v.attributes.every((a) => keys(a, "path", "entry") && typeof a.path === "string" && (a.path === ".gitattributes" || a.path.endsWith("/.gitattributes")) && entry(a.entry));
   const once = (paths: string[]) => new Set(paths).size === paths.length;
-  return ok && once(v.union.map((u) => u.path)) && once(v.attributes.map((a) => a.path))
+  // Each name held to what a tree may have, as a commit's are (ninety-fourth round: stated at
+  // `.git/...`, `../...` or 2,000 bytes long, the push landed and the stated content was kept).
+  const named = (path: string) => pathOk(new TextEncoder().encode(path));
+  return ok && v.union.every((u) => named(u.path)) && v.attributes.every((a) => named(a.path)) && once(v.union.map((u) => u.path)) && once(v.attributes.map((a) => a.path))
     ? { union: v.union.map((u) => ({ path: u.path, base: u.base })), attributes: v.attributes.map((a) => ({ path: a.path, entry: a.entry })) }
     : null;
 }

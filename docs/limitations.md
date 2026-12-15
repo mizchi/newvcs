@@ -128,6 +128,10 @@
   state is restored, or `git reset --hard <commit>` in its place, stands on them again. Where
   one of them was made again in place of a commit already pushed, the restore of that state is
   refused as one from before Git moved, and the same `git reset` is the way back.
+- Beside Git, a `restore pushed` whose own move of Git's branch fails because the user moved
+  the branch to the restore's target meanwhile: the next push or `reconcile` puts back the commit
+  the restore went back over, as a change still uncommitted, and the next commit publishes it,
+  saying so in its message (ninety-fourth round). Not done.
 - Beside Git, a `git commit` made while `nv restore <dir> before-sync` (or `pushed`) writes can
   hold the files as nv had written them, a revert of what Git's commit stands on. nv cannot
   rewrite Git's commit: it puts those files back on disk as they were where the two last agreed,
