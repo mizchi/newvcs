@@ -9007,6 +9007,23 @@ faults of a proxy, and every earlier repro. The server: about 16,000 requests to
 - **Many writers and the server**, a commit counted as this workspace's on the ref where it was
   not: the log of what was pushed names no ref, a withdrawal notes only a sending's last commit,
   and the server's `theirs` is decided by a push's last commit, so a twin or a checkout's commit at
-  the start of a chain, or landed on another ref, was taken back with another writer's file. Open
-  (TODO.md).
+  the start of a chain, or landed on another ref, was taken back with another writer's file. The
+  workspace now keeps the name of every sending it makes (`.nv/sendings`), and asks the server,
+  by those names, which of the commits it would take back one of them landed on that ref
+  (`POST /own/<ref>`); a push sent again is answered with the commits it landed, not every one it
+  sent, and a withdrawal of a sending that landed anything answers `landed`
+  (`a_twin_commit_at_the_start_of_a_push_is_not_its_own_to_take_back`,
+  `a_twin_commit_this_workspace_landed_on_another_ref_is_not_its_own_to_take_back`,
+  `every_commit_of_a_sending_that_never_landed_is_not_its_own_to_take_back`, and a server test).
+- **Snapshots and kills**, an edit made in the moment after nv put a file in place and before it
+  looked at it, its size kept and its time put back, was taken for the file nv wrote: dated by
+  nv's clock, which the kernel's coarse change time can stand behind, or looked at after the edit.
+  A sync then wrote over it (B, B3, C), or a switch or reset left it unseen (B2). A file placed is
+  now vouched for only where it is read back as what was written, between two looks that agree,
+  and dated by the file system's own clock; a checkout of a tree seen before dates its files by a
+  file written beside them before they are put in place
+  (`an_edit_made_while_a_checkout_is_placed_is_seen`,
+  `an_edit_made_as_a_restore_puts_a_file_in_place_is_seen`). Open, no loss: a partial
+  `restore . pushed` with an edit does not say what it set aside (A); a commit refused after a cut
+  sync removes the notes of its markers and sides (D); wording (TODO.md).
 

@@ -5234,6 +5234,43 @@ fn a_directory_a_restore_makes_where_a_link_stood_holds_all_the_state_has_there(
   assert!(said.contains("directory\np0\nq0\nbig0\n"), "the directory made where the link stood is not the state's: {said}");
 }
 
+/// Ninety-ninth round: an edit made to a checkout's file once the tree was in place and before the
+/// checkout noted when its files last changed, its size kept and its time put back, was vouched
+/// for by the checkout's index: `status` said nothing, and a sync later wrote over it unsaid. What
+/// the index vouches for is dated by the file system's own clock before anyone can see the files.
+#[test]
+fn an_edit_made_while_a_checkout_is_placed_is_seen() {
+  let dir = workspace("checkout-placed-edit");
+  ok(&dir, "printf 'orig\\n' > e.txt && $NV snapshot . >/dev/null && $NV commit . c0 >/dev/null");
+  let (_, said) = code_of(
+    &dir,
+    "rm -rf ../co ../ref; (NV_NO_WATCH=1 NV_PAUSE_AT=checkout-placed $NV checkout .nv/store main ../co > ../co.out 2>&1) & \
+     for i in $(seq 100); do [ -f ../co/e.txt ] && break; sleep 0.05; done; touch -r ../co/e.txt ../ref; printf 'MINE' | dd of=../co/e.txt conv=notrunc 2>/dev/null; touch -r ../ref ../co/e.txt; wait; cat ../co.out; cat ../co/e.txt; NV_NO_WATCH=1 $NV status ../co",
+  );
+  assert!(said.contains("MINE"), "the edit was not made: {said}");
+  assert!(said.contains("M e.txt"), "the edit is not seen: {said}");
+}
+
+/// Ninety-ninth round: an edit made to a file a restore (or a sync, or a switch) had just put in
+/// place, before it looked at what it had written, its size kept and its time put back, was dated
+/// before the restore's own look and taken for the restore's: nothing saw it, and the next
+/// command that wrote the file lost it. What is vouched for is read back first.
+#[test]
+fn an_edit_made_as_a_restore_puts_a_file_in_place_is_seen() {
+  let dir = workspace("restore-placed-edit");
+  ok(
+    &dir,
+    "printf 'two1\\n' > a.txt && $NV snapshot . >/dev/null && $NV mark . m2 >/dev/null && printf 'one1\\n' > a.txt && $NV snapshot . >/dev/null",
+  );
+  let (_, said) = code_of(
+    &dir,
+    "(NV_NO_WATCH=1 NV_PAUSE_AT=place-placed $NV restore . m2 > ../rp.out 2>&1) & \
+     for i in $(seq 100); do grep -q two1 a.txt && break; sleep 0.05; done; touch -r a.txt ../ref; printf 'MINE' | dd of=a.txt conv=notrunc 2>/dev/null; touch -r ../ref a.txt; wait; cat ../rp.out; cat a.txt; NV_NO_WATCH=1 $NV since . m2 2>&1",
+  );
+  assert!(said.contains("MINE"), "the edit was not made: {said}");
+  assert!(said.lines().any(|l| l == "M a.txt") && !said.contains("nothing differs"), "the edit is not seen: {said}");
+}
+
 /// Sixty-first round: a save renamed over the path while a restore wrote there was swapped out,
 /// under `.nv/writing`, and the restore stopped before it kept it (killed; out of space, or of
 /// time, is the same). The next command cleared what the stopped one left, the save with it, and

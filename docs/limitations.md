@@ -1442,7 +1442,14 @@
     the same identity made as the same object in the same second, is that
     workspace's on the ref. Made again here without a line, the line stays
     on the ref (the fifty-fourth round took it back); taking it back is a
-    commit on top of the ref.
+    commit on top of the ref. Since the ninety-ninth round the server says
+    which of them are: the workspace asks it, by the names of the sendings
+    it made (`.nv/sendings`), which of the commits it would take back one
+    of them landed on that ref. A workspace that pushed before then has no
+    names to ask by, and takes nothing back as its own until it pushes
+    again; a server that does not answer `own` leaves the workspace to its
+    log, as before, with what the ninety-ninth round found of it (a twin
+    at the start of a chain, a commit landed on another ref).
   - `nv git`, against Git 2.43 (no Git beside it): `<rev>:..` from a
     subdirectory is taken for a path, where Git reads a range; `diff <rev>`
     and `diff --stat <rev>` never say that a file's line endings will be
@@ -1656,9 +1663,10 @@
   arrived asks the server, by the name it gave its sending, wherever it finds the commit on the
   ref (a sync, a push, a sync that finishes one cut short), and is answered that someone else put
   it there: it takes the commit as the ref's, whether or not it took it back since, and a kill
-  after the question is asked it again (ninety-sixth and ninety-seventh rounds). Only the last
-  commit of the sending is asked after: two such workspaces that made two or more identical
-  commits in a row have the ones below it taken for each one's own. Where the first workspace's own push landed it, and
+  after the question is asked it again (ninety-sixth and ninety-seventh rounds). Since the
+  ninety-ninth round each commit is asked after, not only a sending's last: two such workspaces
+  that made two or more identical commits in a row take as their own only those their own sending
+  landed. Where the first workspace's own push landed it, and
   that workspace then takes it back (`nv restore pushed` and a push), the commit leaves the ref for
   both, the other's change with it. Two writers that share an identity and a clock are one writer
   to Git, and to nv.

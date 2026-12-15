@@ -1145,21 +1145,69 @@ fn stands_on(store: &mut Store, from: Option<Id>, at: &Id) -> bool {
 /// commit of another writer's, reset here, is not one (thirty-fourth round). Nor is one made here
 /// and landed by another sending, as `pushed_from_here` has it: that is the sync's to keep, not to
 /// take back (ninety-eighth round: refused saying the sync would take it back, which it did not).
-fn made_again_of_pushed(store: &mut Store, ws: &Workspace, heard_at: Option<Id>) -> Option<Id> {
-  let tip = heard_at.filter(|at| !stands_on(store, ws.base, at))?;
-  let own = ws.pushed_from_here();
+fn made_again_of_pushed(store: &mut Store, ws: &Workspace, heard_at: Option<Id>) -> Result<Option<Id>> {
+  let Some(tip) = heard_at.filter(|at| !stands_on(store, ws.base, at)) else { return Ok(None) };
+  let mut above = Vec::new();
   let mut at = Some(tip);
   for _ in 0..100_000 {
-    let id = at?;
-    if stands_on(store, ws.base, &id) {
-      return None;
-    }
-    if own.contains(&hex(id.as_slice())) {
-      return Some(id);
-    }
+    let Some(id) = at.filter(|id| !stands_on(store, ws.base, id)) else { break };
+    above.push(id);
     at = Commit::load(store, &id).ok().and_then(|c| c.parents.first().copied());
   }
-  None
+  let own = own_on_ref(ws, &above)?;
+  Ok(above.into_iter().find(|id| own.contains(&hex(id.as_slice()))))
+}
+
+/// Which of `ids`, commits on the ref this workspace follows, are its own there: sent from here,
+/// as its log says, and landed on that ref by one of its own sendings, as the server says, asked
+/// by the names the workspace gave them (ninety-ninth round: taken from the log alone, which says
+/// neither which ref a commit went to nor which of a sending's commits another writer had landed
+/// already, a commit another writer landed was taken back off the ref as this workspace's own,
+/// and that writer's change with it; and one of its own was taken for another's, by what a
+/// sending to another ref was told). A server that does not say is taken at the log's word.
+fn own_on_ref(ws: &Workspace, ids: &[Id]) -> Result<std::collections::HashSet<String>> {
+  let sent = ws.sent_from_here(false);
+  let mut asked: Vec<String> = Vec::new();
+  for id in ids.iter().map(|id| hex(id.as_slice())) {
+    if sent.contains(&id) && !asked.contains(&id) {
+      asked.push(id);
+    }
+  }
+  // What a push of this command was told it landed is known already.
+  let mut own: std::collections::HashSet<String> = {
+    let heard = HEARD_OWN.lock().unwrap_or_else(|e| e.into_inner());
+    asked.iter().filter(|id| heard.contains(id)).cloned().collect()
+  };
+  asked.retain(|id| !own.contains(id));
+  if asked.is_empty() {
+    return Ok(own);
+  }
+  let Ok((url, name)) = remote_of(ws) else {
+    own.extend(ws.pushed_from_here().into_iter().filter(|id| asked.contains(id)));
+    return Ok(own);
+  };
+  let sendings = workspace::own_sendings(ws, url, name);
+  for named in sendings.chunks(2_048) {
+    for part in asked.chunks(2_048) {
+      let body: String = named.iter().chain(part).map(|line| format!("{line}\n")).collect();
+      let (status, answer) = send(("POST", &format!("{url}/own/{name}")), Some(body.as_bytes()))?;
+      // A server from before it was asked does not say: what the log says stands.
+      if status == 404 || status == 405 {
+        own.extend(ws.pushed_from_here().into_iter().filter(|id| asked.contains(id)));
+        return Ok(own);
+      }
+      if status != 200 {
+        return Err(not_answered("which of the commits on the ref this workspace's pushes landed", status, &answer));
+      }
+      // Only what was asked: a server that names more has not made them this workspace's.
+      for id in json(&answer)?["own"].as_array().into_iter().flatten().filter_map(|id| id.as_str()) {
+        if part.iter().any(|asked| asked == id) {
+          own.insert(id.to_string());
+        }
+      }
+    }
+  }
+  Ok(own)
 }
 
 /// Whether a commit this workspace stands on is `id` made again by a sync or by the server, which
@@ -1348,7 +1396,7 @@ fn push_on(
   // made again, and kept, it had the next push land on the ref's tip after all (thirty-fifth
   // round).
   if unheard.is_none()
-    && let Some(pushed) = made_again_of_pushed(store, ws, heard_at)
+    && let Some(pushed) = made_again_of_pushed(store, ws, heard_at)?
   {
     return Err(format!("the push was refused: nothing was sent.{}", made_again_said(store, ws, &pushed)));
   }
@@ -1703,6 +1751,7 @@ fn push_on(
   let sending = sending_name();
   // Whether an earlier sending is still not heard back from: refused now, it may have landed then.
   let earlier = workspace::unheard_push(ws).is_some();
+  workspace::note_sending(ws, &url, &name, &sending)?;
   crate::write_durable(&workspace::unheard(ws), format!("{} {} {} {own} {given} {sending}\n", chain.len(), hex(&last), ws.seq))?;
   crate::limits::die_at("push-noted");
   let stated_flag = if stated { "&stated=1" } else { "" };
@@ -1767,7 +1816,7 @@ fn push_on(
       let paths: Vec<&str> = answer["paths"].as_array().into_iter().flatten().filter_map(|p| p.as_str()).collect();
       // The ref's tip as last seen is not under what was sent: a commit this workspace pushed was
       // made again here (an amend, a reset and a commit), and what the ref took is its own.
-      let remade = made_again_of_pushed(store, ws, heard_at).map(|pushed| made_again_said(store, ws, &pushed));
+      let remade = made_again_of_pushed(store, ws, heard_at).ok().flatten().map(|pushed| made_again_said(store, ws, &pushed));
       // What the ref took is not what it took since this workspace last saw it, where that was
       // this workspace's own commit.
       let behind = answer["behind"]
@@ -1815,6 +1864,7 @@ fn push_on(
   done.landed = answer["commits"].as_array().into_iter().flatten().filter_map(|id| id_of(id).ok()).collect();
   if !theirs {
     log_landed(ws, &done.landed);
+    HEARD_OWN.lock().unwrap_or_else(|e| e.into_inner()).extend(done.landed.iter().map(|id| hex(id.as_slice())));
   }
   take_commits(store, &url, &answer)?;
   let came: Vec<Id> = steps(&answer).collect();
@@ -2722,6 +2772,11 @@ fn withdraw_taken_back(store: &mut Store, ws: &mut Workspace, url: &str, name: &
 
 /// The sending this command heard the server answer landed, if any.
 static HEARD_LANDED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The commits a push of this command was answered it landed on the ref, as they landed: the
+/// server has said they are this workspace's there, and is not asked again within the command
+/// (a push and the catching up after it are one request, as they were).
+static HEARD_OWN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 /// Whether a push not heard back from, its commits found on the ref, was landed by this
 /// workspace's own sending: asked of the server by the name the sending was given. Two writers of
@@ -4668,7 +4723,7 @@ fn arrive_from(
           // flattened): another writer's commit that makes these changes among others is a commit
           // of its own, as Git's patch ids say (ninety-sixth round: one that added the same file
           // and another was taken for the copy, and the workspace's commit was left out and lost).
-          let made_here = ws.pushed_from_here();
+          let made_here = own_on_ref(ws, &on_ref.iter().map(|(id, _)| *id).collect::<Vec<_>>())?;
           let copied = |store: &mut Store, id: Id| -> Result<bool> {
             let commit = Commit::load(store, &id)?;
             let mut beneath: Option<std::collections::HashSet<Id>> = None;
@@ -4790,7 +4845,7 @@ fn arrive_from(
   // the old common point, the copy was taken for this workspace's own change, and the push took
   // back another writer's revert of the ref's commit).
   let copied: Vec<Change> = {
-    let made_here = ws.pushed_from_here();
+    let made_here = own_on_ref(ws, &refs)?;
     let said = |rest: &[u8]| {
       let text = String::from_utf8_lossy(rest).into_owned();
       let (head, message) = text.split_once("\n\n").unwrap_or((text.as_str(), ""));
@@ -4864,7 +4919,7 @@ fn arrive_from(
   // since, took the first for one made again, and the sync the push named to bring the second back
   // took it off the ref instead).
   if ws.base != common && landed_upto < refs.len() && made_again {
-    let made_here = ws.pushed_from_here();
+    let made_here = own_on_ref(ws, &refs[landed_upto..])?;
     let own = |id: &Id| made_here.contains(&hex(id.as_slice()));
     if let Some(last) = refs.iter().rposition(own).filter(|last| *last >= landed_upto) {
       let start = published_from.unwrap_or(from);

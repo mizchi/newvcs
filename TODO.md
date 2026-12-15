@@ -2,14 +2,15 @@
 
 ## From the ninety-ninth round
 
-- Many writers and the server (class 1): what is this workspace's on a ref is decided from its log
-  of commits sent, which names no ref (`twinxref.sh`, `sibxref.sh`, `xref.sh`, `xrefwd.sh` in
-  `r99/writers/repro99/`), from a withdrawal that notes only a sending's last commit (`sib2.sh`,
-  `twinkill.sh ... 2`), and from a `theirs` decided by a push's last commit (`r99/adversary/repro-95.sh`):
-  another writer's commit at the start of a chain, or landed on another ref, is taken back. To be
-  asked of the server, per ref and per commit, by the sendings this workspace made. Also a push
-  sent again answered `commits` naming a commit another sending landed (`repro-94.py`, class 2),
-  and a twin told its push was "landed by an earlier push of the same commit" (class 4).
+- Many writers (class 4): a twin told its push was "landed by an earlier push of the same commit";
+  the server's "(yours: ...)" wording.
+- Snapshots and kills (the states reviewer's `r99/states/p99/`), no loss:
+  - A (class 2): a partial `restore . pushed` over an edit does not say the edit was set aside.
+  - D (class 3): a commit refused after a cut sync removes `.nv/conflicts-markers` and
+    `.nv/conflicts-sides`.
+  - Class 4: "What was on disk ... kept" said twice; "left as they were" for a file that already
+    holds the state's bytes; `nv mark` takes `checkpoint-<name>`; a path over 1,024 bytes stops
+    snapshots of everything else.
 - Beside Git (class 4): `reconcile` after a cut `restore . pushed` speaks of a sync; SIGXFSZ kills
   nv instead of a "File too large"; a `before-sync` that takes a link away takes 12 s.
 

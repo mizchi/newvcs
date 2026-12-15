@@ -655,6 +655,17 @@ commit five times, on the 4-core Linux VM (load 0.9), two runs of each
 interleaved with the binary from before the change: 324 ms before and
 334 ms after, the mean of ten restores each (3%).
 
+Since the ninety-ninth round, each file put in place is read back and
+looked at twice before it is vouched for, and dated by the file system's
+own clock: an edit made just after nv put a file in place, its size kept
+and its time put back, was taken for nv's. 5,000 files in 50
+directories, restored to each of two states six times, on the 4-core
+Linux VM (ext4), two runs of each interleaved with the binary from
+before the change: medians of 1,018 and 1,028 ms before, 975 and 1,048
+ms after, within the noise. A checkout of 1,000 of them under ten
+directories took 19 to 21 ms with each (the first run of the old binary,
+30 ms, aside).
+
 ## Diffs as Git chooses them
 
 `nv git show`, `diff`, `log -p` and `blame` used a Myers diff of nv's own for

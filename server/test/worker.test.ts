@@ -1019,6 +1019,65 @@ test("a push not heard back from is withdrawn: landed, it says so, and not lande
   assert.equal((await ask(`/o/r/withdraw/main?sent=${hex(x)}&sending=${sending(7)}`)).status, 405);
 });
 
+test("which commits on a ref a workspace's sendings landed, asked of the server; a push sent again gets the commits it got", async () => {
+  // Ninety-ninth round: a push of [d1, d2], d1 landed already by another writer's push of the same
+  // commit object, was answered with d2 alone, and sent again with both, as if it had landed d1;
+  // and a workspace that took the ids it sent for its own took d1 back off the ref, the other
+  // writer's change with it. Which of the commits on a ref were landed there by one of its own
+  // sendings is the server's to say: it knows each sending by the name the workspace gave it, and
+  // the workspace keeps the names of its own.
+  const { ask } = server();
+  const sending = (n: number) => n.toString(16).padStart(32, "0");
+  const [y, z, o, w] = [text("y\n"), text("z\n"), text("o\n"), text("w\n")];
+  const base = commit(null, [["a", text("a\n")]]);
+  assert.equal((await ask("/o/r/push/main", { method: "POST", body: frame(base, text("a\n")) })).status, 200);
+  const own = async (ref: string, sendings: string[], ids: Uint8Array[], key?: string) => {
+    const answer = await ask(`/o/r/own/${ref}`, { method: "POST", body: [...sendings, ...ids.map(hex)].join("\n") + "\n", ...(key ? { key } : {}) });
+    return { status: answer.status, body: (await answer.json()) as { own?: string[]; error?: string } };
+  };
+  const d1 = commit(idOf(base), [["y", y]], "d1");
+  const d2 = commit(idOf(d1), [["z", z]], "d2");
+  assert.equal((await ask(`/o/r/push/main?after=1&sending=${sending(1)}`, { method: "POST", body: frame(d1, y) })).status, 200);
+  const pushed = async () =>
+    (await (await ask(`/o/r/push/main?after=1&commits=2&sending=${sending(2)}`, { method: "POST", body: frame(d1, d2, y, z) })).json()) as { status: string; commits: string[] };
+  const [first, again] = [await pushed(), await pushed()];
+  assert.deepEqual(first.commits, [hex(idOf(d2))]);
+  assert.deepEqual(again.commits, first.commits, "sent again, the answer it got");
+  assert.deepEqual(await own("main", [sending(2)], [idOf(d1), idOf(d2)]), { status: 200, body: { own: [hex(idOf(d2))] } });
+  assert.deepEqual(await own("main", [sending(1)], [idOf(d1), idOf(d2)]), { status: 200, body: { own: [hex(idOf(d1))] } });
+  assert.deepEqual(await own("main", [sending(1), sending(2)], [idOf(d2), idOf(d1)]), { status: 200, body: { own: [hex(idOf(d2)), hex(idOf(d1))] } });
+  assert.deepEqual(await own("main", [sending(3)], [idOf(d1), idOf(d2)]), { status: 200, body: { own: [] } });
+  // A sending that landed is not withdrawn, by whichever of its commits it is asked after: by the
+  // first, another writer's, it was answered withdrawn, and was then refused when sent again.
+  const withdrawn = async (id: Uint8Array, by: string) => (await ask(`/o/r/withdraw/main?sent=${hex(id)}&sending=${by}`, { method: "POST" })).json();
+  assert.deepEqual(await withdrawn(idOf(d1), sending(2)), { landed: true });
+  assert.deepEqual((await pushed()).commits, first.commits, "sent again after, the answer it got");
+  // On another ref, nothing of this one's: a sending is asked after on the ref it went to.
+  assert.equal((await ask(`/o/r/push/dev?after=0&commits=2&sending=${sending(4)}`, { method: "POST", body: frame(d1, d2) })).status, 200);
+  assert.deepEqual(await own("dev", [sending(2)], [idOf(d1), idOf(d2)]), { status: 200, body: { own: [] } });
+  assert.deepEqual(await own("dev", [sending(4)], [idOf(d1), idOf(d2)]), { status: 200, body: { own: [hex(idOf(d1)), hex(idOf(d2))] } });
+  assert.deepEqual(await own("main", [sending(4)], [idOf(d1), idOf(d2)]), { status: 200, body: { own: [] } });
+  // Landed on a newer tip, under ids of the server's making: those are its own.
+  const other = commit(idOf(d2), [["o", o]], "other");
+  assert.equal((await ask(`/o/r/push/main?after=3&sending=${sending(5)}`, { method: "POST", body: frame(other, o) })).status, 200);
+  const late = commit(idOf(d2), [["w", w]], "late");
+  const moved = (await (await ask(`/o/r/push/main?after=3&sending=${sending(6)}`, { method: "POST", body: frame(late, w) })).json()) as { status: string; commit: string };
+  assert.equal(moved.status, "rebased");
+  assert.deepEqual(await own("main", [sending(6)], [unhex(moved.commit), idOf(other)]), { status: 200, body: { own: [moved.commit] } });
+  // Withdrawn, a sending landed nothing.
+  const never = commit(unhex(moved.commit), [["n", text("n\n")]], "never");
+  assert.equal((await ask(`/o/r/withdraw/main?sent=${hex(idOf(never))}&sending=${sending(7)}`, { method: "POST" })).status, 200);
+  assert.deepEqual(await own("main", [sending(7)], [idOf(never)]), { status: 200, body: { own: [] } });
+  // A key that reads may ask; what is asked is held to the form of sendings and ids.
+  const { key } = (await (await ask("/o/r/keys/r?may=read", { method: "POST" })).json()) as { key: string };
+  assert.equal((await own("main", [sending(2)], [idOf(d2)], key)).status, 200);
+  assert.equal((await ask("/o/r/own/main", { method: "POST", body: "zz\n" })).status, 400);
+  assert.equal((await ask("/o/r/own/main", { method: "GET" })).status, 405);
+  assert.equal((await ask("/o/r/own/a..b", { method: "POST", body: "" })).status, 400);
+  assert.deepEqual(await own("MAIN", [sending(2)], [idOf(d2)]), { status: 200, body: { own: [] } });
+  assert.equal((await ask("/o/r/own/main?x=1", { method: "POST", body: "" })).status, 400);
+});
+
 test("a sending is withdrawn whole, whichever of its commits names it, and landed on a newer tip is landed", async () => {
   // Seventy-sixth round: withdrawn by a commit in its middle, a sending still landed, its first
   // commit on the ref under a 200; and a push made again on a newer tip, asked after by a commit

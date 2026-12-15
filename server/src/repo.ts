@@ -307,6 +307,8 @@ export class Repo extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS withdrawn_sendings (ref TEXT NOT NULL, sent BLOB NOT NULL, sending BLOB NOT NULL, PRIMARY KEY (ref, sent, sending)) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS withdrawn_by_sending ON withdrawn_sendings (ref, sending);
       CREATE TABLE IF NOT EXISTS sent_by (ref TEXT NOT NULL, id BLOB NOT NULL, sending BLOB NOT NULL, PRIMARY KEY (ref, id, sending)) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS sent_by_sending ON sent_by (ref, sending);
+      CREATE TABLE IF NOT EXISTS landed_count (ref TEXT NOT NULL, sent BLOB NOT NULL, count INTEGER NOT NULL, PRIMARY KEY (ref, sent)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS framed (id BLOB PRIMARY KEY, raw INTEGER NOT NULL) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS aside (ref TEXT NOT NULL, sent BLOB NOT NULL, id BLOB NOT NULL, PRIMARY KEY (ref, sent, id)) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS aside_by_id ON aside (id);
@@ -457,6 +459,10 @@ export class Repo extends DurableObject<Env> {
       // identity made one commit object in one second; the second's push landed it, and the first,
       // which had taken it back, was told its own push had landed, and took the other's change
       // off the ref).
+      // A sending that landed is landed, by whichever of its commits it is asked after: the first
+      // of a push may be another writer's, landed before it (ninety-ninth round: answered
+      // withdrawn, the sending that had landed the rest was refused when it was sent again).
+      if (sql.exec("SELECT 1 FROM sent_by WHERE ref = ? AND sending = ? LIMIT 1", ref, sending).toArray().length > 0) return { landed: true as const };
       if (onRef) {
         const by = sql.exec<{ sending: ArrayBuffer }>("SELECT sending FROM sent_by WHERE ref = ? AND id = ?", ref, sent).toArray();
         if (by.length === 0 || by.some((row) => hex(new Uint8Array(row.sending)) === hex(sending))) return { landed: true as const };
@@ -478,6 +484,37 @@ export class Repo extends DurableObject<Env> {
     const by = this.ctx.storage.sql.exec<{ sending: ArrayBuffer }>("SELECT sending FROM sent_by WHERE ref = ? AND id = ?", ref, sent).toArray();
     if (by.length === 0 || by.some((row) => hex(new Uint8Array(row.sending)) === hex(sending))) return result;
     return { ...result, theirs: true };
+  }
+
+  /// Which of `ids`, as the ref has them, one of `sendings` landed on it: sent as they are, or
+  /// made again on a newer tip under ids of the server's making. A workspace asks this of the
+  /// commits it would take back off the ref as its own (ninety-ninth round: taken from what it had
+  /// sent, a commit another writer had landed before it, on that ref or on another, was taken
+  /// back, and that writer's change with it). A sending withdrawn landed nothing.
+  own(ref: string, sendings: Uint8Array[], ids: Uint8Array[]): string[] {
+    this.schema();
+    const sql = this.ctx.storage.sql;
+    const mine = new Set(sendings.map(hex));
+    const by = (id: Uint8Array | ArrayBuffer) =>
+      sql.exec<{ sending: ArrayBuffer }>("SELECT sending FROM sent_by WHERE ref = ? AND id = ?", ref, id).toArray().some((row) => mine.has(hex(new Uint8Array(row.sending))));
+    return ids
+      .filter((id) => {
+        if (sql.exec("SELECT 1 FROM history WHERE ref = ? AND id = ?", ref, id).toArray().length === 0) return false;
+        if (by(id)) return true;
+        const from = sql.exec<{ submitted: ArrayBuffer }>("SELECT submitted FROM provenance WHERE landed = ? AND ref = ?", id, ref).toArray()[0];
+        return from !== undefined && by(from.submitted);
+      })
+      .map(hex);
+  }
+
+  /// A push whose first commits the ref had already landed the rest: how many, kept, so that sent
+  /// again with all of them it gets the same commits (ninety-ninth round: it was told it had
+  /// landed them all, the other writer's among them).
+  private landedPart(ref: string, sent: Uint8Array, from: number, count: number, result: PushResult): PushResult {
+    if (from > 0 && (result.status === "updated" || result.status === "rebased")) {
+      this.ctx.storage.sql.exec("INSERT OR REPLACE INTO landed_count (ref, sent, count) VALUES (?, ?, ?)", ref, sent, count);
+    }
+    return result;
   }
 
   /// Which sending landed each commit of a push, by the id it was sent under: a withdrawal is
@@ -853,7 +890,7 @@ export class Repo extends DurableObject<Env> {
 
       const parent = first.parents[0] ?? null;
       const accept = (onto: Uint8Array | null, status: "updated" | "rebased", behind: number): PushResult =>
-        this.sentBy(ref, chain, sending, this.accept(
+        this.landedPart(ref, sent, from, chain.length, this.sentBy(ref, chain, sending, this.accept(
           ref,
           at ?? null,
           parent,
@@ -874,7 +911,7 @@ export class Repo extends DurableObject<Env> {
           sent,
           since,
           { submitted: (i) => chain[i]!, asker },
-        ));
+        )));
       // A new ref starts wherever its first commit says.
       if (!tip || !at || (parent && hex(parent) === hex(tip))) return accept(null, "updated", 0);
 
@@ -1443,9 +1480,12 @@ export class Repo extends DurableObject<Env> {
   /// into. `null` where it has not landed.
   private landedBefore(ref: string, sent: Uint8Array, first: { parents: Uint8Array[] }, length: number, since: () => Step[]): PushResult | null {
     const sql = this.ctx.storage.sql;
-    const chain = { length };
     const before = sql.exec<{ landed: ArrayBuffer; moved: number }>("SELECT landed, moved FROM landed WHERE ref = ? AND sent = ?", ref, sent).toArray()[0];
     if (!before) return null;
+    // As many as it landed: sent again with the commits before them the ref had already, it gets
+    // the same commits (ninety-ninth round: it was told it had landed them all).
+    const counted = sql.exec<{ count: number }>("SELECT count FROM landed_count WHERE ref = ? AND sent = ?", ref, sent).toArray()[0];
+    const chain = { length: counted ? Math.min(counted.count, length) : length };
     const landed = new Uint8Array(before.landed);
     const seq = sql.exec<{ seq: number }>("SELECT seq FROM history WHERE ref = ? AND id = ?", ref, landed).toArray()[0]!.seq;
     const ids = sql.exec<{ id: ArrayBuffer }>("SELECT id FROM history WHERE ref = ? AND seq > ? AND seq <= ? ORDER BY seq", ref, seq - chain.length, seq).toArray();

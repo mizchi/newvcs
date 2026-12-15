@@ -187,7 +187,29 @@ before:
   same identity in the same second, landed by that writer. The client
   takes them as the ref's, not its own to take back when it makes them
   again (ninety-eighth round). A push that named no sending, or landed
-  them with none, is not said to be anyone's.
+  them with none, is not said to be anyone's. Where the push's first
+  commits were on the ref already, landed by another sending, the server
+  keeps how many of them this push landed (`landed_count`), and the push
+  sent again gets those, not every commit it sent (ninety-ninth round:
+  sent again, a push was answered with a twin commit another writer had
+  landed, and the client took it back as its own).
+- **Which commits on a ref a workspace landed is the server's to say.**
+  The client keeps the name of every sending it made, in
+  `.nv/sendings`, written before its note of the push. Before it takes a
+  commit on the ref back as its own (made again, or set aside on a sync),
+  it asks `POST /<o>/<r>/own/<ref>` with a body of lines: the names of
+  its sendings (32 lowercase hex digits) and the ids of the commits it
+  asks about (64), 2,048 of each at most. The answer is `{"own":[ids]}`:
+  the ids, among those asked, that one of those sendings landed on that
+  ref, as it was sent or made again on a newer tip, and that are in the
+  ref's history. A key that may read is enough; a ref that does not exist
+  answers an empty list. Knowing that it made a commit is not enough: a
+  writer of the same identity makes the same commit in the same second,
+  and a commit this workspace sent to another ref, or sent and never
+  landed, is not its own on this one (ninety-ninth round: each of these
+  was taken back, and another writer's work went with it). A server that
+  does not know `own` (404 or 405) is answered from the client's own note
+  of what it pushed, as before.
 - **A push not heard back from can be withdrawn.** Each push names its
   sending: `sending=<32 lowercase hex digits>` on `push`, a random name the
   client draws and keeps with its note of the push until it hears back.
@@ -199,7 +221,10 @@ before:
   `POST /<o>/<r>/withdraw/<ref>?sent=<id of the last commit sent>&sending=<its name>`,
   with no body, which answers `{"landed":true}` where a push of that
   sending, or a push that named no sending, landed that commit, as it was
-  sent or made again on a newer tip; `{"withdrawn":true,"onRef":true}`
+  sent or made again on a newer tip, and where a push of that sending
+  landed any commit at all (ninety-ninth round: a sending whose last
+  commit was a twin another writer had landed first was answered
+  `onRef`, though it had landed the commits below it); `{"withdrawn":true,"onRef":true}`
   where the commit is on the ref only from other sendings (a writer of the
   same identity that made the same commit: the client takes it as the
   ref's, not its own; ninety-sixth round); or, where the commit is not on

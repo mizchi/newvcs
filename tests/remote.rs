@@ -14627,6 +14627,102 @@ fn a_twin_commit_whose_push_was_refused_unread_is_not_its_own_to_take_back() {
   assert_eq!(got, "Z\nX2\n", "the other writer's change is off the ref: {said}");
 }
 
+/// Ninety-ninth round: the twin commit at the start of a push. Another writer of the same identity
+/// made the same commit object and landed it; this workspace pushed it with a commit of its own on
+/// top, and the server landed only that one. Its log said it had sent both, and a reset of both
+/// and a push took the other writer's file off the ref. Heard, and sent again after an answer that
+/// never came, which was answered as if it had landed both.
+#[test]
+fn a_twin_commit_at_the_start_of_a_push_is_not_its_own_to_take_back() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let same = "GIT_AUTHOR_NAME=dev GIT_COMMITTER_NAME=dev GIT_AUTHOR_DATE='1700000000 +0000' GIT_COMMITTER_DATE='1700000000 +0000'";
+  for (n, pushed) in
+    ["$NV push . >/dev/null 2>&1", "(NV_DIE_AT=push-unheard $NV push . >/dev/null 2>&1; true) && $NV push . >/dev/null 2>&1"]
+      .into_iter()
+      .enumerate()
+  {
+    let (_root, run) = two_writers(&format!("twin-chain-{n}"));
+    run("w1", &format!("echo Z > z.txt && $NV git add z.txt && {same} $NV git commit -qm wip"));
+    let (code, more) = run("w2", &format!("echo Z > z.txt && $NV git add z.txt && {same} $NV git commit -qm wip && $NV push . >/dev/null"));
+    assert_eq!(code, 0, "{more}");
+    let (_, said) = run(
+      "w1",
+      &format!(
+        "echo X2 > x2.txt && $NV commit . X2 >/dev/null && {pushed}; $NV git reset -q --hard HEAD~2 && echo X3 > x3.txt && $NV commit . X3 >/dev/null \
+         && ($NV push . 2>&1; true) && $NV sync . 2>&1; $NV push . 2>&1"
+      ),
+    );
+    let (_, got) = run("w2", "$NV sync . >/dev/null; cat z.txt x3.txt");
+    assert_eq!(got, "Z\nX3\n", "{n}: the other writer's change is off the ref: {said}");
+  }
+}
+
+/// Ninety-ninth round: the twin commit across refs. This workspace pushed the commit object to a
+/// ref of its own (or to main), the other writer landed it on `dev`; following `dev`, a reset and
+/// a push took it back off `dev` as this workspace's, which on `dev` it never was.
+#[test]
+fn a_twin_commit_this_workspace_landed_on_another_ref_is_not_its_own_to_take_back() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let same = "GIT_AUTHOR_NAME=dev GIT_COMMITTER_NAME=dev GIT_AUTHOR_DATE='1700000000 +0000' GIT_COMMITTER_DATE='1700000000 +0000'";
+  for own in ["nr", "main"] {
+    let (_root, run) = two_writers(&format!("twin-xref-{own}"));
+    let url = "$(sed -n 's/^remote //p' .nv/workspace)";
+    let (code, said) =
+      run("w1", &format!("$NV remote . {url} {own} >/dev/null && echo Z > z.txt && $NV git add z.txt && {same} $NV git commit -qm wip"));
+    assert_eq!(code, 0, "{said}");
+    let (code, said) =
+      run("w2", &format!("$NV remote . {url} dev >/dev/null && echo Z > z.txt && $NV git add z.txt && {same} $NV git commit -qm wip"));
+    assert_eq!(code, 0, "{said}");
+    let (code, said) = run("w1", "$NV push .");
+    assert_eq!(code, 0, "{said}");
+    let (code, said) = run("w2", "$NV push .");
+    assert_eq!(code, 0, "{said}");
+    let (_, said) = run(
+      "w1",
+      &format!(
+        "$NV remote . {url} dev >/dev/null && $NV sync . >/dev/null 2>&1; $NV git reset -q --hard HEAD~1 && echo X2 > x2.txt && $NV commit . X2 >/dev/null \
+         && ($NV push . 2>&1; true) && $NV sync . 2>&1; $NV push . 2>&1"
+      ),
+    );
+    let (_, got) = run("w2", "$NV sync . >/dev/null; cat z.txt x2.txt");
+    assert_eq!(got, "Z\nX2\n", "{own}: the other writer's change is off `dev`: {said}");
+  }
+}
+
+/// Ninety-ninth round: two commits whose sending never left (killed once noted), landed by a
+/// checkout of the store. Asked after, the sending was withdrawn, and only its last commit was
+/// noted as another's: a reset of both and a push took the first off the ref.
+#[test]
+fn every_commit_of_a_sending_that_never_landed_is_not_its_own_to_take_back() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("sibling-two");
+  let url = "$(sed -n 's/^remote //p' w1/.nv/workspace)";
+  let (code, said) = run(
+    ".",
+    &format!(
+      "echo Z > w1/z.txt && $NV commit w1 A1 >/dev/null && echo W > w1/w.txt && $NV commit w1 A2 >/dev/null \
+       && (NV_DIE_AT=push-noted $NV push w1 >/dev/null 2>&1; true) \
+       && $NV checkout w1/.nv/store $(sed -n 's/^head //p' w1/.nv/workspace) sib >/dev/null && $NV remote sib {url} main >/dev/null && $NV push sib >/dev/null"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  let (_, said) = run(
+    "w1",
+    "$NV sync . >/dev/null 2>&1; $NV git reset -q --hard HEAD~2 && echo A3 > x.txt && $NV commit . A3 >/dev/null && ($NV push . 2>&1; true) && $NV sync . 2>&1; $NV push . 2>&1",
+  );
+  let (_, got) = run("sib", "$NV sync . >/dev/null; cat z.txt w.txt x.txt");
+  assert_eq!(got, "Z\nW\nA3\n", "what the checkout landed is off the ref: {said}");
+}
+
 /// Ninety-eighth round: a commit of this workspace's, landed by a checkout of its store while its
 /// own sending never left (killed once noted), and then made again here. It is the checkout's on
 /// the ref, and the sync keeps it there; the push was refused saying this workspace had pushed it

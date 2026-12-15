@@ -806,13 +806,21 @@ impl Workspace {
   /// Nor one the server said another writer landed, the same commit object made there too, where
   /// this workspace's own sending of it did not land (ninety-sixth round).
   pub fn pushed_from_here(&self) -> std::collections::HashSet<String> {
+    self.sent_from_here(true)
+  }
+
+  /// The commits this workspace sent in a push, or that landed for it under ids of the server's
+  /// making, since it was forked: with `heard`, not those the server said since were another
+  /// sending's (on whichever ref: the log does not say). What is its own on a ref is the server's
+  /// to say, of these, by the names of its sendings (`own_sendings`).
+  pub fn sent_from_here(&self, heard: bool) -> std::collections::HashSet<String> {
     let operations = self.operations();
     let since = operations.iter().rposition(|(_, what, _)| what == "fork").map_or(0, |at| at + 1);
     // Where the server said so, after the workspace sent it (ninety-seventh round: the sending was
     // noted as pushed before it went, and still counted once the other writer's landing was known).
     let mut theirs: std::collections::HashMap<&String, usize> = std::collections::HashMap::new();
     for (at, (_, what, id)) in operations.iter().enumerate().skip(since) {
-      if what == "theirs" || what == "unsent" {
+      if heard && (what == "theirs" || what == "unsent") {
         theirs.insert(id, at);
       }
     }
@@ -1271,13 +1279,73 @@ fn place_one(files_dir: &Path, root: &Path, job: &Job) -> Result<(u64, u128, u12
       return Err(fail("write", &dest, e));
     }
   }
-  // The file is in place: a change the file system dates after this is not nv's.
-  let at = now_nanos();
-  let meta = match put_as {
-    Some(meta) => meta,
-    None => std::fs::symlink_metadata(&dest).map_err(|e| fail("look at", &dest, e))?,
+  crate::limits::pause_at("place-placed");
+  // The file is in place: a change the file system dates after this is not nv's. Dated by the
+  // file system's clock, as it dated the file just now, not by nv's: the kernel dates a change by
+  // a clock that may stand a tick behind, and an edit made just after nv looked at its own clock
+  // was dated before it and taken for nv's (ninety-ninth round: its size kept and its time put
+  // back, a sync then wrote over it). Swapped in, the file was looked at before it was.
+  //
+  // And only where it is what was written, read back between two looks that agree: an edit made
+  // once the file was in place and before it was looked at, its size kept and its time put back,
+  // is dated before the look and would be taken for what nv wrote (ninety-ninth round: a sync
+  // held at its rename, and the writer's edit was written over by the next). What is not, or
+  // cannot be told, is vouched for by nothing: the next look reads it.
+  let now = now_nanos();
+  let (meta, at) = match put_as {
+    // Swapped in, what is at the path is the file written only where it is the same file, and
+    // read only as that: never through a link put there since.
+    Some(meta) => {
+      use std::os::unix::fs::MetadataExt;
+      let there = std::fs::symlink_metadata(&dest).ok().filter(|there| there.ino() == meta.ino() && there.dev() == meta.dev());
+      let at = match there {
+        Some(there) if job.entry.mode == MODE_LINK || still_as_written(&dest, job, &there) => u128::from(ctime_of(&there)).min(now),
+        _ => DOUBTED,
+      };
+      (meta, at)
+    }
+    None => {
+      let meta = std::fs::symlink_metadata(&dest).map_err(|e| fail("look at", &dest, e))?;
+      let at =
+        if job.entry.mode == MODE_LINK || still_as_written(&dest, job, &meta) { u128::from(ctime_of(&meta)).min(now) } else { DOUBTED };
+      (meta, at)
+    }
   };
   Ok((meta.len(), mtime_of(&meta), at))
+}
+
+/// The moment a file is said to have been written by, where nv cannot tell that it was: before
+/// any change the file system dates, so that the next look reads it. Not 0, which `Placed` takes
+/// for a file placed with no moment of its own.
+const DOUBTED: u128 = 1;
+
+/// Whether the file just put at `dest` holds what `job` wrote there, and is as it was when it was
+/// looked at (`seen`): read back, and looked at again.
+fn still_as_written(dest: &Path, job: &Job, seen: &std::fs::Metadata) -> bool {
+  use std::io::Read;
+  use std::os::unix::fs::MetadataExt;
+  use std::os::unix::fs::OpenOptionsExt;
+  if !seen.is_file() {
+    return false;
+  }
+  let Ok(mut file) = std::fs::File::options().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(dest) else { return false };
+  if !file.metadata().is_ok_and(|opened| opened.ino() == seen.ino() && opened.dev() == seen.dev()) {
+    return false;
+  }
+  let mut read = Vec::with_capacity(seen.len() as usize);
+  if file.read_to_end(&mut read).is_err() {
+    return false;
+  }
+  let written = match (&job.ready, &job.bytes) {
+    (Some((_, bytes)), _) => read == **bytes,
+    (None, Some(bytes)) => read == **bytes,
+    (None, None) => object_id(Kind::Blob, &read) == job.entry.id,
+  };
+  let again = std::fs::symlink_metadata(dest);
+  written
+    && again.is_ok_and(|again| {
+      again.ino() == seen.ino() && again.len() == seen.len() && mtime_of(&again) == mtime_of(seen) && ctime_of(&again) == ctime_of(seen)
+    })
 }
 
 thread_local! {
@@ -1974,6 +2042,17 @@ fn vouch(entry: Entry, size: u64, mtime: u128, at: u128, now: u128) -> Indexed {
   Indexed { entry, size, mtime: if racy(mtime, now, coarse(mtime)) { 0 } else { mtime }, ctime: NOT_AFTER | at as u64 }
 }
 
+/// The time by the file system's own clock, which dates every change to the files beside `dir`:
+/// the change time of a file written there just now, less a nanosecond, so that a change dated
+/// the same is not taken for one made before. A change made after this is dated after it.
+fn fs_clock(dir: &Path) -> Result<u128> {
+  let probe = dir.join(format!("clock-{}", std::process::id()));
+  let written = std::fs::write(&probe, b"").and_then(|()| std::fs::symlink_metadata(&probe));
+  let _ = std::fs::remove_file(&probe);
+  let meta = written.map_err(|e| format!("cannot write {}: {e}", probe.display()))?;
+  Ok(u128::from(ctime_of(&meta)).saturating_sub(1).min(now_nanos()))
+}
+
 /// The files one command wrote, and what the index should hold for each.
 /// Whether a file's time can be trusted is judged when the command is done
 /// writing, not as each file lands: judged at once, every file is younger
@@ -2272,16 +2351,12 @@ const BATCH_BYTES: usize = 64 << 20;
 
 /// Write a batch of files on every core. The files are independent, and what
 /// each costs is system calls, which is where the time of a checkout goes.
-fn place_all(files_dir: &Path, root: &Path, jobs: &[Job]) -> Result<Vec<(u64, u128)>> {
+fn place_all(files_dir: &Path, root: &Path, jobs: &[Job]) -> Result<Vec<(u64, u128, u128)>> {
   let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(jobs.len().div_ceil(64)).max(1);
   let chunk = jobs.len().div_ceil(threads).max(1);
-  let placed: Vec<Result<Vec<(u64, u128)>>> = std::thread::scope(|scope| {
-    let handles: Vec<_> = jobs
-      .chunks(chunk)
-      .map(|part| {
-        scope.spawn(move || part.iter().map(|job| place_one(files_dir, root, job).map(|(size, mtime, _)| (size, mtime))).collect())
-      })
-      .collect();
+  let placed: Vec<Result<Vec<(u64, u128, u128)>>> = std::thread::scope(|scope| {
+    let handles: Vec<_> =
+      jobs.chunks(chunk).map(|part| scope.spawn(move || part.iter().map(|job| place_one(files_dir, root, job)).collect())).collect();
     handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("a checkout thread panicked".to_string()))).collect()
   });
   let mut out = Vec::with_capacity(jobs.len());
@@ -2730,7 +2805,7 @@ fn whole_tree(store: &mut Store, root: Id) -> Result<(PathBuf, PathBuf, usize)> 
     let mut jobs: Vec<Job> = Vec::new();
     let mut held = 0usize;
     let mut flush = |jobs: &mut Vec<Job>| -> Result<()> {
-      for (job, (size, mtime)) in jobs.iter().zip(place_all(&files_dir, &tree_tmp, jobs)?) {
+      for (job, (size, mtime, _)) in jobs.iter().zip(place_all(&files_dir, &tree_tmp, jobs)?) {
         index.push((job.path.clone(), job.entry, size, mtime));
       }
       jobs.clear();
@@ -3013,17 +3088,23 @@ pub fn checkout(store: &mut Store, commit: Id, target: &Path, prefixes: Vec<Vec<
       std::fs::create_dir_all(&noted).map_err(|e| fail("create", &noted, e))?;
       held = Some(lock(&making)?);
       std::fs::write(noted.join(CHECKING_OUT), hex(&commit)).map_err(|e| fail("write", &noted.join(CHECKING_OUT), e))?;
+      // What the file system's clock says before anyone can see the files: a change it dates
+      // later is somebody else's (ninety-ninth round: dated by nv's clock once the tree was in
+      // place, an edit made in between, its size kept and its time put back, was vouched for,
+      // and a sync wrote over it).
+      let at = fs_clock(&noted)?;
       let _ = std::fs::remove_dir(target);
-      std::fs::rename(&making, target).map_err(|e| fail("put the files at", target, e)).map(|()| entries)
+      std::fs::rename(&making, target).map_err(|e| fail("put the files at", target, e)).map(|()| (entries, at))
     });
     clear(&beside);
-    let entries = placed?;
+    let (entries, at) = placed?;
     crate::limits::die_at("checkout-placed");
+    crate::limits::pause_at("checkout-placed");
     // The clone keeps each file's time, so the tree's index describes the
     // workspace too. Only the times of files written a moment ago are not
     // taken on trust, and those there are only in a tree just built.
     let now = now_nanos();
-    Index::create(&target.join(META), entries.into_iter().map(|(path, i)| (path, vouch(i.entry, i.size, i.mtime, now, now))).collect())?;
+    Index::create(&target.join(META), entries.into_iter().map(|(path, i)| (path, vouch(i.entry, i.size, i.mtime, at, now))).collect())?;
     note_here(target)?;
     let store_dir = std::fs::canonicalize(&store.dir).map_err(|e| e.to_string())?;
     note_standing(&store_dir, target)?;
@@ -3121,16 +3202,16 @@ pub fn checkout(store: &mut Store, commit: Id, target: &Path, prefixes: Vec<Vec<
   }
 
   let mut done = CheckedOut::default();
-  let mut index: Vec<(Vec<u8>, Entry, u64, u128)> = Vec::with_capacity(found.len());
+  let mut index: Vec<(Vec<u8>, Entry, u64, u128, u128)> = Vec::with_capacity(found.len());
   let mut jobs: Vec<Job> = Vec::new();
   let mut waiting = 0usize;
   let mut flush = |jobs: &mut Vec<Job>, done: &mut CheckedOut| -> Result<()> {
-    for (job, (size, mtime)) in jobs.iter().zip(place_all(&files_dir, target, jobs)?) {
+    for (job, (size, mtime, at)) in jobs.iter().zip(place_all(&files_dir, target, jobs)?) {
       if job.entry.mode != MODE_GITLINK {
         done.files += 1;
         done.bytes += if job.entry.mode == MODE_LINK { 0 } else { size };
       }
-      index.push((job.path.clone(), job.entry, size, mtime));
+      index.push((job.path.clone(), job.entry, size, mtime, at));
     }
     jobs.clear();
     Ok(())
@@ -3182,7 +3263,8 @@ pub fn checkout(store: &mut Store, commit: Id, target: &Path, prefixes: Vec<Vec<
   // fresh to trust is judged now, with the last file written, not as each one was: only the
   // files of the last moments are.
   let now = now_nanos();
-  let written = index.into_iter().map(|(path, entry, size, mtime)| (path, vouch(entry, size, mtime, now, now)));
+  // Each by when the file system dated it in place, as `place_one` says.
+  let written = index.into_iter().map(|(path, entry, size, mtime, at)| (path, vouch(entry, size, mtime, at, now)));
   Index::create(&target.join(META), kept.into_iter().chain(written).collect())?;
   note_here(target)?;
   crate::limits::die_at("checkout-indexed");
@@ -5090,6 +5172,52 @@ pub fn unheard_sent(ws: &Workspace) -> Option<(usize, Id, Option<u64>)> {
 pub fn unheard_history(ws: &Workspace) -> usize {
   let text = std::fs::read_to_string(unheard(ws)).ok();
   text.and_then(|text| text.split_whitespace().nth(4).and_then(|n| n.parse().ok())).unwrap_or(0)
+}
+
+/// Where the names of this workspace's sendings are kept, a line for each: when, the name, the ref
+/// and the server it went to.
+fn sendings_path(ws: &Workspace) -> PathBuf {
+  ws.root.join(META).join("sendings")
+}
+
+/// Keep the name a push gives its sending, before it is sent and before anything names it: what
+/// the workspace asks the server about to know which commits on a ref it landed there, its own to
+/// take back (ninety-ninth round: taken from its log, which says neither which ref nor which of a
+/// sending's commits another writer had landed already, another writer's commit was taken back).
+/// Appended at the end only, as the log is: a fork may have it as the same file.
+pub fn note_sending(ws: &Workspace, url: &str, name: &str, sending: &str) -> Result<()> {
+  use std::io::{Read, Seek};
+  let path = sendings_path(ws);
+  still_held(&path)?;
+  let mut file = std::fs::File::options().read(true).append(true).create(true).open(path).map_err(|e| e.to_string())?;
+  let mut record = format!("{} {sending} {name} {url}\n", now_nanos() / 1_000_000);
+  let mut last = [0u8; 1];
+  if file.seek(std::io::SeekFrom::End(-1)).is_ok() && file.read_exact(&mut last).is_ok() && last[0] != b'\n' {
+    record.insert(0, '\n');
+  }
+  crate::append_whole(&mut file, record.as_bytes()).map_err(|e| e.to_string())?;
+  crate::sync_file(&file).map_err(|e| e.to_string())
+}
+
+/// The names of the sendings this workspace made to `name` at `url` since it was forked, and the
+/// one a push not heard back from named, whatever became of its line.
+pub fn own_sendings(ws: &Workspace, url: &str, name: &str) -> Vec<String> {
+  let forked = ws.operations().iter().rev().find(|(_, what, _)| what == "fork").map(|(at, _, _)| *at);
+  let text = std::fs::read_to_string(sendings_path(ws)).unwrap_or_default();
+  let mut found: Vec<String> = Vec::new();
+  for line in text.lines() {
+    let mut f = line.splitn(4, ' ');
+    let (Some(at), Some(sending), Some(to), Some(at_url)) = (f.next(), f.next(), f.next(), f.next()) else { continue };
+    let Ok(at) = at.parse::<u128>() else { continue };
+    let named = sending.len() == 32 && sending.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
+    if named && to == name && at_url == url && forked.is_none_or(|forked| at > forked) && !found.iter().any(|s| s == sending) {
+      found.push(sending.to_string());
+    }
+  }
+  if let Some(sending) = unheard_sending(ws).filter(|s| !found.contains(s)) {
+    found.push(sending);
+  }
+  found
 }
 
 /// The name the push not heard back from gave its sending, 32 hex digits: what withdraws that

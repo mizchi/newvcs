@@ -32,6 +32,8 @@
 //                                     a push not heard back from, by one of its commits and the sending
 //                                     the push named; withdrawn, no commit of that sending ever lands;
 //                                     `onRef: true` with it where the commit is on the ref by another's push
+//   POST /<owner>/<repo>/own/<ref>            body: names of sendings (32 hex) and commit ids (64 hex), one to a line
+//                                     -> { own: the ids the ref has that one of those sendings landed on it }
 //   GET  /<owner>/<repo>/refs/<ref>           -> { tip, seq } | 404
 //   GET  /<owner>/<repo>/log/<ref>?after=N    -> ids of the commits since
 //   GET  /<owner>/<repo>/divergent/<ref>      -> pushes kept aside
@@ -47,7 +49,7 @@
 //   DELETE /<owner>/<repo>/keys/<label>                  -> 204 | 404             (NV_ADMIN only)
 //   GET    /<owner>/<repo>/keys/all                      -> [{ label, may, hash, made }] (NV_ADMIN only)
 //
-// Reading is `since`, `locate`, `refs`, `log`, `divergent`, `commits`, `fetch`, `storage` and a
+// Reading is `since`, `locate`, `own`, `refs`, `log`, `divergent`, `commits`, `fetch`, `storage` and a
 // GET of `objects`; writing is `push`, `adopt` and a PUT of `objects`. `adopt?from=` takes
 // contents over from another repository: the key has to read that one too.
 //
@@ -150,6 +152,7 @@ const PARAMETERS: Record<string, readonly string[]> = {
   "POST push": ["after", "commits", "stated", "z", "inline", "under", "sending"],
   "POST withdraw": ["sent", "sending"],
   "POST locate": [],
+  "POST own": [],
   "POST adopt": ["from"],
   "POST fetch": ["z"],
   "POST keys": ["may", "hash"],
@@ -1473,6 +1476,21 @@ export default {
         // Refused for the ref's rule, it says so, as a push's refusal does: it is not the key's.
         if ("error" in answer) return json(answer.rule ? { error: answer.error, rule: answer.rule } : { error: answer.error }, answer.status);
         return json(answer);
+      }
+      // Which of the commits on a ref the sendings named landed there, by the names a workspace
+      // gave its own sendings: what it may take back off the ref as its own (ninety-ninth round).
+      // A read: knowing the name of a sending is what it takes to be told about it.
+      if (what === "own") {
+        if (request.method !== "POST") return json({ error: "method not allowed" }, 405);
+        if (!refOk(arg)) return json({ error: "that is not a name for a ref" }, 400);
+        const lines = [...new Set(new TextDecoder().decode(await idList(65)).split("\n").filter(Boolean))];
+        if (lines.length > IDS_MAX) throw tooMany();
+        const sendings = lines.filter((line) => /^[0-9a-f]{32}$/.test(line));
+        const ids = lines.filter((line) => /^[0-9a-f]{64}$/.test(line));
+        if (sendings.length + ids.length !== lines.length) {
+          return json({ error: "one to a line: the name of a sending (32 lowercase hex digits) or a commit's id (64)" }, 400);
+        }
+        return json({ own: await repo.own(arg, sendings.map(unhex), ids.map(unhex)) });
       }
       if (what === "scope") {
         if (!refOk(arg)) return json({ error: "that is not a name for a ref" }, 400);
