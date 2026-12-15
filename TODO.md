@@ -9,6 +9,17 @@
   the `nv-kept-…` branch the finished restore gives it is not made
   (`a_restore_pushed_that_cannot_write_a_file_still_keeps_the_commit_it_sets_aside`, the reviewer's
   `p1-pushed-cut-by-dir.sh`). Open, a loss beside Git.
+- Many writers, a twin commit not sent (or not arrived) from here taken for this workspace's own
+  (class 1, the many-writers reviewer's `twinnever.sh sync|push`, `twinrule.sh reset sync
+  rule|readkey`, `twinwd.sh sync|push`). X and Y make one commit object; Y lands it. X never
+  pushed it, or its push was refused before it was read (a rule, a key that may only read), or
+  its sending was withdrawn plain: X's "commit"/"pushed" lines still count it as X's
+  (`pushed_from_here`), a reset and a push take it back off the ref, and Y's file is gone. And the
+  server answers a push it already has (`again`) without recording who sent it, and X is told
+  "pushed 1 commit" (class 2 as well). Open.
+- A sibling on the same store lands A's commit while A's own sending never arrived; A resets past
+  it and pushes: refused saying `nv sync` takes the ref's back, and the sync writes A's commit
+  back unsaid (class 2, `sibtheirs.sh`).
 - First-class conflicts (`docs/conflicts.md`): the versions a file left with both was merged from
   are kept in the store and noted. A sync over a conflict nobody touched, merging again from
   them, and a restore that finds them again, are not built yet.
