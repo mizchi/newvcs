@@ -20,6 +20,19 @@
 - A sibling on the same store lands A's commit while A's own sending never arrived; A resets past
   it and pushes: refused saying `nv sync` takes the ref's back, and the sync writes A's commit
   back unsaid (class 2, `sibtheirs.sh`).
+- Server, withdrawals (the server reviewer's `repro-90.py`, `p98/w4.py`, `p98/w8.py`): a commit the
+  server made (rebased, or a `merge=union` merge) or a promotion brought answers `landed` to any
+  sending's withdrawal, one that sent nothing included, where it should answer `onRef`; and the
+  real sender of a commit rebased then promoted is told `withdrawn`. Class 2, no loss seen. Also
+  `repro-93.py`: a sending asked with a `sent` not its own is withdrawn though it landed (only a
+  client that lies reaches it).
+- Server cost: a push's time grows with how many commits it carries (284 ms for 1, 1,303 ms for
+  4,000, a loaded harness), against "never with how many commits the push has"; a read of another
+  repository waited up to 1.34 s meanwhile (`repro-91.py`). Bounded by the 4,096-commit limit.
+- Server: two sendings of one identical commit share one kept-aside entry; withdrawing one removes
+  it for both (`repro-92.py`). `withdrawn_sendings` never shrinks, and a withdrawal on a ref that
+  does not exist answers 200, so any write key adds a row a request. `sent_by` grows one row
+  (about 66 B) per landed commit of a sending; refused chains add none.
 - First-class conflicts (`docs/conflicts.md`): the versions a file left with both was merged from
   are kept in the store and noted. A sync over a conflict nobody touched, merging again from
   them, and a restore that finds them again, are not built yet.
