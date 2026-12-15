@@ -8992,3 +8992,21 @@ requests to about 450 repositories.
   it did not (`a_commit_a_checkout_of_the_store_landed_is_not_said_to_be_pushed_from_here`).
 - The server's answers to withdrawals, its cost with many commits in one push, and seven
   wrong states after kills in snapshots and `nv git`: open (TODO.md). None lost work.
+
+## The ninety-ninth round
+
+Four reviewers on ff76fae, in the safe range. Beside Git: about 400 runs and 92 kills in the
+windows of restores, syncs and pushes. Many writers: about 160 runs of its own, 95 kills and 40
+faults of a proxy, and every earlier repro. The server: about 16,000 requests to 600 repositories.
+
+- **Beside Git**, a directory made a link to a copy of it while a restore placed its files: the
+  restore made way, keeping the link, and wrote only the files of the directory it had to change.
+  The rest were not on disk, it said it had restored, and the next commit published their removal,
+  another writer's file among them. A directory made where a link stood is now given all the state
+  has under it (`a_directory_a_restore_makes_where_a_link_stood_holds_all_the_state_has_there`).
+- **Many writers and the server**, a commit counted as this workspace's on the ref where it was
+  not: the log of what was pushed names no ref, a withdrawal notes only a sending's last commit,
+  and the server's `theirs` is decided by a push's last commit, so a twin or a checkout's commit at
+  the start of a chain, or landed on another ref, was taken back with another writer's file. Open
+  (TODO.md).
+

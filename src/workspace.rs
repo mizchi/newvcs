@@ -7651,6 +7651,9 @@ fn restore_noted_as(
   // What goes, goes first: after that no directory is taken away under the files written.
   let mut ways = Ways::default();
   let written: Vec<Vec<u8>> = changes.iter().map(|(path, _)| path.clone()).collect();
+  let changing_paths: std::collections::HashSet<Vec<u8>> = written.iter().cloned().collect();
+  // Files of the state written where a directory was made in place of a link (`made_way`).
+  let mut filled: Vec<Vec<u8>> = Vec::new();
   // Each file is looked at once more just before it is written over or removed: one saved since the
   // files were recorded is kept, on top of what was kept, before it goes (twenty-third round: an
   // edit made while a restore ran was written over, and was in no state).
@@ -7937,6 +7940,17 @@ fn restore_noted_as(
         }
       }
     }
+    // A link set aside where one of the path's directories is: the directory made in its place
+    // holds only what was written so far (ninety-ninth round: the other files of the directory
+    // were not on disk, the restore said it had restored, and the next commit removed them).
+    let made_way: Vec<Vec<u8>> = displaced
+      .iter()
+      .filter(|(at, aside)| {
+        at.as_path() != ws.root.join(to_path(&path)) && std::fs::symlink_metadata(aside).is_ok_and(|meta| meta.is_symlink())
+      })
+      .map(|(at, _)| at.strip_prefix(&ws.root).unwrap_or(at).as_os_str().as_bytes().to_vec())
+      .filter(|rel| !links_kept.contains(rel))
+      .collect();
     // What stood at the path, or where one of its directories is, when the restore put its own in
     // place: one that is not what the last look saw was put there since, and is kept.
     for (at, aside) in displaced {
@@ -7962,6 +7976,32 @@ fn restore_noted_as(
         done.kept = Some(kept);
         if rel == path {
           last_kept = Some(found.id);
+        }
+      }
+    }
+    // So the directory is given all the state has under it that is not written in its turn.
+    for dir in made_way {
+      let Some(root) = to else { break };
+      let mut under: Vec<(Vec<u8>, Entry)> = Vec::new();
+      crate::manifest::walk(store, root, std::slice::from_ref(&dir), &mut |file, entry| {
+        under.push((file.to_vec(), entry));
+        Ok(())
+      })?;
+      for (file, entry) in under {
+        if changing_paths.contains(file.as_slice()) || std::fs::symlink_metadata(ws.root.join(to_path(&file))).is_ok() {
+          continue;
+        }
+        let (result, _) = swapping(|| place_as(store, &ws.root, &file, entry, &mut eols, None, &mut ways));
+        match result {
+          Ok(indexed) => {
+            placed.add(file.clone(), indexed);
+            done.written += 1;
+            filled.push(file);
+          }
+          Err(e) => {
+            unwritten.push(format!("{} ({e})", String::from_utf8_lossy(&file)));
+            left_as_was.push(file);
+          }
         }
       }
     }
@@ -7999,6 +8039,7 @@ fn restore_noted_as(
   // What `nv git` staged of a file written or removed here was staged of a file that is no more
   // (forty-sixth round: a staged removal outlived the restore that put the file back, and the next
   // `git commit -a` removed it). The file as it was is in the state kept.
+  let written: Vec<Vec<u8>> = written.into_iter().chain(filled).collect();
   let_go_of_staging(ws, &written)?;
   if undo.is_some() {
     crate::limits::die_at("undo-written");

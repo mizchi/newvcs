@@ -5217,6 +5217,23 @@ fn a_change_to_the_users_patterns_is_a_reason_to_look_with_no_git_beside() {
   let _ = std::fs::remove_file(&config);
 }
 
+/// Ninety-ninth round: a directory made a link to a copy of it while a restore placed its files.
+/// The restore made way for the directory, keeping the link, and wrote only the files of it that it
+/// had to change: the rest of the directory was not on disk, the restore said it had restored, and
+/// the next commit published their removal. A directory it makes where a link stood holds all the
+/// state has under it.
+#[test]
+fn a_directory_a_restore_makes_where_a_link_stood_holds_all_the_state_has_there() {
+  let dir = workspace("restore-link-made-way");
+  ok(&dir, "mkdir k && echo p0 > k/p && echo q0 > k/q && echo big0 > k/big && $NV snapshot . >/dev/null && $NV mark . m0 >/dev/null");
+  ok(&dir, "echo PL > k/p && $NV snapshot . >/dev/null");
+  let (_, said) = code_of(
+    &dir,
+    "(NV_NO_WATCH=1 NV_PAUSE_AT=restore-placing $NV restore . m0 > ../made-way.out 2>&1) & sleep 0.6; rm -rf ../outside ../d-away; cp -a k ../outside && mv k ../d-away && ln -s \"$PWD/../outside\" k; wait; cat ../made-way.out; stat -c %F k; cat k/p k/q k/big",
+  );
+  assert!(said.contains("directory\np0\nq0\nbig0\n"), "the directory made where the link stood is not the state's: {said}");
+}
+
 /// Sixty-first round: a save renamed over the path while a restore wrote there was swapped out,
 /// under `.nv/writing`, and the restore stopped before it kept it (killed; out of space, or of
 /// time, is the same). The next command cleared what the stopped one left, the save with it, and
