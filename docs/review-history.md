@@ -8883,6 +8883,48 @@ ran in that window was run again.
 Work was lost beside Git and among many writers, and the ninety-fifth round is not counted as
 clean.
 
+## The ninety-seventh round
+
+Four reviewers on eab31ce, in the safe range. Beside Git: 108 combinations of the matrix, about 60
+targeted scripts and 11 seeds of a random tester. Many writers: 51 seeds of a random tester with a
+model of the ref, 35,446 commands and 492 kills. Snapshots: about 210,000 commands and 2,228
+kills. The server: about 6,000 requests to about 400 repositories.
+
+- **Beside Git**, a file made while a sync placed its files, where the ref changed the same file
+  (the reviewer's `k4`): the sync merged the file as saved with the ref's, left the merge with
+  markers on disk, and kept what was saved in no state, so that `restore before-sync` or an edit
+  of the markers lost it. What was saved is now kept as a state of its own before the merge is
+  written, and named (`a_file_made_while_a_sync_writes_and_merged_with_the_ref_s_is_kept_as_it_was_saved`).
+- **Many writers**, against a model of the ref, lost work: the ninety-sixth round's twin commit
+  (two writers of one identity, one commit object in one second, the first's sending never
+  arriving) in the forms its fix did not cover. The first writer's sync or push before it took the
+  commit back found the commit on the ref and took it for its own push landed; or its push after
+  it took it back was cut short once the withdrawal was answered (before the answer was noted,
+  or after, with its next sending noted). Each time the next push took the other writer's change
+  off the ref. Wherever a push not heard back from is found on the ref (a sync, a push, an arrival
+  that finishes one cut short), the server is now asked by the sending's name; a sync asks about
+  one taken back since, as a push did; and a commit the server says is someone else's is not
+  counted as pushed from here, though the workspace noted it as sent before it sent it
+  (`a_twin_commit_found_on_the_ref_is_asked_after_before_it_is_taken_for_one_s_own`). A loop
+  between `nv push` and `nv remote` after a hop to a new ref and a restore, nothing lost; in
+  `TODO.md`.
+- **Snapshots, restores and kills**, two wrong results:
+  - `nv git reset` killed before Git's branch moved, and run again as it was, went back twice:
+    the first was finished, and then the command ran once more. The same reset given again after a
+    kill now only finishes the first
+    (`the_same_reset_run_again_after_it_was_cut_short_goes_back_once`).
+  - A killed `nv adopt` and then `nv commit`: the commit left out files removed since, nothing
+    lost. An adoption cut short is now noted, `nv commit`, `nv status` and every snapshot refuse
+    until `nv adopt` is run again, which finishes it
+    (`an_adoption_cut_short_is_finished_before_anything_is_committed`).
+- **The server, given its address and nothing else**: a withdrawal named by the commit a ref's
+  first commit stands on (brought along at position 0, landed by nobody) was answered
+  `{"landed":true}`; it is now answered as a commit not on the ref (a case in
+  `server/test/worker.test.ts`). Nothing lost or read.
+
+Work was lost beside Git and among many writers, and the ninety-seventh round is not counted as
+clean.
+
 ## The ninety-sixth round
 
 Four reviewers on d2c5927, in the safe range. Beside Git: 180 combinations of the matrix, about

@@ -4800,6 +4800,35 @@ fn a_branch_made_after_a_reset_cut_short_is_made_where_the_reset_went() {
   }
 }
 
+/// Ninety-seventh round, A: the same reset run again after it was cut short before HEAD moved,
+/// as a killed command is, finished the one cut short and then went back as far again: two
+/// commits back where Git, run once, goes one.
+#[test]
+fn the_same_reset_run_again_after_it_was_cut_short_goes_back_once() {
+  for (mode, at) in [("--soft", "reset-noted"), ("--mixed", "reset-noted"), ("--soft", "soft-reset-between")] {
+    let dir = fresh("reset-again-after-cut");
+    ok(
+      &dir,
+      "mkdir w && cd w && $NV git init -q -b main . && for i in 1 2 3; do echo v$i > a; echo $i > f$i; $NV git add -A; $NV git commit -qm c$i; done",
+    );
+    let w = dir.join("w");
+    let killed = sh_with(&w, &format!("NV_DIE_AT={at} $NV git reset -q {mode} HEAD~1"), "");
+    assert!(!killed.status.success(), "{mode} {at}: {}", text(&killed));
+    ok(&w, &format!("$NV git reset -q {mode} HEAD~1"));
+    assert_eq!(ok(&w, "$NV git log --format=%s | tr '\\n' ' '"), "c2 c1", "{mode} {at}");
+    assert_eq!(
+      ok(&w, "$NV git status --porcelain | tr ' ' _"),
+      if mode == "--soft" { "M__a\nA__f3" } else { "_M_a\n??_f3" },
+      "{mode} {at}"
+    );
+    // Another reset is not the one cut short: that one is finished, and this one made after it.
+    let killed = sh_with(&w, &format!("NV_DIE_AT={at} $NV git reset -q {mode} HEAD~1"), "");
+    assert!(!killed.status.success(), "{mode} {at}: {}", text(&killed));
+    ok(&w, &format!("$NV git reset -q {mode} HEAD"));
+    assert_eq!(ok(&w, "$NV git log --format=%s | tr '\\n' ' '"), "c1", "{mode} {at}: a different reset");
+  }
+}
+
 /// Ninety-first round, A: the mixed reset killed once HEAD had moved and before what was staged
 /// was let go of kept the staging on the commit it went to, and a commit of one file made after it
 /// published the file the reset had unstaged, and nothing said so. Finished by the next command

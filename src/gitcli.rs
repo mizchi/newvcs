@@ -938,6 +938,34 @@ impl Repo {
     Ok(())
   }
 
+  /// The `git reset` noted, as its mode (`soft`, `mixed`), the commit it left and the one it goes to.
+  fn noted_reset(&self) -> Option<(String, Option<Id>, Option<Id>)> {
+    let text = std::fs::read_to_string(workspace::resetting(&self.ws)).ok()?;
+    let mut lines = text.splitn(4, '\n');
+    let mode = lines.next()?.to_string();
+    let id = |line: Option<&str>| line.filter(|l| *l != "-").and_then(unhex).and_then(|b| Id::try_from(b).ok());
+    Some((mode, id(lines.next()), id(lines.next())))
+  }
+
+  /// Whether `git reset <args>` is the reset noted and cut short before HEAD moved: the same mode,
+  /// and from where HEAD still is, to the same commit. Finishing that one is all of it (ninety-
+  /// seventh round: run again, as a killed command is, it finished the one cut short and then
+  /// went back as far again).
+  fn is_noted_reset(&mut self, args: &[&str]) -> bool {
+    let Some((mode, was, target)) = self.noted_reset() else { return false };
+    let asked = args.iter().rev().find(|a| ["--hard", "--soft", "--mixed"].contains(a)).copied().unwrap_or("--mixed");
+    if asked.trim_start_matches("--") != mode || self.ws.head != was || args.contains(&"--") {
+      return false;
+    }
+    let given = positional("reset", args);
+    let to = match given.as_slice() {
+      [] => self.ws.head,
+      [spec] => self.resolve(spec).ok(),
+      _ => return false,
+    };
+    to.is_some() && to == target
+  }
+
   /// Make the `git reset` noted, from where it was cut short or from its start: whatever of it was
   /// written is written again as it was meant. `false` where none is noted. A note HEAD has moved
   /// on from since (to neither the commit it left nor the one it went to) is given up.
@@ -3024,6 +3052,8 @@ fn answered(args: &[String]) -> i32 {
   let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
   // An undo of a catching-up cut short has left files half written: nothing that writes goes on
   // from them until it is finished (third pass).
+  // The reset given is the one cut short, and finishing that is all of it.
+  let reset_finished = std::cell::Cell::new(false);
   let open = || {
     let mut repo = Repo::open(&at)?;
     let writes = WRITES.contains(&command.as_str());
@@ -3058,6 +3088,7 @@ fn answered(args: &[String]) -> i32 {
       && !rest.iter().any(|a| matches!(*a, "-l" | "--list" | "--contains" | "--merged" | "--no-merged" | "--points-at" | "--show-current"));
     if workspace::resetting(&repo.ws).exists() {
       if writes || names {
+        reset_finished.set(command.as_str() == "reset" && repo.is_noted_reset(&rest));
         repo.finish_reset()?;
         eprintln!("nv: finished the `git reset` that was cut short here");
       } else {
@@ -3128,7 +3159,13 @@ fn answered(args: &[String]) -> i32 {
       "rm" => rm(open()?, &rest),
       "mv" => mv(open()?, &rest),
       "restore" => restore(open()?, &rest),
-      "reset" => reset(open()?, &rest),
+      "reset" => {
+        let repo = open()?;
+        if reset_finished.get() {
+          return Ok(0);
+        }
+        reset(repo, &rest)
+      }
       "commit" => commit(open()?, &rest),
       "status" => status(open()?, &rest),
       "log" => log(open()?, &rest),

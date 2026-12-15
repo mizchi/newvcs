@@ -1357,7 +1357,7 @@ fn push_on(
   let mut known = find_place(store, ws, &url, &name)?;
   // Found on the ref, it landed: known now.
   if unheard.is_some() && known {
-    landed_unheard(store, ws)?;
+    landed_unheard(store, ws, true)?;
   }
   // Where it was found to stand is kept at once, as a sync keeps it: a push the server refuses
   // still learnt it. Not a place below where the workspace last saw the ref (its commits stand on
@@ -1390,24 +1390,7 @@ fn push_on(
   // its way included. Landed, it is sent again below and gets the answer it got (seventy-fourth
   // round: sent again, the commit taken back landed on the ref, and the push said it had been
   // refused with nothing sent).
-  if let Some((_, last)) = workspace::unheard_push(ws)
-    && !line_holds(store, ws.base, ws.pushed, last)?
-    && workspace::unheard_own(ws).map_or(Ok(true), |own| line_holds(store, ws.base, ws.pushed, own).map(|held| !held))?
-    && let Some(sending) = workspace::unheard_sending(ws)
-    && withdrawn(ws, &url, &name, &last, &sending)?
-  {
-    let _ = std::fs::remove_file(workspace::unheard(ws));
-    // Said as it is: a sync that put the commit on a newer tip took nothing back (seventy-fifth
-    // round).
-    let how = if remade_here(store, ws, &last) {
-      "what it sent was put on a newer tip by a sync since"
-    } else {
-      "what it sent was taken back here since"
-    };
-    eprintln!(
-      "nv: the last push from here, not heard back from, did not land, and {how}: it is withdrawn, and never lands; the push goes on with what this workspace has now"
-    );
-  }
+  withdraw_taken_back(store, ws, &url, &name, "the push goes on with what this workspace has now")?;
   // Nor is it put aside for a new sending where there is more to push: sent again first, as it
   // was, it lands or is refused, and only then is anything more sent (seventy-sixth round: the
   // next push named a new sending, the first was never withdrawn, and arriving after the writer
@@ -1813,6 +1796,8 @@ fn push_on(
       return Err(format!("the server refused the push: {answer}{older}"));
     }
   }
+  // Heard landed: the catching up that follows does not ask the server about this sending again.
+  *HEARD_LANDED.lock().unwrap_or_else(|e| e.into_inner()) = Some(sending.clone());
   // Its own commits as they landed: taken with the others', and not counted among them.
   done.landed = answer["commits"].as_array().into_iter().flatten().filter_map(|id| id_of(id).ok()).collect();
   log_landed(ws, &done.landed);
@@ -1985,8 +1970,10 @@ fn ask_again(store: &mut Store, ws: &mut Workspace, url: &str, name: &str, known
       // Landed now where the first never reached the server: said as pushed.
       said_landed(done, &answer, how, count, &sending);
       (ws.pushed, ws.seq) = (None, 0);
+      // Asked all the same: a sending answered as found may have found another writer's push of
+      // the same commit object (ninety-seventh round).
       if find_place(store, ws, url, name)? {
-        landed_unheard(store, ws)?;
+        landed_unheard(store, ws, true)?;
       }
       // Sent to begin the ref, it landed on a beginning another writer made while it was on its
       // way, under ids of the server's making: noted as landed apart, as below, so that the push
@@ -2642,11 +2629,15 @@ pub fn sync(store: &mut Store, ws: &mut Workspace, author: &str) -> Result<Synce
   // Caught up, on a line of the ref's that holds what a push not heard back from sent: it landed,
   // and this sync brought it here (eighty-seventh round: taken back with a reset before the sync,
   // the commit came back as the ref's, and the push stayed not heard back from until another sync).
+  // Asked first, by the sending, as where it is found before the sync: the commit may be another
+  // writer's push of the same commit object (ninety-seventh round).
   if synced.conflicts.is_empty()
     && let Some((_, last)) = workspace::unheard_push(ws)
     && on_line_of(store, ws.pushed, last)?
   {
-    workspace::Standing::found_push_landed(ws)?;
+    if own_sending_landed(ws, &last)? {
+      workspace::Standing::found_push_landed(ws)?;
+    }
     let _ = std::fs::remove_file(workspace::unheard(ws));
   }
   // Caught up: what a push landed apart from the workspace is in it now.
@@ -2679,17 +2670,74 @@ pub const SYNC_CUT_SHORT: &str = "The sync was cut short while it was writing fi
 /// How a sync that failed after it noted its arrival, and before it wrote a file, says so.
 const SYNC_LEFT: &str = "The sync stopped before it wrote a file here";
 
+/// A push not heard back from whose commits this workspace has taken back since (a reset past them,
+/// an amend, a soft reset and a commit made again) is not sent again as it was noted: the server is
+/// asked whether it landed, and where it did not, to see that it never does, a first sending still
+/// on its way included. Landed, the note stays, and the push sends it again and gets the answer it
+/// got (seventy-fourth round). A sync asks too, before it merges: it would otherwise take the
+/// commit, found on the ref, for this workspace's own push landed, where another writer's push of
+/// the same commit object landed it (ninety-seventh round: the sync took back on the ref what the
+/// commit carried, and the other writer's change was lost).
+fn withdraw_taken_back(store: &mut Store, ws: &mut Workspace, url: &str, name: &str, then: &str) -> Result<()> {
+  if let Some((_, last)) = workspace::unheard_push(ws)
+    && !line_holds(store, ws.base, ws.pushed, last)?
+    && workspace::unheard_own(ws).map_or(Ok(true), |own| line_holds(store, ws.base, ws.pushed, own).map(|held| !held))?
+    && let Some(sending) = workspace::unheard_sending(ws)
+    && withdrawn(ws, url, name, &last, &sending)?
+  {
+    let _ = std::fs::remove_file(workspace::unheard(ws));
+    // Said as it is: a sync that put the commit on a newer tip took nothing back (seventy-fifth
+    // round).
+    let how = if remade_here(store, ws, &last) {
+      "what it sent was put on a newer tip by a sync since"
+    } else {
+      "what it sent was taken back here since"
+    };
+    eprintln!("nv: the last push from here, not heard back from, did not land, and {how}: it is withdrawn, and never lands; {then}");
+  }
+  Ok(())
+}
+
+/// The sending this command heard the server answer landed, if any.
+static HEARD_LANDED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Whether a push not heard back from, its commits found on the ref, was landed by this
+/// workspace's own sending: asked of the server by the name the sending was given. Two writers of
+/// one identity can make one commit object (one second, one change), and the other's push may have
+/// landed it while this sending never reached the server: withdrawn, the commit is noted as theirs
+/// (`withdrawn`), and is not taken for this workspace's push (ninety-seventh round: it was, and a
+/// reset past it took the other writer's change off the ref). A push that named no sending, or a
+/// server that does not know the question, is taken as landed, as before.
+fn own_sending_landed(ws: &Workspace, last: &Id) -> Result<bool> {
+  let (Ok((url, name)), Some(sending)) = (remote_of(ws), workspace::unheard_sending(ws)) else { return Ok(true) };
+  // Just heard landed by this command, in the answer to the push itself: nothing to ask.
+  if HEARD_LANDED.lock().unwrap_or_else(|e| e.into_inner()).as_deref() == Some(sending.as_str()) {
+    return Ok(true);
+  }
+  let (url, name) = (url.to_string(), name.to_string());
+  Ok(!withdrawn(ws, &url, &name, last, &sending)?)
+}
+
 /// A push not heard back from whose last commit is where the workspace now knows it stands on the
 /// ref, or below it: it landed. The workspace has pushed, so there is no sync left to undo: going
 /// back past its own push would make its commits again (sixteenth round: a sync that found the
 /// push left `before-sync` to go back to). Where it stands first, then the note: killed between,
-/// the next command asks again.
-fn landed_unheard(store: &mut Store, ws: &mut Workspace) -> Result<()> {
+/// the next command asks again. Found on the ref, the commit may be another writer's all the same
+/// (one identity, one second, one change: one commit object), landed by their push while this
+/// sending never reached the server: where the server was not just heard saying this sending
+/// landed (`asking`), it is asked, by the sending, and a sending withdrawn so leaves the commit
+/// theirs (ninety-seventh round: a sync, or a push, found it and took it for its own, and the
+/// push after a reset past it took the other writer's change off the ref).
+fn landed_unheard(store: &mut Store, ws: &mut Workspace, asking: bool) -> Result<()> {
   let Some((_, last)) = workspace::unheard_push(ws) else { return Ok(()) };
   let mut at = ws.pushed;
   let mut walked = 0;
   while let Some(id) = at.filter(|_| walked < 10_000) {
     if id == last {
+      if asking && !own_sending_landed(ws, &last)? {
+        let _ = std::fs::remove_file(workspace::unheard(ws));
+        return Ok(());
+      }
       // Where the workspace stands, on the disk before the note goes: lost to a machine going down
       // while the note's removal was kept, the push's commits would be unpushed work to amend (a
       // review of mizchi/newvcs#46).
@@ -2744,7 +2792,8 @@ fn sync_on(store: &mut Store, ws: &mut Workspace, author: &str, finished: &mut O
   }
   // Where it stands on the ref, it may find a push not heard back from: landed, and known now.
   if !joining {
-    landed_unheard(store, ws)?;
+    landed_unheard(store, ws, true)?;
+    withdraw_taken_back(store, ws, &url, &name, "the sync goes on with what this workspace has now")?;
   }
   // And what it found of where it stands is kept at once, whatever comes of the rest: a sync
   // stopped at a file that cannot be merged names `restore pushed`, which sets aside what came
@@ -6170,6 +6219,21 @@ fn arrive_from(
             }
             _ => None,
           };
+          // Saved since the look and merged now with what arrives: kept as it was saved, in a state
+          // on what the workspace was before, and said (ninety-seventh round: a file made in a
+          // sync's window was merged into both versions, as saved it was in no state, and
+          // `before-sync` removed it).
+          if saved_since
+            && let (Some((mode, bytes)), Some((text, _, _))) = (&disk, &merged)
+            && text != bytes
+          {
+            let on = done.written_late_kept.or(before);
+            done.written_late_kept = Some(workspace::keep_late(store, ws, author, on, &path, *mode, bytes)?);
+            let said = name(&path);
+            if !done.written_late.contains(&said) {
+              done.written_late.push(said);
+            }
+          }
           // The look at this file done, and nothing written over it yet.
           crate::workspace::placing(&ws.root, "arrive-placing")?;
           // Written over by an exchange, what comes out looked at against what was read: a file
@@ -6732,8 +6796,11 @@ compared
   {
     // What this arrival kept for `before-sync` is from after the push: going back to it keeps the
     // push known as one that may have landed (a review of mizchi/newvcs#46: forgetting it took
-    // away the undo the arrival offered).
-    workspace::Standing::found_push_landed(ws)?;
+    // away the undo the arrival offered). Asked first: another writer's push of the same commit
+    // object is not this one landed (ninety-seventh round).
+    if own_sending_landed(ws, &last)? {
+      workspace::Standing::found_push_landed(ws)?;
+    }
     let _ = std::fs::remove_file(workspace::unheard(ws));
   }
   Ok(done)
@@ -6754,6 +6821,10 @@ fn landed_though_refused(ws: &Workspace, resuming: bool, own_landed: Option<(Id,
     && let Some((own, on_ref, count)) = own_landed
     && (count >= sent || own == last || on_ref == last)
   {
+    if !own_sending_landed(ws, &last)? {
+      let _ = std::fs::remove_file(workspace::unheard(ws));
+      return Ok(());
+    }
     workspace::note_landed_apart(ws, &own).map_err(|why| {
       format!("the push landed: its commits are on the ref. That it landed could not be noted ({why}); the next push or sync asks the ref and takes them in")
     })?;

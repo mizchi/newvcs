@@ -806,13 +806,21 @@ impl Workspace {
     let operations = self.operations();
     let since = operations.iter().rposition(|(_, what, _)| what == "fork").map_or(0, |at| at + 1);
     let kept = operations.iter().rposition(|(_, what, _)| what == "set-aside").map_or(since, |at| (at + 1).max(since));
-    let theirs: std::collections::HashSet<&String> =
-      operations[since..].iter().filter(|(_, what, _)| what == "theirs").map(|(_, _, id)| id).collect();
+    // Where the server said so, after the workspace sent it (ninety-seventh round: the sending was
+    // noted as pushed before it went, and still counted once the other writer's landing was known).
+    let mut theirs: std::collections::HashMap<&String, usize> = std::collections::HashMap::new();
+    for (at, (_, what, id)) in operations.iter().enumerate().skip(since) {
+      if what == "theirs" {
+        theirs.insert(id, at);
+      }
+    }
+    let theirs_after = |at: usize, id: &String| theirs.get(id).is_some_and(|said| *said > at);
     operations[since..]
       .iter()
       .enumerate()
       .filter(|(at, (_, what, id))| {
-        what == "pushed" || what == "landed" || (what == "commit" && since + at >= kept && !theirs.contains(id))
+        ((what == "pushed" || what == "landed") && !theirs_after(since + at, id))
+          || (what == "commit" && since + at >= kept && !theirs.contains_key(id))
       })
       .map(|(_, (_, _, id))| id.clone())
       .collect()
@@ -5116,8 +5124,20 @@ pub fn not_unheard(ws: &Workspace, what: &str) -> Result<()> {
 /// A sync that was killed while writing left files that are half the ref's and half the
 /// workspace's. Recorded as they are, they would be taken for the workspace's own changes.
 pub fn interrupted(ws: &Workspace) -> Result<()> {
+  adopt_finished(ws)?;
   clone_finished(ws)?;
   interrupted_writing(ws)
+}
+
+/// An adoption cut short: nothing is recorded until `nv adopt` again finishes it.
+pub fn adopt_finished(ws: &Workspace) -> Result<()> {
+  if crate::colocated::adopting(&ws.root).exists() {
+    return Err(format!(
+      "a `nv adopt` was cut short here: `nv adopt {}` again finishes it (or `nv adopt {0} --undo` takes nv out), and nothing is recorded until then",
+      ws.root.display()
+    ));
+  }
+  Ok(())
 }
 
 /// A clone cut short before it had the ref's commit: nothing is recorded until a clone or a sync
@@ -5393,6 +5413,7 @@ fn crossed(found: &[Difference]) -> Option<(Vec<u8>, Vec<u8>)> {
 }
 
 fn snapshot_on(store: &mut Store, ws: &mut Workspace, author: &str, look: Look, arriving: bool) -> Result<(Option<Id>, Looked)> {
+  adopt_finished(ws)?;
   forget_modes(&ws.root);
   lost_to_a_crash(store, ws)?;
   given_up_once_git_moved(store, ws)?;

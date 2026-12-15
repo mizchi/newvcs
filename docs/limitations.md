@@ -1337,9 +1337,10 @@
   tip (thirty-first round).
 - A push not heard back from whose commits a sync has since made again
   under new ids (settling a clash, or putting them on a newer tip) is
-  heard back from by `nv push`, which withdraws the sending where it did
-  not land and pushes the commits as the sync made them; `nv sync` finds
-  it only where it landed as it was sent. Until then `restore pushed` is
+  heard back from by the next `nv push`, which withdraws the sending
+  where it did not land and pushes the commits as the sync made them, or
+  the next `nv sync`, which withdraws it so and leaves them for a push
+  (since the ninety-seventh round). Until then `restore pushed` is
   refused, and a sync that stops at a file that cannot be merged says
   that `nv push` comes first (thirty-first and seventy-fifth rounds).
 - While a push is not heard back from, the workspace does not follow
@@ -1644,9 +1645,13 @@
 - Two workspaces of one identity that make the same commit, with the same message in the same
   second on the same parent, make one commit object. The server takes it from whichever push of it
   lands first, and that workspace owns it: another's identical push lands nothing, and is told the
-  commit is on the ref. Where the other's push landed it first, a withdrawal by a workspace whose
-  sending never arrived is answered as one of a commit someone else put there, and the workspace
-  takes it as the ref's (ninety-sixth round). Where the first workspace's own push landed it, and
+  commit is on the ref. Where the other's push landed it first, a workspace whose sending never
+  arrived asks the server, by the name it gave its sending, wherever it finds the commit on the
+  ref (a sync, a push, a sync that finishes one cut short), and is answered that someone else put
+  it there: it takes the commit as the ref's, whether or not it took it back since, and a kill
+  after the question is asked it again (ninety-sixth and ninety-seventh rounds). Only the last
+  commit of the sending is asked after: two such workspaces that made two or more identical
+  commits in a row have the ones below it taken for each one's own. Where the first workspace's own push landed it, and
   that workspace then takes it back (`nv restore pushed` and a push), the commit leaves the ref for
   both, the other's change with it. Two writers that share an identity and a clock are one writer
   to Git, and to nv.

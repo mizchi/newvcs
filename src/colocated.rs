@@ -74,6 +74,15 @@ pub fn shared(root: &Path) -> bool {
   root.join(".git").is_dir()
 }
 
+/// The note `nv adopt` writes before anything else it writes, and takes away once it is done: an
+/// adoption cut short leaves a workspace whose index and files say less than the adoption would
+/// have, and nothing is recorded until `nv adopt` again finishes it (ninety-seventh round: killed
+/// once it had saved nv's index, the next `nv commit` left out the removals not yet committed, and
+/// nothing said the adoption was cut short). Kept in Git's directory, where nv's is made after it.
+pub fn adopting(root: &Path) -> PathBuf {
+  root.join(".git").join("nv-adopting")
+}
+
 fn read_point(root: &Path) -> Option<Point> {
   let text = std::fs::read_to_string(meta(root, "git-synced")).ok()?;
   let mut fields = text.split_whitespace().map(|f| Some(f).filter(|f| *f != "-"));
@@ -5785,7 +5794,8 @@ pub fn adopt(root: &Path) -> Result<String> {
     finish_undo(root)?;
   }
   // An adoption that was cut short is finished here; one that was finished is not done twice.
-  if meta(root, "workspace").exists() && read_point(root).is_some() {
+  let cut_short = adopting(root).exists();
+  if !cut_short && meta(root, "workspace").exists() && read_point(root).is_some() {
     return Err("this directory is an nv workspace already: `nv check .` says how it stands with Git".into());
   }
   // A commit's id here says everything behind it. A clone that holds only the last commits
@@ -5798,6 +5808,9 @@ pub fn adopt(root: &Path) -> Result<String> {
     );
   }
   refuse_others_nv(root)?;
+  if !cut_short {
+    crate::write_durable(&adopting(root), "adopting\n")?;
+  }
   // First of all, Git is told not to see nv's directory: whatever happens next, `git add -A` must not take it.
   let exclude = root.join(".git").join("info").join("exclude");
   let listed = std::fs::read_to_string(&exclude).unwrap_or_default();
@@ -5859,11 +5872,15 @@ pub fn adopt(root: &Path) -> Result<String> {
   // One look at every file, so that the next is as quick as any.
   let (differences, looked) = workspace::status(&ws, Look::Everywhere)?;
   let adopted = format!(
-    "adopted: on {}, {} files, {} that differ from the commit",
+    "adopted: on {}, {} files, {} that differ from the commit{}",
     branch.as_deref().unwrap_or("no branch"),
     looked.stats,
-    differences.len()
+    differences.len(),
+    if cut_short { " (an adoption that was cut short is finished)" } else { "" }
   );
+  std::fs::remove_file(adopting(root))
+    .or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
+    .map_err(|e| format!("{}: {e}", adopting(root).display()))?;
   Ok(match &stands {
     Some(stands) => format!("{adopted}\n{}", standing_said(stands)),
     None => adopted,
@@ -6227,6 +6244,7 @@ fn finish_undo(root: &Path) -> Result<()> {
   if done.exists() {
     std::fs::remove_dir_all(&done).map_err(|e| format!("cannot remove {}: {e}", done.display()))?;
   }
+  let _ = std::fs::remove_file(adopting(root));
   Ok(())
 }
 
@@ -6286,7 +6304,10 @@ pub fn unadopt(root: &Path, drop_held: bool) -> Result<String> {
   // Files a sync or a restore was cut short writing are half one state and half another: the next
   // command of nv's finishes that, or gives it up. Taken out now, nv would leave them to Git as
   // edits of the writer's own (eighty-fifth round).
-  workspace::interrupted(&ws).map_err(|e| format!("{e}\nnv is not taken out while that is so. Nothing was touched."))?;
+  // An adoption cut short is taken out as it is: what it had written is nv's alone.
+  if !adopting(root).exists() {
+    workspace::interrupted(&ws).map_err(|e| format!("{e}\nnv is not taken out while that is so. Nothing was touched."))?;
+  }
   // A workspace made on this store from outside stands on it (eighty-fifth round: `nv checkout
   // .nv/store <state> <dir>`, as the refusal below advises, and the undo took the store from
   // under it). `--drop` does not let go of what is another workspace's.

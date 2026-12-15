@@ -958,6 +958,21 @@ test("a push not heard back from is withdrawn: landed, it says so, and not lande
   const plain = commit(idOf(end), [["y", y1]], "plain");
   assert.equal((await ask(`/o/r/push/main?after=5`, { method: "POST", body: frame(plain, y1) })).status, 200);
   assert.deepEqual(await withdraw(idOf(plain), sending(8)), { status: 200, body: { landed: true } });
+  // A ref started on a commit of another: the parent its first commit brings along was never
+  // landed on it, by any sending (ninety-seventh round: asked by a sending that sent nothing, the
+  // start's parent was answered landed, and a workspace would take it back as its own).
+  const on = async (ref: string, id: Uint8Array, by: string) => {
+    const answer = await ask(`/o/r/withdraw/${ref}?sent=${hex(id)}&sending=${by}`, { method: "POST" });
+    return { status: answer.status, body: await answer.json() };
+  };
+  const z = text("z\n");
+  const n = commit(idOf(plain), [["z", z]], "n");
+  assert.equal((await ask(`/o/r/push/dev?after=0&sending=${sending(9)}`, { method: "POST", body: frame(n, z) })).status, 200);
+  assert.deepEqual(await on("dev", idOf(n), sending(9)), { status: 200, body: { landed: true } });
+  assert.deepEqual(await on("dev", idOf(n), sending(10)), { status: 200, body: { withdrawn: true, onRef: true } });
+  assert.deepEqual(await on("dev", idOf(plain), sending(10)), { status: 200, body: { withdrawn: true } });
+  assert.equal((await ask(`/o/r/push/dev2?after=0&sending=${sending(11)}`, { method: "POST", body: frame(plain) })).status, 200);
+  assert.deepEqual(await on("dev2", idOf(end), sending(12)), { status: 200, body: { withdrawn: true } });
   const now = await tip();
   // Withdrawn while the server merges it by union: not landed either, and not kept aside.
   const stated = {

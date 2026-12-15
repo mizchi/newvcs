@@ -7496,6 +7496,37 @@ fn a_file_renamed_over_the_path_while_a_sync_writes_is_kept() {
   assert!(found, "the save is in no state: {said}\n{log}");
 }
 
+/// Ninety-seventh round: a file made in a sync's window, after the sync noted where the workspace
+/// stood and before it looked at that path, was merged with the ref's new file of the same name
+/// into both versions, and as it was saved it was in no state: `before-sync` removed it.
+#[test]
+fn a_file_made_while_a_sync_writes_and_merged_with_the_ref_s_is_kept_as_it_was_saved() {
+  let Some((root, url)) = shared_file("sync-made-merged") else { return };
+  let (code, said) = script(
+    &root,
+    &format!(
+      "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && cd ../c && echo theirs > a.txt && printf 'Y0\\nY1\\n' > n2.txt && $NV commit . theirs >/dev/null && $NV push . >/dev/null && cd ../d && {{ NV_NO_WATCH=1 NV_PAUSE_AT=arrive-placing $NV sync . > ../sync.out 2>&1 & held=$!; }} && sleep 1 && printf 'X0\\nX1\\n' > n2.txt && {{ wait $held; cat ../sync.out; }}"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  let log = script(&root.join("d"), "$NV log . 2>/dev/null | grep -o '[0-9a-f]\\{12,\\}' | head -8; cat .nv/before-sync 2>/dev/null").1;
+  let found = |log: &str| {
+    log.split(|c: char| !c.is_ascii_hexdigit()).filter(|id| id.len() >= 12).any(|id| {
+      script(
+        &root.join("d"),
+        &format!("$NV checkout .nv/store {id} ../made-{id} >/dev/null 2>&1 && cat ../made-{id}/n2.txt; rm -rf ../made-{id}"),
+      )
+      .1
+      .trim()
+        == "X0\nX1"
+    })
+  };
+  assert!(found(&log) || found(&said), "the file as it was saved is in no state: {said}\n{log}");
+  let (code, undone) =
+    script(&root.join("d"), "$NV restore . before-sync 2>&1; $NV log . 2>/dev/null | grep -o '[0-9a-f]\\{12,\\}' | head -12");
+  assert!(found(&undone) || found(&said), "undone, the file as it was saved is in no state ({code}): {undone}");
+}
+
 /// Sixty-first round: where a sync leaves both versions for a person, it wrote the file with the
 /// markers by a plain rename. A writer that saved as editors do after the sync's look and before
 /// it wrote lost the save: it was on disk no more, in no state, and nothing said so. The same
@@ -14412,6 +14443,44 @@ fn a_commit_another_writer_landed_under_the_same_id_is_not_taken_back_as_one_s_o
   );
   let (_, got) = run("w2", "$NV sync . >/dev/null; cat z.txt x2.txt");
   assert_eq!(got, "Z\nX2\n", "{said}");
+}
+
+/// Ninety-seventh round: the same twin commit, where the workspace whose sending never landed it
+/// learns that otherwise than by its next push being answered in full: a sync or a push before it
+/// took the commit back found the commit on the ref and took it for its own push landed; a push
+/// after it was cut short once the withdrawal was answered, before the answer was noted, or once
+/// it was noted and the next sending was. Each time the other writer's change was taken off the ref.
+#[test]
+fn a_twin_commit_found_on_the_ref_is_asked_after_before_it_is_taken_for_one_s_own() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let same = "GIT_AUTHOR_NAME=dev GIT_COMMITTER_NAME=dev GIT_AUTHOR_DATE='1700000000 +0000' GIT_COMMITTER_DATE='1700000000 +0000'";
+  for (n, (before, cut)) in
+    [("", "withdraw-sent"), ("", "push-noted"), ("$NV sync . >/dev/null 2>&1;", ""), ("$NV push . >/dev/null 2>&1;", "")]
+      .into_iter()
+      .enumerate()
+  {
+    let (_root, run) = two_writers(&format!("twin-asked-{n}"));
+    run(
+      "w1",
+      &format!(
+        "echo Z > z.txt && $NV git add z.txt && {same} $NV git commit -qm wip && (NV_DIE_AT=push-noted $NV push . >/dev/null 2>&1; true)"
+      ),
+    );
+    let (code, more) = run("w2", &format!("echo Z > z.txt && $NV git add z.txt && {same} $NV git commit -qm wip && $NV push . >/dev/null"));
+    assert_eq!(code, 0, "{more}");
+    let cut = if cut.is_empty() { String::new() } else { format!("NV_DIE_AT={cut} ") };
+    let (_, said) = run(
+      "w1",
+      &format!(
+        "{before} $NV git reset -q --hard HEAD~1 && echo X2 > x2.txt && $NV commit . X2 >/dev/null && ({cut}$NV push . 2>&1; true) && $NV sync . 2>&1; $NV push . 2>&1"
+      ),
+    );
+    let (_, got) = run("w2", "$NV sync . >/dev/null; cat z.txt x2.txt");
+    assert_eq!(got, "Z\nX2\n", "{n} ({before} {cut}): the other writer's change is off the ref: {said}");
+  }
 }
 
 /// Seventy-ninth round: the writer committed a change to L and the ref changed the same line; a

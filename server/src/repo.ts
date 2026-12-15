@@ -443,7 +443,9 @@ export class Repo extends DurableObject<Env> {
       // that landed rebased was answered withdrawn).
       const onRef =
         sql.exec("SELECT 1 FROM landed WHERE ref = ? AND sent = ?", ref, sent).toArray().length > 0 ||
-        sql.exec("SELECT 1 FROM history WHERE ref = ? AND id = ?", ref, sent).toArray().length > 0 ||
+        // Not the parent a ref's first commit brings along at position 0: nothing landed it on this
+        // ref (ninety-seventh round: a sending that sent nothing was told it had landed it).
+        sql.exec("SELECT 1 FROM history WHERE ref = ? AND id = ? AND seq > 0", ref, sent).toArray().length > 0 ||
         sql.exec("SELECT 1 FROM provenance WHERE submitted = ? AND ref = ?", sent, ref).toArray().length > 0;
       // By that sending, or by one nothing was noted of: landed. By others only, the commit is
       // theirs on the ref and this sending did not land (ninety-sixth round: two writers of one

@@ -206,6 +206,34 @@ fn taking_nv_out_names_each_state_that_holds_a_version_only_nv_has() {
   assert!(found.contains(&"FIRST\n".to_string()) && found.contains(&"SECOND\n".to_string()), "{found:?}: {said}");
 }
 
+/// Ninety-seventh round: an adoption killed once it had saved nv's index, with files removed,
+/// edited and added and not committed, said nothing of it, and the next `nv commit` left the
+/// removals out. Nothing is recorded until `nv adopt` again finishes it, and then one commit holds
+/// all four, as unkilled.
+#[test]
+fn an_adoption_cut_short_is_finished_before_anything_is_committed() {
+  for point in ["move-head-index-saved", "none"] {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("colocated-adopt-cut-{point}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    ok(
+      &dir,
+      "git init -q -b main . && for p in a b e; do echo $p > $p; done && mkdir d && echo x > d/x && echo y > d/y && git add -A && git commit -q -m c1 && rm d/y e && echo a3 > a && echo new > n",
+    );
+    let _ = sh(&dir, &format!("NV_DIE_AT={point} $NV adopt ."));
+    let said = sh(&dir, "$NV commit . z");
+    if point != "none" {
+      assert!(!said.status.success(), "{}", text(&said));
+      assert!(text(&said).contains("`nv adopt` was cut short"), "{}", text(&said));
+      assert!(text(&sh(&dir, "$NV status .")).contains("`nv adopt` was cut short"));
+      ok(&dir, "$NV adopt . >/dev/null && $NV commit . z >/dev/null");
+    }
+    assert_eq!(ok(&dir, "git show --name-status --format= HEAD | sort | tr '\\t\\n' '  '").trim(), "A n D d/y D e M a", "{point}");
+    assert_eq!(ok(&dir, "git status --porcelain"), "");
+    assert!(!dir.join(".git").join("nv-adopting").exists());
+  }
+}
+
 /// Eighty-fourth round: an undo killed after it had begun to remove `.nv` left a `.nv` no command
 /// could use, or one Git no longer left out. `.nv` goes into Git's directory first, whole, and
 /// what is left there is finished by the next undo or adopt.

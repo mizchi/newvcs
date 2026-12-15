@@ -1,5 +1,19 @@
 # TODO
 
+## From the ninety-seventh round
+
+- Beside Git, `nv restore . before-sync` after a plain sync that left a file with both versions
+  says the sync was "cut short" and that the ref removed files, where neither is so (the
+  beside-Git reviewer's `k3-unrecorded-new-file-sync-before-sync.sh`).
+- Beside Git, a push refused after a move refused names the wrong cause: "made again", where the
+  commit was never made again (`h1-refused-move-then-commit-a.sh push`).
+- A hop to a new ref with a push not heard back from, then `nv restore . m1` and another commit:
+  `nv push`/`nv sync` and `nv remote` each refuse, each naming the other as the way on (the
+  many-writers reviewer's `parkstuck2.sh unheard|heard`). The restore's wording also lists another
+  writer's commit among those it sets aside.
+- How far the server's `sent_by` table grows (a row for each commit of every sending) was not
+  measured.
+
 ## From the ninety-sixth round
 
 - Beside Git, `nv restore . before-sync` with no kill, while it places its files, and a `git
@@ -86,11 +100,13 @@
 ## From the ninety-first round
 
 - Beside Git, a Git command that takes no index lock (`git reset --soft`, `git update-ref`, a
-  commit with another `GIT_INDEX_FILE`) in the window of a sync: Git's index is written for nv's
-  move and HEAD is not, and Git's raw "cannot lock ref" message is what is said. (In the window of
-  `before-sync` the ref's change is no longer published reverted since the ninety-second round;
-  the raw message is still what is said.)
-- Beside Git, `git switch -c side` in a sync's window: the move of Git's branch moves `side`,
+  commit with another `GIT_INDEX_FILE`) in the window of a sync: the move of Git's branch is
+  refused and Git's index is given back as it was (since the ninety-sixth round), and Git's raw
+  "cannot lock ref" message is what is said. (In the window of `before-sync` the ref's change is
+  no longer published reverted since the ninety-second round; the raw message is still what is
+  said.)
+- Beside Git, `git switch -c side` in a sync's window, or in the catch-up of a push (the
+  beside-Git reviewer's `mx8.sh push updref switchcstay`): the move of Git's branch moves `side`,
   where the sync was bringing `main` along.
 - Beside Git, what is said of a lock left by a killed command: `nv check` blames a killed
   `nv commit` where a push was killed, says "both moved" where both are on the same commit, and the
