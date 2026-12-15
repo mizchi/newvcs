@@ -132,6 +132,10 @@
   the branch to the restore's target meanwhile: the next push or `reconcile` puts back the commit
   the restore went back over, as a change still uncommitted, and the next commit publishes it,
   saying so in its message (ninety-fourth round). Not done.
+- Beside Git, a `git update-ref` of Git's branch and a commit made while `nv restore <dir>
+  before-sync` places its files, with nothing killed: about one run in sixteen, the restore
+  finishes without seeing Git moved, Git's commit holds what the restore wrote, and the next push
+  publishes the revert of the ref's change (ninety-fifth round). Not done.
 - Beside Git, a `git commit` made while `nv restore <dir> before-sync` (or `pushed`) writes can
   hold the files as nv had written them, a revert of what Git's commit stands on. nv cannot
   rewrite Git's commit: it puts those files back on disk as they were where the two last agreed,

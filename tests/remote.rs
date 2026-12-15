@@ -14094,12 +14094,24 @@ fn a_git_commit_on_what_a_cut_before_sync_went_back_over_does_not_publish_its_re
   ann.write("m", "1\n");
   ann.commit("start");
   ann.push().unwrap();
-  for (n, back) in ["git reset -q --soft HEAD~", "git update-ref refs/heads/main HEAD~", "git reset -q HEAD~"].into_iter().enumerate() {
+  // Ninety-fifth round: or to the commit the restore went back to, or to the root, with Git's
+  // index still as the sync left it: Git's commit took the ref's change in, and the files the
+  // restore wrote, left on disk, were committed next as a revert of it.
+  for (n, back) in [
+    "git reset -q --soft HEAD~",
+    "git update-ref refs/heads/main HEAD~",
+    "git reset -q HEAD~",
+    "git reset -q --soft $(cat ../own-was)",
+    "git reset -q --soft $(git rev-list --max-parents=0 HEAD)",
+  ]
+  .into_iter()
+  .enumerate()
+  {
     let dir = format!("c{n}");
     let (code, said) = script(
       &root,
       &format!(
-        "git clone -q repo {dir} && cd {dir} && git config user.name c && git config user.email c@example.com && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && echo own{n} > own && git add own && git commit -qm own"
+        "git clone -q repo {dir} && cd {dir} && git config user.name c && git config user.email c@example.com && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && echo own{n} > own{n} && git add own{n} && git commit -qm own && git rev-parse HEAD > ../own-was"
       ),
     );
     assert_eq!(code, 0, "{said}");
@@ -14109,12 +14121,12 @@ fn a_git_commit_on_what_a_cut_before_sync_went_back_over_does_not_publish_its_re
     let (_, said) = script(
       &root.join(&dir),
       &format!(
-        "$NV sync . >/dev/null 2>&1; NV_DIE_AT=undo-done $NV restore . before-sync >/dev/null 2>&1; {back} && echo U{n} > u && git add u && git commit -qm user; $NV reconcile . 2>&1; $NV commit . next 2>&1; $NV push . 2>&1"
+        "$NV sync . >/dev/null 2>&1; NV_DIE_AT=undo-done $NV restore . before-sync >/dev/null 2>&1; {back} && echo U{n} > u{n} && git add u{n} && git commit -qm user; $NV reconcile . 2>&1; $NV commit . next 2>&1; $NV push . 2>&1 || ($NV sync . 2>&1; $NV push . 2>&1)"
       ),
     );
     ann.sync().unwrap();
     assert_eq!(ann.read("m").as_deref(), Some(format!("A{n}\n").as_str()), "{back}: {said}");
-    assert_eq!(ann.read("u").as_deref(), Some(format!("U{n}\n").as_str()), "{back}: {said}");
+    assert_eq!(ann.read(&format!("u{n}")).as_deref(), Some(format!("U{n}\n").as_str()), "{back}: {said}");
   }
 }
 
@@ -14161,6 +14173,141 @@ fn beside_git_a_refused_merge_does_not_name_a_commit_the_ref_has_made_again() {
   assert_eq!(code, 2, "{said}");
   assert!(said.contains("is a merge") && said.contains("\"Z\""), "{said}");
   assert!(!said.contains("\"X1\""), "a commit the ref has made again is named to be made again: {said}");
+}
+
+/// Ninety-fifth round (many writers), beside Git: a commit of the workspace's own, never pushed,
+/// that says what another writer's commit on the ref says (one identity, one second, one subject)
+/// was taken for the ref's copy of it and left out of the refused merge's way out; following the
+/// way out took it off, and its file was on neither the ref nor the disk.
+#[test]
+fn beside_git_a_refused_merge_names_its_own_commit_that_says_what_one_of_the_ref_s_says() {
+  let Some((root, url)) = shared_file("refused-merge-same-words") else { return };
+  let mut ann = Peer::new(&root, "ann", &[], &url);
+  ann.write("b.txt", "b1\n");
+  ann.commit("start");
+  ann.push().unwrap();
+  let same = "GIT_AUTHOR_DATE='1700000000 +0000' GIT_COMMITTER_DATE='1700000000 +0000'";
+  let (code, said) = script(
+    &root,
+    &format!(
+      "for w in c d; do git clone -q repo $w && (cd $w && git config user.name c && git config user.email c@example.com && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null) || exit 1; done \
+       && cd c && echo X1 >> a.txt && git commit -qam X1 && $NV push . >/dev/null && git rev-parse HEAD > ../x \
+       && git checkout -q -b z && echo Z > z.txt && git add z.txt && {same} git commit -qm wip && git checkout -q main \
+       && cd ../d && $NV sync . >/dev/null && echo Y1 >> b.txt && {same} git commit -qam wip && $NV push . >/dev/null \
+       && cd ../c && $NV sync . >/dev/null && git merge -q --no-ff --no-edit z && k=$(git rev-parse HEAD) && git branch -q -D z \
+       && git reset -q --hard $(cat ../x) && echo X2 > x2.txt && git add x2.txt && git commit -qm X2 && git merge -q --no-edit $k"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = script(&root.join("c"), "$NV sync .");
+  assert_eq!(code, 2, "{said}");
+  assert!(said.contains("is a merge"), "{said}");
+  assert!(said.contains("\"wip\""), "the workspace's own commit is not named: {said}");
+}
+
+/// Ninety-fifth round (many writers), beside Git: the ref's copy of a merge sent with `nv push
+/// --flatten` was not seen as the copy of the commit the merge joined; named to be made again,
+/// `git cherry-pick` of it put back a line another writer had since taken off the ref.
+#[test]
+fn beside_git_a_refused_merge_does_not_name_a_commit_a_flattened_merge_sent() {
+  let Some((root, url)) = shared_file("refused-merge-flattened") else { return };
+  let mut ann = Peer::new(&root, "ann", &[], &url);
+  ann.write("b.txt", "b1\n");
+  ann.commit("start");
+  ann.push().unwrap();
+  let (code, said) = script(
+    &root,
+    &format!(
+      "git clone -q repo c && cd c && git config user.name c && git config user.email c@example.com && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null \
+       && git checkout -q -b z && echo Z > z.txt && git add z.txt && git commit -qm zc && git checkout -q main && echo X1 >> a.txt && git commit -qam X1 \
+       && git merge -q --no-ff --no-edit z && git branch -q keep && git branch -q -D z && ($NV push . >/dev/null 2>&1; true) && $NV push --flatten . >/dev/null && git rev-parse HEAD > ../f"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  ann.sync().unwrap();
+  ann.write("z.txt", "");
+  ann.commit("Z taken out");
+  ann.push().unwrap();
+  ann.write("b.txt", "b1\nY2\n");
+  ann.commit("Y2");
+  ann.push().unwrap();
+  let (code, said) = script(
+    &root.join("c"),
+    "$NV sync . >/dev/null && git merge -q --no-edit keep && k=$(git rev-parse HEAD) && git branch -q -D keep && git reset -q --hard $(cat ../f) && echo X2 > x2.txt && git add x2.txt && git commit -qm X2 && git merge -q --no-edit $k",
+  );
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = script(&root.join("c"), "$NV sync .");
+  assert_eq!(code, 2, "{said}");
+  assert!(said.contains("is a merge"), "{said}");
+  assert!(!said.contains("\"zc\""), "a commit the ref has as a flattened merge is named to be made again: {said}");
+}
+
+/// Ninety-fifth round (beside Git): a push or a sync that caught up (the workspace's own commits
+/// put on the ref's) killed before Git was brought along, then `git reset` to the workspace's own
+/// commit as it was before, `git add -A` (the ref's change on disk staged) and a commit. The catch
+/// up was taken for a going back over what Git's commit stands on, and the ref's change was put
+/// back as it was before, a revert the next commit published. Killed where Git has nv's commit
+/// and no name of nv's for it yet (the reviewer slowed Git's `update-ref refs/nv/mirroring`): here,
+/// killed holding Git's index lock, with the lock and that name taken away.
+#[test]
+fn beside_git_a_commit_of_git_s_after_a_cut_catch_up_keeps_the_ref_s_change() {
+  let Some((root, url)) = shared_file("cut-catch-up-reset") else { return };
+  let mut ann = Peer::new(&root, "ann", &[], &url);
+  ann.write("m", "1\n");
+  ann.commit("start");
+  ann.push().unwrap();
+  for (n, op) in ["push", "sync"].into_iter().enumerate() {
+    let dir = format!("c{n}");
+    let (code, said) = script(
+      &root,
+      &format!(
+        "git clone -q repo {dir} && cd {dir} && git config user.name c && git config user.email c@example.com && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && echo c{n} > c{n} && git add c{n} && git commit -qm lc1 && git rev-parse HEAD > ../l1-{n} && echo b{n} > b{n} && git add b{n} && git commit -qm lb"
+      ),
+    );
+    assert_eq!(code, 0, "{said}");
+    ann.write("m", &format!("A{n}\n"));
+    ann.commit("a1");
+    ann.push().unwrap();
+    let (_, said) = script(
+      &root.join(&dir),
+      &format!(
+        "NV_DIE_AT=mirror-held $NV {op} . >/dev/null 2>&1; rm -f .git/index.lock; git update-ref -d refs/nv/mirroring; git reset -q $(cat ../l1-{n}) && echo U{n} > u{n} && git add -A && git commit -qm user; $NV reconcile . 2>&1; $NV commit . next 2>&1; $NV push . 2>&1 || ($NV sync . 2>&1; $NV push . 2>&1)"
+      ),
+    );
+    ann.sync().unwrap();
+    assert_eq!(ann.read("m").as_deref(), Some(format!("A{n}\n").as_str()), "{op}: {said}");
+    assert_eq!(ann.read(&format!("u{n}")).as_deref(), Some(format!("U{n}\n").as_str()), "{op}: {said}");
+  }
+}
+
+/// Ninety-fifth round (beside Git): a sync killed once it had moved Git and before it wrote down
+/// where the two agree, then a commit of Git's and a merge of the workspace's own commit as it was
+/// before the sync. The sync was taken for a going back over what Git's merge stands on, and the
+/// ref's change was put back as it was before, a revert the next commit published.
+#[test]
+fn beside_git_a_merge_of_git_s_after_a_sync_killed_at_its_end_keeps_the_ref_s_change() {
+  let Some((root, url)) = shared_file("sync-killed-at-end-merge") else { return };
+  let mut ann = Peer::new(&root, "ann", &[], &url);
+  ann.write("m", "1\n");
+  ann.commit("start");
+  ann.push().unwrap();
+  let (code, said) = script(
+    &root,
+    &format!(
+      "git clone -q repo c && cd c && git config user.name c && git config user.email c@example.com && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && echo c1 > c1 && git add c1 && git commit -qm lc1 && git rev-parse HEAD > ../l1"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  ann.write("m", "A\n");
+  ann.commit("a1");
+  ann.push().unwrap();
+  let (_, said) = script(
+    &root.join("c"),
+    "NV_DIE_AT=mirror-moved $NV sync . >/dev/null 2>&1; echo U > u && git add u && git commit -qm user && git merge -q --no-edit $(cat ../l1); $NV reconcile . 2>&1; $NV commit . next 2>&1; $NV push . 2>&1 || $NV push --flatten . 2>&1 || ($NV sync . 2>&1; $NV push --flatten . 2>&1)",
+  );
+  ann.sync().unwrap();
+  assert_eq!(ann.read("m").as_deref(), Some("A\n"), "{said}");
+  assert_eq!(ann.read("u").as_deref(), Some("U\n"), "{said}");
 }
 
 /// Seventy-ninth round: the writer committed a change to L and the ref changed the same line; a

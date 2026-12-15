@@ -239,14 +239,83 @@ fn set_aside_over(store: &mut Store, ws: &Workspace, wanted: Id) -> Result<bool>
 /// on `was` itself, or on a commit below it that `mine` does not have (ninety-fourth round: after
 /// `before-sync` was cut short, Git was moved back onto the ref's commit itself and committed,
 /// and the files nv had written, a revert of that commit, were published).
+/// Whether Git's commit has, at a path where it is not what nv took the files for and the file is
+/// still as nv noted it, what the point the two last agreed had and nv's own state has not: a
+/// commit made from Git's index as it was before nv went back, wherever Git's branch was moved to
+/// first (ninety-fifth round: `git reset --soft` to the commit `before-sync` went back to, or to
+/// the root, then a commit; Git's commit took the ref's change in, and the files the restore
+/// wrote, left on disk, were committed next as a revert of it).
+fn took_in_what_went_back(store: &mut Store, differ: &[crate::manifest::Change], mine: Id, was: Id, theirs: Id) -> Result<bool> {
+  // A commit Git made, not a move back onto one either side has: after `git reset HEAD~1` over a
+  // commit nv was taking in, the file still holds the developer's edit, and is theirs to commit.
+  if holds(store, was, theirs)? || holds(store, mine, theirs)? {
+    return Ok(false);
+  }
+  let (agreed, own, git_has) = (root_of(store, &was)?, root_of(store, &mine)?, root_of(store, &theirs)?);
+  for (path, _) in differ {
+    let at = |store: &mut Store, root: Option<Id>| root.map_or(Ok(None), |at| crate::manifest::lookup(store, at, path));
+    let (before, now, committed) = (at(store, agreed)?, at(store, own)?, at(store, git_has)?);
+    if committed == before && committed != now {
+      return Ok(true);
+    }
+  }
+  Ok(false)
+}
+
+/// Whether the point the two last agreed has a commit nv's line has neither nor made again: what a
+/// going back went back over. A catching up that put the workspace's own commits on the ref's made
+/// each of them again, and went over nothing (ninety-fifth round: a sync killed once it had moved
+/// Git, then a merge of the workspace's own commit as it was before the sync, was taken for a
+/// going back, and the ref's change was put back as it was before and published).
+fn went_back_over_any(store: &mut Store, mine: Id, was: Id) -> Result<bool> {
+  let mut line = Vec::new();
+  let mut at = Some(mine);
+  while let Some(id) = at {
+    if line.len() >= 256 {
+      break;
+    }
+    let commit = Commit::load(store, &id)?;
+    at = commit.parents.first().copied();
+    line.push(commit);
+  }
+  let mut at = Some(was);
+  for _ in 0..256 {
+    let Some(id) = at else { return Ok(false) };
+    if holds(store, mine, id)? {
+      return Ok(false);
+    }
+    let commit = Commit::load(store, &id)?;
+    if !line.iter().any(|again| workspace::made_again_as(&commit, again)) {
+      return Ok(true);
+    }
+    at = commit.parents.first().copied();
+  }
+  Ok(true)
+}
+
 fn stands_on_what_went_back(store: &mut Store, mine: Id, theirs: Id, was: Id) -> Result<bool> {
   if holds(store, theirs, was)? {
     return Ok(true);
   }
-  match first_parents_meet(store, theirs, was)? {
-    Some(met) => Ok(!holds(store, mine, met)?),
-    None => Ok(false),
+  let Some(met) = first_parents_meet(store, theirs, was)? else { return Ok(false) };
+  if holds(store, mine, met)? {
+    return Ok(false);
   }
+  // Not where nv went on, not back: the workspace's own commit that a catching up made again on
+  // the ref's (ninety-fifth round: a push's catching up, killed before Git was brought along, then
+  // `git reset` to that commit as it was and a commit of what was on disk, was taken for a going
+  // back, and the ref's change in Git's commit was put back as it was before, and published).
+  let again = Commit::load(store, &met)?;
+  let mut at = Some(mine);
+  for _ in 0..256 {
+    let Some(id) = at else { break };
+    let commit = Commit::load(store, &id)?;
+    if workspace::made_again_as(&again, &commit) {
+      return Ok(false);
+    }
+    at = commit.parents.first().copied();
+  }
+  Ok(true)
 }
 
 fn holds(store: &mut Store, tip: Id, wanted: Id) -> Result<bool> {
@@ -740,6 +809,7 @@ fn mirror(store: &mut Store, ws: &Workspace, was: Option<Id>) -> Result<PutBack>
     return Err(e);
   }
   drop(held);
+  crate::limits::die_at("mirror-moved");
   let _ = run_git(&ws.root, &["update-ref", "-d", "refs/nv/mirroring"]);
   let (branch, _) = git_head(&ws.root);
   write_point(&ws.root, &Point { git: Some(hex(&oid)), branch, nv: Some(head) })?;
@@ -2299,7 +2369,11 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
           // before a sync put it on the ref's (eighty-third round: `before-sync` cut short after
           // such a sync went to neither, and Git's commit took in a revert of the ref's).
           && (went_back.is_some()
-            || (!holds(store, mine, was)? && stands_on_what_went_back(store, mine, theirs, was)? && !set_aside_over(store, ws, was)?))
+            || (!holds(store, mine, was)?
+              && went_back_over_any(store, mine, was)?
+              && stands_on_what_went_back(store, mine, theirs, was)?
+              && !set_aside_over(store, ws, was)?)
+            || took_in_what_went_back(store, &differ, mine, was, theirs)?)
         {
           let base = root_of(store, ws.base)?;
           // As Git's index has them where Git is bringing something in (seventy-third round: a

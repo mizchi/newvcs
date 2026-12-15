@@ -1,5 +1,22 @@
 # TODO
 
+## From the ninety-fifth round
+
+- Beside Git, `nv restore . before-sync` with no kill, while it places its files, and a `git
+  update-ref refs/heads/main HEAD~` and a commit made then: about one run in sixteen, Git's
+  commit holds the file as the restore wrote it, the restore finishes as if Git had not moved,
+  and the next push publishes the revert of the ref's change. The previous build does the same
+  (round 94's `f2-killed-before-sync-then-reset-soft.sh none updref place`).
+- `nv adopt` killed between making `.nv/store` and its first file leaves a `.nv` the next adopt
+  refuses as "not nv's", with advice about `git rm --cached` that does not apply (the snapshots
+  reviewer's `repro-a-adopt-stopped-leaves-dotnv-not-nvs.sh`).
+- `nv check` after a cut-short `before-sync` says "both moved" and does not name the restore; the
+  put-back message says "went back over" of what was a catching up.
+- The server: a ref started on a commit several refs hold takes as its origin the first of them
+  by name, not the nearest to the first ref, and is held to that one's depth under the limit of
+  64 starts: with 64 refs that sort before `main`, no ref can be started on `main`'s tip, and the
+  refusal's advice points nowhere (the server reviewer's `repro-88.py`).
+
 ## From the ninety-fourth round
 
 - Beside Git, `nv restore . pushed` whose own move of Git's branch failed because the user had

@@ -2175,6 +2175,19 @@ fn send_ahead(store: &mut Store, ws: &Workspace, url: &str, name: &str, history:
 
 /// Whether `wanted` is on the first-parent line from `from` down to (not into) `until`.
 /// The commits `from` stands on, itself included: at most 100,000, as only a refusal asks.
+/// The commits below these, themselves included, as `history_of` walks them.
+fn history_of_all(store: &mut Store, from: &[Id]) -> Result<std::collections::HashSet<Id>> {
+  let mut seen = std::collections::HashSet::new();
+  let mut todo: Vec<Id> = from.to_vec();
+  while let Some(id) = todo.pop() {
+    if seen.len() >= 100_000 || !seen.insert(id) {
+      continue;
+    }
+    todo.extend(Commit::parents_of(store, &id)?);
+  }
+  Ok(seen)
+}
+
 fn history_of(store: &mut Store, from: Option<Id>) -> Result<std::collections::HashSet<Id>> {
   let mut seen = std::collections::HashSet::new();
   let mut todo: Vec<Id> = from.into_iter().collect();
@@ -4550,12 +4563,17 @@ fn arrive_from(
           // and the push, and nothing had said so).
           // Not one the ref has made again, put on a newer tip as the workspace's push put it: its
           // copy is the ref's (ninety-fourth round: named to be made again, `git cherry-pick` of it
-          // put back what another writer had since taken off the ref).
-          // The ref's line down from the common point too: the copy is there once the workspace
-          // has synced past it (the reviewer's own case).
+          // put back what another writer had since taken off the ref). A copy is known by what it
+          // changes, not by what it says: a commit of the ref, not below this one, that makes each
+          // of its changes as it makes them, whether as itself, as a fold of several, or as a merge
+          // sent flattened (ninety-fifth round: a commit that said what another writer's said, one
+          // identity in one second, or one part of a fold, was taken for its copy and left out, and
+          // lost; and the copy a flattened merge made of the commits it joined was not seen). The
+          // ref's line down from the common point too: the copy is there once the workspace has
+          // synced past it.
           let mut on_ref = Vec::new();
           for id in refs.iter().take(10_000) {
-            on_ref.push(Commit::load(store, id)?);
+            on_ref.push((*id, Commit::load(store, id)?));
           }
           let mut down = common;
           while let Some(id) = down {
@@ -4564,11 +4582,26 @@ fn arrive_from(
             }
             let commit = Commit::load(store, &id)?;
             down = commit.parents.first().copied();
-            on_ref.push(commit);
+            on_ref.push((id, commit));
           }
           let copied = |store: &mut Store, id: Id| -> Result<bool> {
             let commit = Commit::load(store, &id)?;
-            Ok(on_ref.iter().any(|again| workspace::made_again_as(&commit, again)))
+            let mut beneath: Option<std::collections::HashSet<Id>> = None;
+            for (again_id, again) in &on_ref {
+              if !commit.changes.iter().all(|change| again.changes.contains(change)) {
+                continue;
+              }
+              // What it went back to was the ref's before it: a commit of the ref below this one
+              // that made the same change is not its copy (a revert of a later change is not made
+              // again by the change it reverted).
+              if beneath.is_none() {
+                beneath = Some(history_of_all(store, &commit.parents)?);
+              }
+              if !beneath.as_ref().is_some_and(|below| below.contains(again_id)) {
+                return Ok(true);
+              }
+            }
+            Ok(false)
           };
           let mut carried = Vec::new();
           for id in carried_by(store, &parents, &theirs_seen, common, &below)? {

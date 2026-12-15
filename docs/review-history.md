@@ -8835,3 +8835,50 @@ twin and 12,425 kills. The server: about 38,000 requests.
   (`a push's statement is held to the names a tree may have`). Minors in `TODO.md`.
 
 Work was lost beside Git, and the ninety-fourth round is not counted as clean.
+
+## The ninety-fifth round
+
+Four reviewers on 7e5524b, in the safe range. Beside Git: about 4,800 nv commands in 300 matrix
+combinations with 286 kills, a twin-Git tester over 720 steps, and the targeted scripts. Many
+writers: about 120 seeds, 3,500 commands and 70 kills. Snapshots: about 670,000 commands and
+12,000 stops by KILL, TERM, INT and HUP, cut short at about 40 of its 75 minutes when the disk
+filled. The server: about 25,000 requests; the local server stopped when the disk filled (the
+local server's stored data of earlier rounds, 32 GB, was removed) and came back empty, and what
+ran in that window was run again.
+
+- **Beside Git**, each lost work:
+  - `before-sync` cut short (or not), then `git reset --soft` to the commit it went back to, to
+    the root or to another branch, and a commit: Git's commit took in the ref's change from Git's
+    index, and the files the restore wrote, left on disk, were committed next as its revert. Where
+    Git's commit has what the point the two last agreed had and nv's state does not, the files are
+    put back as Git's commit has them
+    (`a_git_commit_on_what_a_cut_before_sync_went_back_over_does_not_publish_its_revert`). The
+    first version of this fix also took `git reset HEAD~1` back over a commit nv was taking in for
+    such a commit, and put the developer's edit back as it was; an older test found it, and only a
+    commit neither side has is taken for one now.
+  - A push's or sync's catching up killed before Git was brought along, then `git reset` to the
+    workspace's own commit as it was, `git add -A` and a commit: the catching up was taken for a
+    going back (the ninety-fourth round's own fix read a commit made again as one gone back over),
+    and the ref's change was put back as it was before
+    (`beside_git_a_commit_of_git_s_after_a_cut_catch_up_keeps_the_ref_s_change`).
+  - A sync killed once it had moved Git, then a commit and a merge of the workspace's own commit as
+    it was before the sync: the same. A going back is now one that went back over a commit nv's
+    line has neither nor made again
+    (`beside_git_a_merge_of_git_s_after_a_sync_killed_at_its_end_keeps_the_ref_s_change`).
+  - Not fixed, in `TODO.md`: a race with no kill in `before-sync`, also in the previous build;
+    words of `nv check` and of the put-back.
+- **Many writers**, against a model of the ref, each lost work: the way out of a refused merge left
+  out a commit of the workspace's own that said what a commit of the ref said (one identity in one
+  second, or one part of a fold), and followed, took it off unsaid; and it named a commit the ref
+  had as part of a flattened merge, whose `git cherry-pick` put back what another writer had taken
+  off. A copy is now known by what it changes, not what it says: a commit of the ref, not below
+  this one, that makes each of its changes
+  (`beside_git_a_refused_merge_names_its_own_commit_that_says_what_one_of_the_ref_s_says`,
+  `beside_git_a_refused_merge_does_not_name_a_commit_a_flattened_merge_sent`).
+- **Snapshots, restores and kills**: nothing lost. An adopt killed early leaves a `.nv` the next
+  adopt refuses; in `TODO.md`.
+- **The server, given its address and nothing else**: nothing lost or read. A ref started on a
+  commit several refs hold takes its origin by name; in `TODO.md`.
+
+Work was lost beside Git and among many writers, and the ninety-fifth round is not counted as
+clean.
