@@ -1048,10 +1048,15 @@ What the fifteenth round's server reviewer asked to have written down:
   below it still to be sent. That reaches below it too: a directory
   handed over in an earlier adoption, whose files were never sent, is
   walked for them when a directory above it is handed over alone, 65,536
-  entries a step with other repositories let in between, and they are
-  named as missing, or taken over with `from=` (ninetieth round: they
-  were not named, and the push that set the directory was refused for
-  them). The walk was not timed on a chain of wide directories. Before (sixty-fourth round), a flat
+  entries a step, and they are named as missing, or taken over with
+  `from=` (ninetieth round: they were not named, and the push that set
+  the directory was refused for them). Other repositories are meant to be
+  let in between the steps; on `cf dev` none got in (ninety-first round):
+  a one-entry adoption above a chain of 6 directories of 65,536 files
+  each, handed over level by level, took 6.7–7.1 s each time it was sent,
+  with another repository's `GET refs` waiting as long, until a push set
+  the chain; with 1,080,000 files below never sent it took 18.7 s and
+  answered 72 MB of names (see `limitations.md`). Before (sixty-fourth round), a flat
   directory of 520,000 entries handed over again took 4.5 s, and four at
   once 15–16 s while another repository waited 8–10 s; now four at once
   take 1.5 s, and the other waited 0.8 s (`cf dev`, the 4-core Linux VM).

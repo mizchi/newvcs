@@ -1240,6 +1240,21 @@
     5.9 s on `cf dev` (100,000: 13.2 s and 12.0 s; eighty-ninth round). A
     smaller part would hold the repository less long at a time and the
     adoption longer as a whole (0.25 s a part); it is left as it is.
+  - Three waits one write key can make every repository share on `cf dev`
+    (ninety-first round; not fixed, in `TODO.md`):
+    - An adoption of one entry above a chain of wide directories handed
+      over before walks everything below for files never sent, each time
+      it is sent, until a push sets the chain: 6.7–7.1 s for 6 levels of
+      65,536 files, 18.7 s and 72 MB of missing names for 1,080,000, and
+      another repository's `refs` waited about as long.
+    - A push of a link to a wide directory refused because its `after`
+      is past the end of the ref is refused only once the directory is
+      checked, every time: 7.4–7.6 s for 393,216 files, others waiting
+      7.2–7.4 s. Other refusals of the same link come in 0.03–0.5 s.
+    - The first link to land to a wide directory on a repository holds
+      every repository for the walk of it (7.9 s for 393,216 files),
+      though the push changes one path; a landing that fails does not
+      count as the first. Later links take 0.06 s.
   - A large commit costs the Worker about its own size several times
     while it is answered: one commit of a 30 MiB message, answered by
     `since` as 60 MiB of JSON, took `workerd` (the object included) 121

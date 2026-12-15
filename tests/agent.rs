@@ -4661,6 +4661,111 @@ fn a_soft_reset_killed_half_way_is_not_a_mixed_one() {
   );
 }
 
+/// Ninety-first round, F: the soft reset killed once it had written the staging for the commit it
+/// went to and before HEAD went there read that staging against the commit it left: what agreed
+/// with the commit gone to was taken as unstaged (the removal of `e`, `a` put back), and the commit
+/// made next published `b` alone. Killed anywhere between its writes, the reset is finished by the
+/// next command that changes anything, and a look says it is half done.
+#[test]
+fn a_soft_reset_killed_between_its_writes_is_finished_as_it_was_meant() {
+  for at in ["reset-noted", "soft-reset-between", "reset-written"] {
+    let dir = fresh(&format!("soft-reset-finished-{at}"));
+    ok(
+      &dir,
+      "mkdir w && cd w && $NV git init -q -b main . && echo v1 > a && echo b > b && $NV commit . c1 >/dev/null && echo v2 > a && echo e > e && $NV commit . c2 >/dev/null",
+    );
+    let w = dir.join("w");
+    ok(&w, "$NV git rm -q e && echo v1 > a && $NV git add a && echo b2 > b && $NV git add b");
+    let killed = sh_with(&w, &format!("NV_DIE_AT={at} $NV git reset -q --soft HEAD~1"), "");
+    assert!(!killed.status.success(), "{at}: {}", text(&killed));
+    let looked = sh_with(&w, "$NV git status --short", "");
+    assert!(text(&looked).contains("cut short"), "{at}: {}", text(&looked));
+    let refused = sh_with(&w, "$NV commit . x", "");
+    assert!(!refused.status.success(), "{at}: {}", text(&refused));
+    ok(&w, "$NV git commit -q -m again");
+    assert_eq!(ok(&w, "$NV git log --format=%s"), "again\nc1", "{at}");
+    assert_eq!(ok(&w, "$NV git ls-tree -r --name-only HEAD"), "a\nb", "{at}");
+    assert_eq!(ok(&w, "$NV git show HEAD:a && $NV git show HEAD:b"), "v1\nb2", "{at}");
+    assert_eq!(ok(&w, "$NV git status --short"), "", "{at}");
+  }
+}
+
+/// Ninety-first round, E (a regression of the ninetieth's): a directory made a file and recorded,
+/// then looked at in Git's terms. The snapshots set aside were taken for ones half taken up again,
+/// and the directory's own entry was put in the index under its name: `diff` said `T d`, and
+/// `commit -am` published the file, which Git's `commit -a` leaves untracked.
+#[test]
+fn a_directory_made_a_file_and_recorded_is_left_untracked_by_commit_a() {
+  let dir = fresh("dir-made-file-commit-a");
+  ok(
+    &dir,
+    "mkdir w && cd w && $NV git init -q -b main . && echo a > a && mkdir -p d/e && echo x > d/x && echo z > d/e/z && $NV commit . first >/dev/null",
+  );
+  let w = dir.join("w");
+  ok(&w, "rm -r d && echo out > d && $NV snapshot . >/dev/null");
+  assert_eq!(ok(&w, "$NV git status --porcelain"), "D d/e/z\n D d/x\n?? d");
+  assert_eq!(ok(&w, "$NV git diff --name-status"), "D\td/e/z\nD\td/x");
+  ok(&w, "$NV git commit -q -am rm-d");
+  assert_eq!(ok(&w, "$NV git ls-tree -r --name-only HEAD"), "a");
+  assert_eq!(ok(&w, "$NV git status --porcelain"), "?? d");
+}
+
+/// Ninety-first round, C: `merge --abort` killed in its writes left the merge under way with what
+/// was staged let go of, and nothing said so: `commit` then concluded a merge of `o` with none of
+/// its changes. Killed anywhere in its writes, the abort is said to be cut short, nothing commits
+/// until it is finished, and `merge --abort` again finishes it.
+#[test]
+fn a_merge_abort_killed_in_its_writes_is_finished_before_anything_commits() {
+  for at in ["abort-noted", "abort-staging-let-go", "abort-merge-ended"] {
+    let dir = fresh(&format!("merge-abort-killed-{at}"));
+    ok(
+      &dir,
+      "mkdir w && cd w && $NV git init -q -b main . && echo v1 > a && echo b > b && $NV commit . c1 >/dev/null \
+       && $NV git branch o && $NV git switch -q o && echo vo > a && echo n > n && $NV git add -A && $NV git commit -qm co \
+       && $NV git switch -q main && echo vm > a && $NV git commit -qam cm",
+    );
+    let w = dir.join("w");
+    let _ = sh_with(&w, "$NV git merge -q --no-edit o", "");
+    ok(&w, "echo r > a && $NV git add a");
+    let killed = sh_with(&w, &format!("NV_DIE_AT={at} $NV git merge --abort"), "");
+    assert!(!killed.status.success(), "{at}: {}", text(&killed));
+    let looked = sh_with(&w, "$NV git status", "");
+    assert!(text(&looked).contains("cut short"), "{at}: {}", text(&looked));
+    let refused = sh_with(&w, "$NV git commit -qm x", "");
+    assert!(!refused.status.success(), "{at}: {}", text(&refused));
+    assert!(!sh_with(&w, "$NV commit . x", "").status.success(), "{at}");
+    ok(&w, "$NV git merge --abort");
+    assert_eq!(ok(&w, "$NV git log --format=%s"), "cm\nc1", "{at}");
+    assert_eq!(ok(&w, "$NV git status --porcelain"), "", "{at}");
+    assert_eq!(ok(&w, "cat a && ls"), "vm\na\nb", "{at}");
+    assert!(!sh_with(&w, "$NV git merge -q --no-edit o", "").status.success(), "{at}: the merge is still to be made");
+  }
+}
+
+/// Ninety-first round, A: the mixed reset killed once HEAD had moved and before what was staged
+/// was let go of kept the staging on the commit it went to, and a commit of one file made after it
+/// published the file the reset had unstaged, and nothing said so. Finished by the next command
+/// that changes anything, as for a soft one.
+#[test]
+fn a_mixed_reset_killed_between_its_writes_is_finished_as_it_was_meant() {
+  for at in ["reset-noted", "mixed-reset-between", "reset-written"] {
+    let dir = fresh(&format!("mixed-reset-finished-{at}"));
+    ok(
+      &dir,
+      "mkdir w && cd w && $NV git init -q -b main . && echo v1 > a && echo b > b && $NV commit . c1 >/dev/null && echo v2 > a && echo n > n && $NV commit . c2 >/dev/null && echo s > s && $NV git add s",
+    );
+    let w = dir.join("w");
+    let killed = sh_with(&w, &format!("NV_DIE_AT={at} $NV git reset -q HEAD~1"), "");
+    assert!(!killed.status.success(), "{at}: {}", text(&killed));
+    let looked = sh_with(&w, "$NV git status --short", "");
+    assert!(text(&looked).contains("cut short"), "{at}: {}", text(&looked));
+    ok(&w, "$NV git add a && $NV git commit -q -m only-a");
+    assert_eq!(ok(&w, "$NV git log --format=%s"), "only-a\nc1", "{at}");
+    assert_eq!(ok(&w, "$NV git ls-tree -r --name-only HEAD"), "a\nb", "{at}");
+    assert_eq!(ok(&w, "$NV git status --short"), "?? n\n?? s", "{at}");
+  }
+}
+
 /// Fifty-first round: a restore that had kept what was on disk and written some files, and then
 /// could not write one (an immutable file here; a full disk or an I/O error elsewhere), stopped
 /// with "cannot write" and exit 2, and named the state that kept the files it had written over

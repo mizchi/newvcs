@@ -917,6 +917,66 @@ impl Repo {
     let _ = std::fs::remove_file(self.meta("git-unmerged"));
   }
 
+  /// What a `git reset` that leaves the files (`mode`: `soft` or `mixed`) is to make of HEAD and
+  /// the staging, written before it writes either (`workspace::resetting`).
+  fn note_reset(&self, mode: &str, was: Option<Id>, target: Option<Id>, staged: &Staged) -> Res<()> {
+    let id = |at: Option<Id>| at.map_or("-".to_string(), |at| hex(&at));
+    let branch = self.branch().map_or("-".to_string(), |name| hex(name.as_bytes()));
+    let (_, staging) = Repo::staged_noted(staged);
+    let mut text = format!("{mode}\n{}\n{}\n{branch}\n", id(was), id(target)).into_bytes();
+    text.extend(staging.unwrap_or_default());
+    crate::write_whole(&workspace::resetting(&self.ws), text)?;
+    crate::limits::die_at("reset-noted");
+    Ok(())
+  }
+
+  /// Make the `git reset` noted, from where it was cut short or from its start: whatever of it was
+  /// written is written again as it was meant. `false` where none is noted. A note HEAD has moved
+  /// on from since (to neither the commit it left nor the one it went to) is given up.
+  fn finish_reset(&mut self) -> Res<bool> {
+    let noted = workspace::resetting(&self.ws);
+    let Ok(text) = std::fs::read_to_string(&noted) else { return Ok(false) };
+    let mut lines = text.splitn(5, '\n');
+    let mode = lines.next().unwrap_or_default().to_string();
+    let id = |line: Option<&str>| line.filter(|l| *l != "-").and_then(unhex).and_then(|b| Id::try_from(b).ok());
+    let (was, target) = (id(lines.next()), id(lines.next()));
+    let branch = lines.next().filter(|l| *l != "-").and_then(unhex).and_then(|b| String::from_utf8(b).ok());
+    let staging = lines.next().unwrap_or_default().as_bytes().to_vec();
+    if self.ws.head != was && self.ws.head != target {
+      let _ = std::fs::remove_file(&noted);
+      eprintln!("nv: a `git reset` cut short here was given up: HEAD has moved since, and what is staged is as it left it");
+      return Ok(true);
+    }
+    let staged_at = self.meta("git-staged");
+    if mode == "soft" {
+      // The index first, as the files do not move: killed before HEAD moved, what is staged is
+      // HEAD's own, and nothing is lost of it (ninetieth round: HEAD moved first, and killed then,
+      // the reset was a mixed one, and the commit made again left out the files it added).
+      crate::write_whole(&staged_at, &staging)?;
+      crate::limits::die_at("soft-reset-between");
+      if self.ws.head != target {
+        workspace::move_head(&mut self.store, &mut self.ws, target)?;
+      }
+    } else {
+      if self.ws.head != target {
+        workspace::move_head(&mut self.store, &mut self.ws, target)?;
+      }
+      crate::limits::die_at("mixed-reset-between");
+      crate::write_whole(&staged_at, &staging)?;
+      // The index is the commit's again: nothing is unmerged, and no merge is under way.
+      self.end_merge();
+    }
+    if let (Some(name), Some(target)) = (branch, target) {
+      let tip = self.branch_tip(&name);
+      if tip == was || tip == Some(target) {
+        self.store.set_ref(&format!("heads/{name}"), target)?;
+      }
+    }
+    crate::limits::die_at("reset-written");
+    let _ = std::fs::remove_file(&noted);
+    Ok(true)
+  }
+
   fn set_staged(&self, staged: &Staged) -> Res<()> {
     let staged = self.one_kind_per_name(staged);
     if let (name, Some(text)) = Repo::staged_noted(&staged) {
@@ -2969,6 +3029,26 @@ fn answered(args: &[String]) -> i32 {
         eprintln!(
           "nv: a `git {cut}` was cut short while it was writing files here, and what is shown is half of it: the next command that changes anything finishes it"
         );
+      }
+    }
+    // An abort of a merge cut short is finished by the abort again; nothing else that writes goes
+    // on from its half (ninety-first round: a commit concluded the merge with none of its changes).
+    if workspace::aborting(&repo.ws).exists() {
+      let again = command.as_str() == "merge" && rest.contains(&"--abort");
+      if !writes {
+        eprintln!("nv: {}; what is shown is half of it", workspace::ABORT_CUT_SHORT);
+      } else if !again {
+        return fatal(128, format!("fatal: {}", workspace::ABORT_CUT_SHORT));
+      }
+    }
+    // A reset killed between moving HEAD and what is staged is finished by a command that writes,
+    // and said by one that only looks (ninety-first round).
+    if workspace::resetting(&repo.ws).exists() {
+      if writes {
+        repo.finish_reset()?;
+        eprintln!("nv: finished the `git reset` that was cut short here");
+      } else {
+        eprintln!("nv: {}; what is shown is half of it", workspace::RESET_CUT_SHORT);
       }
     }
     // A commit killed once it was the head left what it staged noted as staged: a command that
@@ -5464,18 +5544,13 @@ fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
       for path in agreed {
         staged.remove(&path);
       }
-      // The index first, as the files do not move: killed before HEAD moved, what is staged is
-      // HEAD's own, and nothing is lost of it (ninetieth round: HEAD moved first, and killed then,
-      // the reset was a mixed one, and the commit made again left out the files it added).
-      repo.set_staged(&staged)?;
-      crate::limits::die_at("soft-reset-between");
-      workspace::move_head(&mut repo.store, &mut repo.ws, target)?;
+      let staged = repo.one_kind_per_name(&staged);
+      repo.note_reset("soft", before, target, &staged)?;
+      repo.finish_reset()?;
     }
     _ => {
-      workspace::move_head(&mut repo.store, &mut repo.ws, target)?;
-      repo.set_staged(&Staged::new())?;
-      // The index is the commit's again: nothing is unmerged, and no merge is under way.
-      repo.end_merge();
+      repo.note_reset("mixed", before, target, &Staged::new())?;
+      repo.finish_reset()?;
     }
   }
   if let (Some(name), Some(target)) = (repo.branch(), target) {
@@ -9611,7 +9686,7 @@ fn merge(repo: Repo, args: &[&str]) -> Res<i32> {
     if args.len() != 1 {
       return unsupported(format_args!("merge {}` (--abort with anything beside it, which Git refuses)", args.join(" ")));
     }
-    if repo.merging().is_none() {
+    if repo.merging().is_none() && !workspace::aborting(&repo.ws).exists() {
       return fatal(128, "fatal: There is no merge to abort (MERGE_HEAD missing).");
     }
     return abort_merge(repo);
@@ -10361,7 +10436,11 @@ fn stopped_merge(repo: &mut Repo, their_changes: &[Change]) -> Res<workspace::Mo
 /// added: the merge would not have started over an edit to a file it had to write.
 fn abort_merge(mut repo: Repo) -> Res<i32> {
   let staged = repo.staged();
-  let mut paths: Vec<Vec<u8>> = staged.keys().cloned().chain(repo.unmerged()).collect();
+  // An abort cut short is finished: what it was putting back, and what it was removing, are
+  // what it noted, whatever of the merge's state it had let go of (ninety-first round).
+  let noted = std::fs::read_to_string(workspace::aborting(&repo.ws)).unwrap_or_default();
+  let noted_as = |kind: &str| -> Vec<Vec<u8>> { noted.lines().filter_map(|line| line.strip_prefix(kind)).filter_map(unhex).collect() };
+  let mut paths: Vec<Vec<u8>> = staged.keys().cloned().chain(repo.unmerged()).chain(noted_as("p ")).collect();
   paths.sort();
   paths.dedup();
   let (found, _) = workspace::status(&repo.ws, workspace::Look::Everywhere)?;
@@ -10395,8 +10474,11 @@ fn abort_merge(mut repo: Repo) -> Res<i32> {
       ),
     );
   }
-  let going: Vec<Vec<u8>> =
+  let mut going: Vec<Vec<u8>> =
     paths.iter().filter(|path| states.get(*path).is_some_and(|state| state.head.is_none() && state.staged().is_some())).cloned().collect();
+  going.extend(noted_as("g ").into_iter().filter(|path| states.get(path).is_some_and(|state| state.head.is_none())));
+  going.sort();
+  going.dedup();
   // Only what the abort puts back is written: a file the merge did not touch is left as it is on
   // disk, gone or not (twenty-seventh round: a directory of one, made a file, was taken to be in
   // the way of writing it back).
@@ -10429,14 +10511,21 @@ fn abort_merge(mut repo: Repo) -> Res<i32> {
     })
     .collect();
   workspace::keep_aside(&mut repo.store, &repo.ws, kept, crate::AUTHOR, "what was on disk before `git merge --abort`")?;
+  let note: String =
+    paths.iter().map(|path| format!("p {}\n", hex(path))).chain(going.iter().map(|path| format!("g {}\n", hex(path)))).collect();
+  crate::write_whole(&workspace::aborting(&repo.ws), note)?;
+  crate::limits::die_at("abort-noted");
   for path in &going {
     workspace::unplace(&repo.ws.root, path);
   }
   repo.set_staged(&Staged::new())?;
+  crate::limits::die_at("abort-staging-let-go");
   repo.end_merge();
+  crate::limits::die_at("abort-merge-ended");
   if !paths.is_empty() {
     workspace::restore(&mut repo.store, &repo.ws, &paths)?;
   }
+  let _ = std::fs::remove_file(workspace::aborting(&repo.ws));
   Ok(0)
 }
 

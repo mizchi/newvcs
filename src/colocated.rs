@@ -604,6 +604,7 @@ fn mirror(store: &mut Store, ws: &Workspace, was: Option<Id>) -> Result<PutBack>
       "The files are as nv has them, and Git was not brought along to them.\nOnce no Git is running here (remove the lock if one was stopped and left it), the next `nv commit` brings Git along.",
     )
   })?;
+  crate::limits::die_at("mirror-held");
   // Where Git is, now that no commit of Git's can be made: where the two last agreed, or Git moved
   // before the lock was taken, and that is taken in first by the next command.
   let (_, git_was) = git_head(&ws.root);
@@ -2139,7 +2140,20 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
         // Given to Git and not yet under its name, by a command that failed or was killed between
         // the two, it is in Git's objects all the same (a reviewer of the pull request: the next
         // command found it there and made no branch, and nothing named nv's commit any more).
-        && (!git_has(store, &root, &mine) || std::fs::read_to_string(meta(&root, KEEPING)).is_ok_and(|noted| noted.trim() == hex(&mine)))
+        && (!git_has(store, &root, &mine)
+          || std::fs::read_to_string(meta(&root, KEEPING)).is_ok_and(|noted| noted.trim() == hex(&mine))
+          // Handed to Git by a bringing along that went no further (Git committed before its
+          // lock was taken, or it was killed holding it): Git has it under nv's name only, and it
+          // is no commit of Git's (ninety-first round: a push's catching up was then taken for a
+          // going back, the ref's change in Git's commit for a revert, and the old version was
+          // put back and published).
+          // Only where it went forward to the ref as it was last seen, which the point the two last
+          // agreed is short of: what a going back handed over is not the server's.
+          || (mirroring_names(store, &root, &mine)
+            && match ws.pushed {
+              Some(seen) => holds(store, mine, seen)? && !was.map_or(Ok(false), |was| holds(store, was, seen))?,
+              None => false,
+            }))
       {
         let name = format!("refs/heads/nv-kept-{}", &hex(&mine)[..8]);
         // Git's id of a commit needs every version of a file the ref went through, where a sync
@@ -2148,6 +2162,9 @@ fn follow_as(store: &mut Store, ws: &mut Workspace, move_git: bool) -> Result<Op
         crate::write_whole(&meta(&root, KEEPING), format!("{}\n", hex(&mine))).map_err(|e| e.to_string())?;
         crate::git::export(store, &mine, &root, &name)?;
         let _ = std::fs::remove_file(meta(&root, KEEPING));
+        if mirroring_names(store, &root, &mine) {
+          let _ = run_git(&root, &["update-ref", "-d", "refs/nv/mirroring"]);
+        }
         kept = Some(name);
       }
       let mut put_back: Vec<String> = Vec::new();
@@ -2582,6 +2599,12 @@ fn git_has(store: &mut Store, root: &Path, id: &Id) -> bool {
       .status()
       .is_ok_and(|status| status.success())
   })
+}
+
+/// Whether nv's own name for a commit it is handing to Git (`refs/nv/mirroring`) names `id`.
+fn mirroring_names(store: &mut Store, root: &Path, id: &Id) -> bool {
+  let Some(oid) = store.git_of(id) else { return false };
+  run_git(root, &["rev-parse", "-q", "--verify", "refs/nv/mirroring^{commit}"]).is_ok_and(|named| named.trim() == hex(&oid))
 }
 
 /// `follow`, as a command: the exit code says whether they are in step now.

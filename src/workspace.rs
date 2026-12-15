@@ -5166,8 +5166,38 @@ pub fn not_moved_half(ws: &Workspace) -> Result<()> {
       "a `git {command}` was cut short while it was writing files here: the next `nv git` command that changes anything (`nv git {command}` again, say) finishes it, and nothing is recorded until then"
     ));
   }
+  if resetting(ws).exists() {
+    return Err(RESET_CUT_SHORT.to_string());
+  }
+  if aborting(ws).exists() {
+    return Err(ABORT_CUT_SHORT.to_string());
+  }
   Ok(())
 }
+
+/// The note `git merge --abort` writes once it has kept what is on disk and before it writes
+/// anything: the paths it puts back as HEAD has them, and those it removes. Killed in between, the
+/// merge may still be under way with what was staged let go of, and a commit would conclude it
+/// with none of the other side's changes (ninety-first round). Nothing is committed or recorded
+/// until `merge --abort` again finishes it.
+pub fn aborting(ws: &Workspace) -> PathBuf {
+  ws.root.join(META).join("git-aborting")
+}
+
+pub const ABORT_CUT_SHORT: &str = "a `git merge --abort` was cut short while it was putting files back: `nv git merge --abort` again finishes it, and nothing is committed or recorded until then";
+
+/// The note a `git reset` that moves HEAD and leaves the files (`--soft`, `--mixed`) writes before
+/// either: what HEAD was and goes to, and what is staged once it is there. Killed between its
+/// writes, HEAD and the staging are of two different commits, and the staging read against the
+/// wrong one stages what nobody staged or lets go of what was (ninety-first round: a mixed reset
+/// kept the staging on the commit it went to, and a soft one dropped what agreed with it). The
+/// next `nv git` command that changes anything finishes it from the note; nothing is recorded
+/// until then.
+pub fn resetting(ws: &Workspace) -> PathBuf {
+  ws.root.join(META).join("git-resetting")
+}
+
+pub const RESET_CUT_SHORT: &str = "a `git reset` was cut short between moving HEAD and what is staged: the next `nv git` command that changes anything finishes it, and nothing is recorded until then";
 
 /// The command of a move cut short, if one was.
 pub fn moved_half(ws: &Workspace) -> Option<String> {
@@ -9528,7 +9558,11 @@ fn half_unfolded(store: &mut Store, ws: &Workspace) -> Result<()> {
     if !crate::manifest::in_view(&ws.prefixes, &path, true) {
       continue;
     }
-    let committed = base.map_or(Ok(None), |at| crate::manifest::lookup(store, at, &path))?;
+    // A file's entry, or none: the index holds files, and a directory the commit has where the
+    // snapshots have a file is its files, each a path of the diff (ninety-first round: the
+    // directory's own entry was put in the index under its name, and `commit -am` published the
+    // file that had taken its place).
+    let committed = base.map_or(Ok(None), |at| crate::manifest::lookup(store, at, &path))?.filter(|entry| !entry.is_dir());
     if index.get(&path).map(|known| known.entry) == committed {
       continue;
     }

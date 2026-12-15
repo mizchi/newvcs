@@ -8661,3 +8661,50 @@ from new probes and a fuzzer, and the regressions of earlier rounds.
   still lacks, and takes them over`, in `server/test/worker.test.ts`).
 
 Work was lost beside Git and in the snapshots, and the ninetieth round is not counted as clean.
+
+## The ninety-first round
+
+Four reviewers on 6b2ac44, in the safe range. Beside Git: about 230 runs and 2,500 commands of a
+random tester against a Git twin and of directed scripts, with about 81 kills. Many writers: 132
+seeds, 68,280 commands, 976 kills, 8,925 pushes, 4,904 syncs (about 45 of 75 minutes; the machine
+restarted). Snapshots: about 1,014,000 commands, 17,141 kills and 377 twin seeds. The server: about
+35,000 requests to about 1,500 repositories, the regressions of earlier rounds among them.
+
+- **Beside Git**:
+  - **Work lost.** A `git commit -am` made while a push caught up, before the push took Git's
+    index lock, or after a push killed holding it whose lock the user removed: the next push took
+    the user's commit, on top of what the push had handed to Git, for a revert of the ref's change,
+    and the ref lost it. A commit of Git's on what the workspace published, named
+    `refs/nv/mirroring`, is taken as the user's
+    (`beside_git_a_commit_of_git_s_while_a_push_catches_up_keeps_the_ref_s_change`).
+  - `docs/git.md` said the index lock is held "as `git pull` holds it"; Git lets go of it before
+    its branch moves. Said as it is, with the Git commands the lock does not hold off.
+  - Not fixed, in `TODO.md`: a Git move that takes no index lock in the window; `git switch -c` in
+    the window; what is said of a lock a killed command left; a sync killed holding the lock.
+- **Snapshots, restores and kills**:
+  - **Work lost.** A mixed reset killed once HEAD had moved kept the old staging on the new HEAD,
+    and a commit of one file published the one the reset had unstaged; a soft reset killed once it
+    had written the staging and before HEAD moved dropped the staged paths that agreed with the
+    commit it went to (the order the ninetieth round chose). Both write a note first
+    (`.nv/git-resetting`), the next `nv git` command that writes finishes the reset from it, a
+    look says it is half done, and nv's own commands that record refuse until then
+    (`a_soft_reset_killed_between_its_writes_is_finished_as_it_was_meant`,
+    `a_mixed_reset_killed_between_its_writes_is_finished_as_it_was_meant`).
+  - **Work lost**, a regression of the ninetieth round: a directory made a file and recorded was
+    published by `nv git commit -am`, which Git leaves untracked: the snapshots set aside were
+    taken for ones half taken up again, and the directory's own entry was put in the index under
+    its name (`a_directory_made_a_file_and_recorded_is_left_untracked_by_commit_a`).
+  - `nv git merge --abort` killed in its writes left the merge under way with nothing staged, and
+    nothing said so; `nv git commit` then concluded a merge with none of the other side's changes.
+    It writes a note first (`.nv/git-aborting`), everything that commits refuses until
+    `merge --abort` again finishes it
+    (`a_merge_abort_killed_in_its_writes_is_finished_before_anything_commits`).
+  - Not fixed, in `TODO.md`: a staged resolution dropped by `merge --abort` (as Git drops it); a
+    merge commit killed before the merge's state is removed; an exit code of `restore --staged`.
+- **Many writers**, against a model of the ref: nothing lost. Not fixed, in `TODO.md`: the words of
+  a resent `push --flatten`.
+- **The server, given its address and nothing else**: nothing lost or read. Three waits one write
+  key can make every repository share, each 7–19 s on `cf dev`; in `docs/limitations.md` and
+  `TODO.md`, not fixed.
+
+Work was lost beside Git and in the snapshots, and the ninety-first round is not counted as clean.

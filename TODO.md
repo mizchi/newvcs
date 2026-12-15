@@ -1,5 +1,30 @@
 # TODO
 
+## From the ninety-first round
+
+- Beside Git, a Git command that takes no index lock (`git reset --soft`, `git update-ref`, a
+  commit with another `GIT_INDEX_FILE`) in the window of a sync or `before-sync`: Git's index is
+  written for nv's move and HEAD is not, and Git's raw "cannot lock ref" message is what is said.
+- Beside Git, `git switch -c side` in a sync's window: the move of Git's branch moves `side`,
+  where the sync was bringing `main` along.
+- Beside Git, what is said of a lock left by a killed command: `nv check` blames a killed
+  `nv commit` where a push was killed, says "both moved" where both are on the same commit, and the
+  lock file's text names the wrong command.
+- Beside Git, a sync killed holding Git's index lock, the lock removed by the user and a commit
+  made: files are left untracked, and every sync after it is refused.
+- `nv git merge --abort` drops a resolution that was staged before it, as Git's does; Git's
+  `reset --merge` keeps an unstaged edit, and so does nv.
+- `nv git commit` concluding a merge, killed once the merge commit is HEAD and before the merge's
+  state is removed: the merge is said to be under way, and a commit made then is a second, empty
+  merge commit (Git killed at the same point does the same).
+- `nv git restore --staged -- b` of a path in neither HEAD, the staging nor the files, after a long
+  history of kills (twin seed 517), exits 0 where Git says the pathspec matched nothing.
+- `nv push` of a held `push --flatten` that the server had not answered says "under ids of the
+  server's making… catching up" and then "pushed 2 commits: 2 as they were".
+- The server: the three waits under "Three waits one write key can make every repository share"
+  in `docs/limitations.md` (an adoption above a chain of wide directories, a refused push of a
+  link checked first, the first link to land).
+
 ## From the ninetieth round
 
 - Beside Git, a sync killed after it kept what Git had staged as a state, and before Git's branch
@@ -16,7 +41,6 @@
 - `nv git merge` says "branch 'main' moved while this command ran" where another workspace on the
   same store moved it before; `nv git commit` says it right, and `nv git reset --hard` moves the
   shared branch without a word.
-- The server: the cost of an adoption that walks a chain of wide directories handed over before.
 
 ## From the eighty-ninth round
 

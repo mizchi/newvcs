@@ -956,13 +956,22 @@ There Git is Git:
 The one way nv moves first is `nv sync`, which brings commits from a
 server; Git's branch, and its index for the paths that changed, are then
 brought along in the same command. Git's index lock is held from the look
-at what Git has staged to the move of Git's branch, as `git pull` holds
-it: a `git add` or `git commit` meanwhile is refused by Git, and its
-version stays on disk. The branch moves only from where it was when the
+at what Git has staged to the move of Git's branch, which is longer than
+`git pull` holds it (Git lets go of its index before its branch moves): a
+`git add` or `git commit` meanwhile is refused by Git, and its version
+stays on disk. A Git command that takes no index lock (`git reset
+--soft`, `git update-ref`, a commit with another `GIT_INDEX_FILE`) is not
+held off: the move of Git's branch is then refused, with Git's own
+"cannot lock ref" message, and the next command takes Git's move in. The branch moves only from where it was when the
 lock was taken; a commit of Git's made before is taken in by the next
 command, and Git brought along then (ninetieth round: a `git add` in the
 gap was replaced by nv's version, and a `git commit` was left on no
-branch).
+branch). A commit of Git's made while a push catches up, before the lock,
+on top of what the push handed to Git and named `refs/nv/mirroring`, is
+the user's on what the workspace published, not a revert of the ref's
+change: the next push or sync keeps the ref's change under it
+(ninety-first round: the next push took the ref's change back, also after
+a push killed holding the lock, whose lock the user removed).
 
 A workspace publishes from one branch: the one Git is on when it is
 joined to its ref (`nv remote`), noted in `.nv/publishes-from` (with Git

@@ -7729,6 +7729,39 @@ fn beside_git_what_git_does_while_it_is_brought_along_is_refused_or_kept() {
   }
 }
 
+/// Ninety-first round: a `git commit -a` made while a push caught up, after nv had written the
+/// ref's change and handed its commit to Git, and before it took Git's index lock (or after a push
+/// killed holding the lock, the lock removed as Git says). The push said Git committed while nv
+/// wrote; the next command took the push's catching up for a going back, called the ref's change in
+/// Git's commit a revert nobody asked for, and put the old version back; followed as advised, the
+/// other writer's change was taken off the ref.
+#[test]
+fn beside_git_a_commit_of_git_s_while_a_push_catches_up_keeps_the_ref_s_change() {
+  // And the same in the window of `nv restore . before-sync`, which goes back: there the ref's
+  // change Git's commit took in is a revert of it, and is put back (a first fix of this round took
+  // the going back for a catching up, and the revert was published).
+  let cases = [
+    ("slow", "MARK=$PWD/../mark NV_REAL_GIT=$PWD/../slowgit", "push ."),
+    ("killed", "NV_DIE_AT=mirror-held", "push ."),
+    ("back", "MARK=$PWD/../mark NV_REAL_GIT=$PWD/../slowgit", "sync . >/dev/null && $NV restore . before-sync"),
+  ];
+  for (n, (how, env, run)) in cases.iter().enumerate() {
+    let Some((root, url)) = shared_file(&format!("git-commit-in-push-catch-up-{n}")) else { return };
+    let wait = match *how {
+      "killed" => "while ! grep -q '^end$' ../push.out; do sleep 1; done; rm -f .git/index.lock",
+      _ => "while [ ! -e ../mark ]; do sleep 0.1; done",
+    };
+    let (code, said) = script(
+      &root,
+      &format!(
+        "printf '#!/bin/sh\ncase \" $* \" in *\" update-ref refs/nv/mirroring \"*) touch \"$MARK\"; sleep 2 ;; esac\nexec {{git}} \"$@\"\n' > slowgit && sed -i \"s|{{git}}|$(command -v git)|\" slowgit && chmod +x slowgit && git clone -q repo c && cd c && echo u0 > u.txt && git add u.txt && $NV adopt . >/dev/null && $NV remote . {url} main && $NV commit . u >/dev/null && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && echo b1 > b.txt && git add b.txt && git commit -qm lb && $NV status . >/dev/null && cd ../c && echo theirs > a.txt && $NV commit . theirs >/dev/null && $NV push . >/dev/null && cd ../d && ( ({env} NV_NO_WATCH=1 $NV {run} > ../push.out 2>&1; echo end >> ../push.out) & ) && {wait} && echo U > u.txt && git commit -qam user && while ! grep -q '^end$' ../push.out; do sleep 1; done && ($NV push . >/dev/null 2>&1 || ($NV commit . next >/dev/null 2>&1; $NV push . >/dev/null 2>&1) || ($NV sync . >/dev/null 2>&1; $NV commit . fix >/dev/null 2>&1; $NV push . >/dev/null 2>&1); true) && cd ../c && $NV sync . >/dev/null 2>&1; echo a=$(cat a.txt) b=$(cat b.txt) u=$(cat u.txt)"
+      ),
+    );
+    assert_eq!(code, 0, "{how}: {said}");
+    assert!(said.contains("\na=theirs b=b1 u=U\n"), "{how}: the ref lost a change: {said}");
+  }
+}
+
 /// Seventy-second round: in a sync's window Git ran a cherry-pick of two whose first step moved
 /// HEAD and whose second stopped on another file, with a file the ref had changed staged clean.
 /// The sync's end put the file "back as Git's commit has it", HEAD's, over the version the second
