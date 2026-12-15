@@ -9608,6 +9608,11 @@ pub fn mark_name(name: &str) -> Result<()> {
   if name.len() >= 6 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
     return Err(format!("`{name}` cannot be a name: six hex digits or more is taken for the start of a state's id"));
   }
+  // The states a check passed are named so (`nv check`): a mark of the name would be written over
+  // by the next check that passes, unsaid (ninety-ninth round).
+  if name.len() > 11 && name.as_bytes()[..11].eq_ignore_ascii_case(b"checkpoint-") {
+    return Err(format!("`{name}` cannot be a name: `checkpoint-<name>` names the state a check passed, and the next check writes it"));
+  }
   if !plain || ["base", "pushed", "before-sync", BEFORE_UNDO].iter().any(|kept| kept.eq_ignore_ascii_case(name)) {
     return Err(format!(
       "`{name}` cannot be a name: letters, digits, `-`, `_` and `.` only, up to 64, and it may not begin with `.`; nor `base`, `pushed`, `before-sync` or `{BEFORE_UNDO}`"

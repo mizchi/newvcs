@@ -5049,6 +5049,20 @@ fn a_mark_cannot_take_a_name_restore_takes_for_the_start_of_an_id() {
   ok(&dir, "$NV mark . deadbeefz >/dev/null && $NV mark . abc >/dev/null");
 }
 
+/// Ninety-ninth round: `nv mark <dir> checkpoint-unit` was taken, and a passed check of `unit`
+/// then wrote its state over the mark's, unsaid. `checkpoint-` names are the checks' own.
+#[test]
+fn a_mark_cannot_take_a_name_a_check_gives() {
+  let dir = workspace("mark-checkpoint-name");
+  for name in ["checkpoint-unit", "Checkpoint-x"] {
+    let (code, said) = code_of(&dir, &format!("echo two > a.txt && $NV mark . {name}"));
+    assert_ne!(code, 0, "{said}");
+    assert!(said.contains("checkpoint-"), "{said}");
+    assert!(!dir.join(".nv/marks").join(name).exists(), "{said}");
+  }
+  ok(&dir, "$NV mark . checkpoint >/dev/null && $NV mark . my-checkpoint-x >/dev/null");
+}
+
 /// A restore cut short twice, the second time after it kept what the files had become: a path
 /// that had been a file and is a directory again, holding the state's files, is not a file gone.
 /// The run that finished it took `sub` for a removal, and the next snapshot dropped `sub/` from

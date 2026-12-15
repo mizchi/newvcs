@@ -6,7 +6,7 @@
   the server's "(yours: ...)" wording.
 - Snapshots and kills (the states reviewer's `r99/states/p99/`), no loss:
   - Class 4: "What was on disk ... kept" said twice; "left as they were" for a file that already
-    holds the state's bytes; `nv mark` takes `checkpoint-<name>`; a path over 1,024 bytes stops
+    holds the state's bytes; a path over 1,024 bytes stops
     snapshots of everything else.
 - Beside Git (class 4): `reconcile` after a cut `restore . pushed` speaks of a sync; SIGXFSZ kills
   nv instead of a "File too large"; a `before-sync` that takes a link away takes 12 s.
@@ -261,8 +261,8 @@
   system was at hand.
 - A cut restore finished while a writer saved into the directory it was making lost one save
   once (race85 seed 1069, 1 in 380); 1,620 targeted runs did not bring it back.
-- Snapshots: a refused name such as `g\` does not say the backslash is why; `checkpoint-x` is
-  taken as a mark's name; `W/.nv` is taken as a directory of the workspace.
+- Snapshots: a refused name such as `g\` does not say the backslash is why; `W/.nv` is taken as
+  a directory of the workspace.
 - `r81p0/p1-advice-nonlast.sh` still reports its advice message gone (`k-message-gone`).
 
 ## From the eighty-fourth round
