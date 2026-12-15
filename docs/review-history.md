@@ -8882,3 +8882,41 @@ ran in that window was run again.
 
 Work was lost beside Git and among many writers, and the ninety-fifth round is not counted as
 clean.
+
+## The ninety-sixth round
+
+Four reviewers on d2c5927, in the safe range. Beside Git: 180 combinations of the matrix, about
+4,500 commands and 150 kills, and the targeted scripts. Many writers: 98 seeds of a random tester
+with a model of the ref, 63,604 commands and 836 kills. Snapshots: about 1.1 million commands and
+35,000 stops. The server: about 5,000 to 8,000 requests.
+
+- **Beside Git**, each lost work:
+  - `before-sync` (or `restore pushed`) wrote Git's index, and its move of Git's branch was then
+    refused, because Git's branch had been moved without the index's lock (`git commit-tree` and
+    `git update-ref`). Git's index was left with the going back staged, `nv check` said the two
+    were in step, and the next `git commit` published the revert. Git's index is now given back
+    as it was before the restore wrote it, and the refusal says so where it cannot be
+    (`beside_git_a_refused_move_of_head_leaves_git_s_index_as_it_was`; new pause point
+    `mirror-looked`).
+  - Not fixed, in `TODO.md` and `docs/limitations.md`: a race with no kill, a `git reset --soft`
+    to a commit below and a commit made while `before-sync` places its files (two runs in twelve
+    under load, none in forty-eight here).
+- **Many writers**, against a model of the ref, each lost work:
+  - The way out of a refused merge left out the workspace's own commit where another writer's
+    commit made its change among others, and followed, took it off unsaid. A commit that makes
+    more than one's own is now one's own copy only where this workspace pushed it
+    (`beside_git_a_refused_merge_names_its_own_commit_another_writer_s_makes_among_others`).
+  - Two writers of one identity made the same commit in the same second. The first's push never
+    reached the server, the second's landed it, and the first withdrew its sending, was told the
+    commit had landed, took it back as its own and pushed, and the second's change left the ref.
+    The server now answers a withdrawal by sending: a commit on the ref only from other sendings
+    is `{"withdrawn":true,"onRef":true}`, and the client takes it as the ref's
+    (`a_commit_another_writer_landed_under_the_same_id_is_not_taken_back_as_one_s_own`). Where
+    the first's own push landed it, it is the first's to take back; in `docs/limitations.md`.
+- **Snapshots, restores and kills**: nothing lost. `nv restore w ~1` killed early and run again
+  goes one state further back; in `TODO.md`. The reviewer stopped every `nv watch` on the machine
+  (`pkill -f "nv watch"`), other rounds' and the user's among them.
+- **The server, given its address and nothing else**: nothing lost or read.
+
+Work was lost beside Git and among many writers, and the ninety-sixth round is not counted as
+clean.

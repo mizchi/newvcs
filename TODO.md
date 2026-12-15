@@ -1,5 +1,22 @@
 # TODO
 
+## From the ninety-sixth round
+
+- Beside Git, `nv restore . before-sync` with no kill, while it places its files, and a `git
+  reset --soft` to a commit below and a commit made then: the restore takes in the reset, writes
+  on top, and the next commit publishes the revert of the ref's change. Seen in two runs of twelve
+  under load (the beside-Git reviewer's `f1-before-sync-killed-reset-below.sh none xsoft place`);
+  the same window as the ninety-fifth round's `updref` race below.
+- Beside Git, a restore whose move of Git's branch is refused gives Git's index back as it was. A
+  restore killed between writing Git's index and that move leaves the index with nv's version of
+  the paths it changed staged, and `.nv/git-index-before-mirror.<pid>` behind.
+- `nv restore w ~1` killed after it kept what was on disk and before it wrote, run again, goes one
+  state further back than meant: the kept state is now `~0`. A killed `nv commit` shifts `~1` the
+  same way (the snapshots reviewer's
+  `repro-a-restore-tilde-killed-early-again-names-newer-state.sh`).
+- A push whose commit another writer of the same identity made again, and which takes a commit
+  back, does not name what it took back (the many-writers reviewer's `samewords.sh same`).
+
 ## From the ninety-fifth round
 
 - Beside Git, `nv restore . before-sync` with no kill, while it places its files, and a `git

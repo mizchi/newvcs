@@ -778,7 +778,7 @@ impl Workspace {
   /// not read from these files.
   fn note_converted(&self, what: &str) -> Result<()> {
     match what {
-      "sync" | "landed" | "fork" => Ok(()),
+      "sync" | "landed" | "fork" | "theirs" => Ok(()),
       _ => crate::eol::note_if_converted(&self.root),
     }
   }
@@ -800,14 +800,20 @@ impl Workspace {
   /// checkout of this workspace's store, and then made again here, was taken for someone else's,
   /// and what the commit made again took back stayed on the ref). Not those it set aside since
   /// (`restore pushed`): given up here, what brings them to the ref is somebody else's doing.
+  /// Nor one the server said another writer landed, the same commit object made there too, where
+  /// this workspace's own sending of it did not land (ninety-sixth round).
   pub fn pushed_from_here(&self) -> std::collections::HashSet<String> {
     let operations = self.operations();
     let since = operations.iter().rposition(|(_, what, _)| what == "fork").map_or(0, |at| at + 1);
     let kept = operations.iter().rposition(|(_, what, _)| what == "set-aside").map_or(since, |at| (at + 1).max(since));
+    let theirs: std::collections::HashSet<&String> =
+      operations[since..].iter().filter(|(_, what, _)| what == "theirs").map(|(_, _, id)| id).collect();
     operations[since..]
       .iter()
       .enumerate()
-      .filter(|(at, (_, what, _))| what == "pushed" || what == "landed" || (what == "commit" && since + at >= kept))
+      .filter(|(at, (_, what, id))| {
+        what == "pushed" || what == "landed" || (what == "commit" && since + at >= kept && !theirs.contains(id))
+      })
       .map(|(_, (_, _, id))| id.clone())
       .collect()
   }

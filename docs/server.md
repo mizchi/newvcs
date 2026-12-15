@@ -189,8 +189,12 @@ before:
   amend, a soft reset and a commit made again), or a sync put them on a
   newer tip, the client does not send them again: it asks
   `POST /<o>/<r>/withdraw/<ref>?sent=<id of the last commit sent>&sending=<its name>`,
-  with no body, which answers `{"landed":true}` where any push landed that
-  commit, as it was sent or made again on a newer tip, or
+  with no body, which answers `{"landed":true}` where a push of that
+  sending, or a push that named no sending, landed that commit, as it was
+  sent or made again on a newer tip; `{"withdrawn":true,"onRef":true}`
+  where the commit is on the ref only from other sendings (a writer of the
+  same identity that made the same commit: the client takes it as the
+  ref's, not its own; ninety-sixth round); or
   `{"withdrawn":true}`, and from then on refuses that sending, all of it,
   whichever of its commits named it (409, `"status":"withdrawn"`), whenever
   it comes, before anything of it is written to the bucket. A push of it

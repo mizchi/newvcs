@@ -14205,6 +14205,37 @@ fn beside_git_a_refused_merge_names_its_own_commit_that_says_what_one_of_the_ref
   assert!(said.contains("\"wip\""), "the workspace's own commit is not named: {said}");
 }
 
+/// Ninety-sixth round (many writers), beside Git: a commit of the workspace's own, never pushed,
+/// whose one change was also one of several of another writer's commit on the ref, was taken for
+/// that commit's copy and left out of the refused merge's way out; the other writer then took the
+/// file back, and following the way out left it on neither the ref nor the disk. Git's patch ids
+/// keep it: only the workspace's own push makes its commit again with more besides.
+#[test]
+fn beside_git_a_refused_merge_names_its_own_commit_another_writer_s_makes_among_others() {
+  let Some((root, url)) = shared_file("refused-merge-among-others") else { return };
+  let mut ann = Peer::new(&root, "ann", &[], &url);
+  ann.write("b.txt", "b1\n");
+  ann.commit("start");
+  ann.push().unwrap();
+  let (code, said) = script(
+    &root,
+    &format!(
+      "for w in c d; do git clone -q repo $w && (cd $w && git config user.name $w && git config user.email $w@example.com && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null) || exit 1; done \
+       && cd c && echo X1 >> a.txt && git commit -qam X1 && $NV push . >/dev/null && git rev-parse HEAD > ../x \
+       && cd ../d && $NV sync . >/dev/null && echo Y1 >> b.txt && git commit -qam Y1 && $NV push . >/dev/null \
+       && cd ../c && $NV sync . >/dev/null && git checkout -q -b z && echo Z > z.txt && git add z.txt && git commit -qm wip && git checkout -q main \
+       && git merge -q --no-ff --no-edit z && k=$(git rev-parse HEAD) && git branch -q -D z \
+       && git reset -q --hard $(cat ../x) && echo X2 > x2.txt && git add x2.txt && git commit -qm X2 && git merge -q --no-edit $k \
+       && cd ../d && $NV sync . >/dev/null && echo Z > z.txt && echo W > w.txt && git add -A && git commit -qm 'Y adds z and w' && $NV push . >/dev/null \
+       && git rm -q z.txt && git commit -qm 'Y drops z' && $NV push . >/dev/null"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = script(&root.join("c"), "$NV sync .");
+  assert_eq!(code, 2, "{said}");
+  assert!(said.contains("\"wip\""), "the workspace's own commit is not named: {said}");
+}
+
 /// Ninety-fifth round (many writers), beside Git: the ref's copy of a merge sent with `nv push
 /// --flatten` was not seen as the copy of the commit the merge joined; named to be made again,
 /// `git cherry-pick` of it put back a line another writer had since taken off the ref.
@@ -14308,6 +14339,79 @@ fn beside_git_a_merge_of_git_s_after_a_sync_killed_at_its_end_keeps_the_ref_s_ch
   ann.sync().unwrap();
   assert_eq!(ann.read("m").as_deref(), Some("A\n"), "{said}");
   assert_eq!(ann.read("u").as_deref(), Some("U\n"), "{said}");
+}
+
+/// Ninety-sixth round: `nv restore . before-sync` wrote Git's index for its going back, and its
+/// move of HEAD was refused, because Git's branch had moved meanwhile without the index lock
+/// (`git commit-tree` and `git update-ref`). Git's index was left with the going back staged: once
+/// Git's commit was taken in, `nv check` said "in step", and the next ordinary `git commit` took
+/// the ref's change off it and was published.
+#[test]
+fn beside_git_a_refused_move_of_head_leaves_git_s_index_as_it_was() {
+  let Some((root, url)) = shared_file("refused-head-move-index") else { return };
+  let mut ann = Peer::new(&root, "ann", &[], &url);
+  ann.write("m", "1\n");
+  ann.commit("start");
+  ann.push().unwrap();
+  let (code, said) = script(
+    &root,
+    &format!(
+      "git clone -q repo c && cd c && git config user.name c && git config user.email c@example.com && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && echo c1 > c1 && git add c1 && git commit -qm lc1"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  ann.write("m", "A\n");
+  ann.write("n", "N\n");
+  ann.commit("a1");
+  ann.push().unwrap();
+  // Git's commit of u made from an index of its own, as a tool might, while the restore holds
+  // Git's index; Git's index of the workspace is what a plain `git commit-tree` leaves it.
+  let (_, said) = script(
+    &root.join("c"),
+    "$NV sync . >/dev/null 2>&1; git rev-parse HEAD > ../synced; \
+     NV_PAUSE_AT=mirror-looked $NV restore . before-sync > ../restore.out 2>&1 & held=$!; sleep 1; \
+     echo U > u && t=$(GIT_INDEX_FILE=../ix sh -c 'git read-tree HEAD && git update-index --add u && git write-tree') && \
+     git update-ref refs/heads/main $(git commit-tree $t -p HEAD -m user); \
+     wait $held; cat ../restore.out; \
+     $NV reconcile . 2>&1; git status --porcelain --untracked-files=no -- m n > ../staged; \
+     echo B > b && git add b && git commit -qm more && $NV push . 2>&1",
+  );
+  let staged = std::fs::read_to_string(root.join("staged")).unwrap();
+  assert_eq!(staged, "", "{said}");
+  ann.sync().unwrap();
+  assert_eq!(ann.read("m").as_deref(), Some("A\n"), "{said}");
+  assert_eq!(ann.read("n").as_deref(), Some("N\n"), "{said}");
+  assert_eq!(ann.read("b").as_deref(), Some("B\n"), "{said}");
+}
+
+/// Ninety-sixth round (many writers): two writers of one identity made the same change on the same
+/// tip in the same second, one commit object and one id. The first one's push never reached the
+/// server; the second's landed it. The first took its commit back and committed again: the server
+/// answered its withdrawal as landed, for the commit was on the ref, and the push that followed
+/// took the other writer's change off the ref as the first one's own taken back.
+#[test]
+fn a_commit_another_writer_landed_under_the_same_id_is_not_taken_back_as_one_s_own() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("twin-commit");
+  let same = "GIT_AUTHOR_NAME=dev GIT_COMMITTER_NAME=dev GIT_AUTHOR_DATE='1700000000 +0000' GIT_COMMITTER_DATE='1700000000 +0000'";
+  let (_, said) = run(
+    "w1",
+    &format!(
+      "echo Z > z.txt && $NV git add z.txt && {same} $NV git commit -qm wip && (NV_DIE_AT=push-noted $NV push . >/dev/null 2>&1; true)"
+    ),
+  );
+  let (code, more) = run("w2", &format!("echo Z > z.txt && $NV git add z.txt && {same} $NV git commit -qm wip && $NV push . >/dev/null"));
+  assert_eq!(code, 0, "{said}{more}");
+  assert_eq!(run("w1", "$NV git rev-parse HEAD").1, run("w2", "$NV git rev-parse HEAD").1, "one commit object");
+  let (_, said) = run(
+    "w1",
+    "$NV git reset -q --hard HEAD~1 && echo X2 > x2.txt && $NV commit . X2 >/dev/null && ($NV push . || ($NV sync . && $NV push .))",
+  );
+  let (_, got) = run("w2", "$NV sync . >/dev/null; cat z.txt x2.txt");
+  assert_eq!(got, "Z\nX2\n", "{said}");
 }
 
 /// Seventy-ninth round: the writer committed a change to L and the ref changed the same line; a

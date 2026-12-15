@@ -30,7 +30,8 @@
 //                                     -> the first one the ref's history holds, and its position | 404
 //   POST /<owner>/<repo>/withdraw/<ref>?sent=<id>&sending=<hex>  -> { landed: true } | { withdrawn: true }:
 //                                     a push not heard back from, by one of its commits and the sending
-//                                     the push named; withdrawn, no commit of that sending ever lands
+//                                     the push named; withdrawn, no commit of that sending ever lands;
+//                                     `onRef: true` with it where the commit is on the ref by another's push
 //   GET  /<owner>/<repo>/refs/<ref>           -> { tip, seq } | 404
 //   GET  /<owner>/<repo>/log/<ref>?after=N    -> ids of the commits since
 //   GET  /<owner>/<repo>/divergent/<ref>      -> pushes kept aside

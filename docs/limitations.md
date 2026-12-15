@@ -136,6 +136,11 @@
   before-sync` places its files, with nothing killed: about one run in sixteen, the restore
   finishes without seeing Git moved, Git's commit holds what the restore wrote, and the next push
   publishes the revert of the ref's change (ninety-fifth round). Not done.
+- Beside Git, a `git reset --soft` to a commit below and a commit made on it while `nv restore
+  <dir> before-sync` places its files, with nothing killed: two moves of Git's in the restore's
+  window, of which the restore takes in the first and writes its files on top, and the next commit
+  publishes the revert of the ref's change. Seen twice in twelve runs under load by a reviewer,
+  never in forty-eight runs here (ninety-sixth round). Not done.
 - Beside Git, a `git commit` made while `nv restore <dir> before-sync` (or `pushed`) writes can
   hold the files as nv had written them, a revert of what Git's commit stands on. nv cannot
   rewrite Git's commit: it puts those files back on disk as they were where the two last agreed,
@@ -1636,6 +1641,15 @@
   its work aside, until it has a key that may write (`nv key <url>`), with which the push sent
   again lands or is withdrawn (seventy-eighth round). Under a ref's rule the withdrawal is taken,
   and the workspace is not held.
+- Two workspaces of one identity that make the same commit, with the same message in the same
+  second on the same parent, make one commit object. The server takes it from whichever push of it
+  lands first, and that workspace owns it: another's identical push lands nothing, and is told the
+  commit is on the ref. Where the other's push landed it first, a withdrawal by a workspace whose
+  sending never arrived is answered as one of a commit someone else put there, and the workspace
+  takes it as the ref's (ninety-sixth round). Where the first workspace's own push landed it, and
+  that workspace then takes it back (`nv restore pushed` and a push), the commit leaves the ref for
+  both, the other's change with it. Two writers that share an identity and a clock are one writer
+  to Git, and to nv.
 
 ## Teams (mizchi/newvcs#98)
 

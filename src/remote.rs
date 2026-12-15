@@ -843,7 +843,7 @@ fn find_place(store: &mut Store, ws: &mut Workspace, url: &str, name: &str) -> R
 fn unheard_withdrawn(ws: &Workspace, url: &str, name: &str) -> Result<&'static str> {
   if let Some((_, last)) = workspace::unheard_push(ws)
     && let Some(sending) = workspace::unheard_sending(ws)
-    && withdrawn(url, name, &last, &sending)?
+    && withdrawn(ws, url, name, &last, &sending)?
   {
     let _ = std::fs::remove_file(workspace::unheard(ws));
     return Ok("\nThe last push from here, not heard back from, did not land: it is withdrawn, and never lands.");
@@ -1394,7 +1394,7 @@ fn push_on(
     && !line_holds(store, ws.base, ws.pushed, last)?
     && workspace::unheard_own(ws).map_or(Ok(true), |own| line_holds(store, ws.base, ws.pushed, own).map(|held| !held))?
     && let Some(sending) = workspace::unheard_sending(ws)
-    && withdrawn(&url, &name, &last, &sending)?
+    && withdrawn(ws, &url, &name, &last, &sending)?
   {
     let _ = std::fs::remove_file(workspace::unheard(ws));
     // Said as it is: a sync that put the commit on a newer tip took nothing back (seventy-fifth
@@ -1953,7 +1953,7 @@ fn ask_again(store: &mut Store, ws: &mut Workspace, url: &str, name: &str, known
       // workspace could not go to the ref the refusal sent it to).
       if refused_unread(why)
         && let Some(sending) = workspace::unheard_sending(ws)
-        && withdrawn(url, name, &last, &sending).unwrap_or(false)
+        && withdrawn(ws, url, name, &last, &sending).unwrap_or(false)
       {
         let _ = std::fs::remove_file(workspace::unheard(ws));
       }
@@ -2304,7 +2304,11 @@ fn line_holds(store: &mut Store, from: Option<Id>, until: Option<Id>, wanted: Id
 /// Asks the server to withdraw a push not heard back from, by the last commit it sent and the name
 /// it gave the sending: `true` where it did not land and now never will, `false` where it landed. A
 /// server that does not know the question is answered as before: the push is sent again.
-fn withdrawn(url: &str, name: &str, last: &Id, sending: &str) -> Result<bool> {
+/// Withdrawn while the commit is on the ref all the same, by another writer's push of the same
+/// commit object (one identity, one second, one change), the commit is that writer's on the ref:
+/// noted, so that this workspace does not take it for its own, and take it back off the ref
+/// (ninety-sixth round: it did, and the other writer's change was lost).
+fn withdrawn(ws: &Workspace, url: &str, name: &str, last: &Id, sending: &str) -> Result<bool> {
   let (status, answer) = send(("POST", &format!("{url}/withdraw/{name}?sent={}&sending={sending}", hex(last))), None)?;
   crate::limits::die_at("withdraw-sent");
   if status == 404 || status == 405 {
@@ -2313,7 +2317,12 @@ fn withdrawn(url: &str, name: &str, last: &Id, sending: &str) -> Result<bool> {
   if status != 200 {
     return Err(not_answered("whether the last push from here, not heard back from, landed", status, &answer));
   }
-  Ok(json(&answer)?["withdrawn"].as_bool() == Some(true))
+  let answer = json(&answer)?;
+  let withdrawn = answer["withdrawn"].as_bool() == Some(true);
+  if withdrawn && answer["onRef"].as_bool() == Some(true) {
+    ws.log("theirs", last)?;
+  }
+  Ok(withdrawn)
 }
 
 /// Put in the index, as the head has them, paths a finishing arrival recorded on the head: with
@@ -4565,8 +4574,8 @@ fn arrive_from(
           // copy is the ref's (ninety-fourth round: named to be made again, `git cherry-pick` of it
           // put back what another writer had since taken off the ref). A copy is known by what it
           // changes, not by what it says: a commit of the ref, not below this one, that makes each
-          // of its changes as it makes them, whether as itself, as a fold of several, or as a merge
-          // sent flattened (ninety-fifth round: a commit that said what another writer's said, one
+          // of its changes as it makes them, whether as itself, or, pushed from here, as a fold of
+          // several or as a merge sent flattened (ninety-fifth round: a commit that said what another writer's said, one
           // identity in one second, or one part of a fold, was taken for its copy and left out, and
           // lost; and the copy a flattened merge made of the commits it joined was not seen). The
           // ref's line down from the common point too: the copy is there once the workspace has
@@ -4584,11 +4593,19 @@ fn arrive_from(
             down = commit.parents.first().copied();
             on_ref.push((id, commit));
           }
+          // Made again with more besides only by this workspace's own push (a fold, a merge sent
+          // flattened): another writer's commit that makes these changes among others is a commit
+          // of its own, as Git's patch ids say (ninety-sixth round: one that added the same file
+          // and another was taken for the copy, and the workspace's commit was left out and lost).
+          let made_here = ws.pushed_from_here();
           let copied = |store: &mut Store, id: Id| -> Result<bool> {
             let commit = Commit::load(store, &id)?;
             let mut beneath: Option<std::collections::HashSet<Id>> = None;
             for (again_id, again) in &on_ref {
               if !commit.changes.iter().all(|change| again.changes.contains(change)) {
+                continue;
+              }
+              if again.changes.len() != commit.changes.len() && !made_here.contains(&hex(again_id.as_slice())) {
                 continue;
               }
               // What it went back to was the ref's before it: a commit of the ref below this one

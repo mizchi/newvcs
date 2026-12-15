@@ -709,6 +709,7 @@ fn mirror(store: &mut Store, ws: &Workspace, was: Option<Id>) -> Result<PutBack>
         .into(),
     );
   }
+  crate::limits::pause_at("mirror-looked");
   let index_copy = copy_of_index(&ws.root)?;
   let _left = IndexCopy(Some(index_copy.clone()));
   let in_copy = |mut command: std::process::Command| {
@@ -785,6 +786,10 @@ fn mirror(store: &mut Store, ws: &Workspace, was: Option<Id>) -> Result<PutBack>
       }
     }
   }
+  // Git's index as it was, to be given back if HEAD cannot be moved: nobody else writes it while
+  // the lock is held.
+  let index_was = copy_of_index_as(&ws.root, "git-index-before-mirror")?;
+  let _was_left = IndexCopy(Some(index_was.clone()));
   if index_copy.exists() {
     std::fs::rename(&index_copy, ws.root.join(".git").join("index")).map_err(|e| format!("cannot put Git's index in place: {e}"))?;
   }
@@ -799,6 +804,17 @@ fn mirror(store: &mut Store, ws: &Workspace, was: Option<Id>) -> Result<PutBack>
   // Refused where Git moved without the index lock (`git reset --soft`, `git update-ref`): a move
   // in the window as well, for what a restore noted pending.
   if let Err(e) = run_git(&ws.root, &moving) {
+    // Git's index goes back to what it was, still under the lock: left, it had nv's going back
+    // staged on whatever Git's branch had moved to, which no command of nv's would look at again,
+    // and the next `git commit` took the ref's change off it (ninety-sixth round: a branch moved
+    // with `git commit-tree` and `git update-ref` while `before-sync` wrote).
+    let index = ws.root.join(".git").join("index");
+    let given_back = if index_was.exists() { std::fs::rename(&index_was, &index) } else { std::fs::remove_file(&index) };
+    if let Err(back) = given_back.or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }) {
+      return Err(format!(
+        "{e}\nGit's index could not be given back as it was ({back}): it has nv's version of the paths nv changed staged"
+      ));
+    }
     // Or Git is moving it now, holding the lock of HEAD or of its branch (ninety-third round: a
     // commit whose move of the branch was still under way).
     let ref_lock = |name: &str| ws.root.join(".git").join(format!("{name}.lock")).exists();
@@ -5639,9 +5655,14 @@ fn bring_index_up(root: &Path, ours: Option<&str>, held: bool) -> Result<()> {
 /// A copy of Git's index, with its time, under a name `clear_index_copies` knows: for a Git to
 /// write while nv holds the lock on the index itself.
 fn copy_of_index(root: &Path) -> Result<PathBuf> {
+  copy_of_index_as(root, "git-index-publishing-up")
+}
+
+/// Git's index copied into `.nv` under `name` and this process's id, with its time, or no file
+/// where Git has no index.
+fn copy_of_index_as(root: &Path, name: &str) -> Result<PathBuf> {
   let index = root.join(".git").join("index");
-  let copy =
-    std::fs::canonicalize(root).map_err(|e| e.to_string())?.join(".nv").join(format!("git-index-publishing-up.{}", std::process::id()));
+  let copy = std::fs::canonicalize(root).map_err(|e| e.to_string())?.join(".nv").join(format!("{name}.{}", std::process::id()));
   match std::fs::metadata(&index).and_then(|meta| meta.modified()) {
     Ok(when) => std::fs::copy(&index, &copy)
       .and_then(|_| std::fs::File::options().write(true).open(&copy))

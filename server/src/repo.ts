@@ -301,6 +301,7 @@ export class Repo extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS landed_scoped (ref TEXT NOT NULL, sent BLOB NOT NULL, said TEXT NOT NULL, PRIMARY KEY (ref, sent)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS withdrawn_sendings (ref TEXT NOT NULL, sent BLOB NOT NULL, sending BLOB NOT NULL, PRIMARY KEY (ref, sent, sending)) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS withdrawn_by_sending ON withdrawn_sendings (ref, sending);
+      CREATE TABLE IF NOT EXISTS sent_by (ref TEXT NOT NULL, id BLOB NOT NULL, sending BLOB NOT NULL, PRIMARY KEY (ref, id, sending)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS framed (id BLOB PRIMARY KEY, raw INTEGER NOT NULL) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS aside (ref TEXT NOT NULL, sent BLOB NOT NULL, id BLOB NOT NULL, PRIMARY KEY (ref, sent, id)) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS aside_by_id ON aside (id);
@@ -422,7 +423,7 @@ export class Repo extends DurableObject<Env> {
     ref: string,
     sent: Uint8Array,
     sending: Uint8Array,
-  ): { landed: true } | { withdrawn: true } | { error: string; status: number; rule?: string } {
+  ): { landed: true } | { withdrawn: true; onRef?: true } | { error: string; status: number; rule?: string } {
     this.schema();
     return this.ctx.storage.transactionSync(() => {
       this.hold(asker, "write");
@@ -438,17 +439,46 @@ export class Repo extends DurableObject<Env> {
       }
       // Landed, by this push or as part of a longer one, or as the ref's own: on the ref (seventy-
       // fifth round: a commit in the middle of a push that landed was answered withdrawn).
-      if (sql.exec("SELECT 1 FROM landed WHERE ref = ? AND sent = ?", ref, sent).toArray().length > 0) return { landed: true as const };
-      if (sql.exec("SELECT 1 FROM history WHERE ref = ? AND id = ?", ref, sent).toArray().length > 0) return { landed: true as const };
       // Or made again on a newer tip, under another id (seventy-sixth round: a commit of a push
       // that landed rebased was answered withdrawn).
-      if (sql.exec("SELECT 1 FROM provenance WHERE submitted = ? AND ref = ?", sent, ref).toArray().length > 0) return { landed: true as const };
+      const onRef =
+        sql.exec("SELECT 1 FROM landed WHERE ref = ? AND sent = ?", ref, sent).toArray().length > 0 ||
+        sql.exec("SELECT 1 FROM history WHERE ref = ? AND id = ?", ref, sent).toArray().length > 0 ||
+        sql.exec("SELECT 1 FROM provenance WHERE submitted = ? AND ref = ?", sent, ref).toArray().length > 0;
+      // By that sending, or by one nothing was noted of: landed. By others only, the commit is
+      // theirs on the ref and this sending did not land (ninety-sixth round: two writers of one
+      // identity made one commit object in one second; the second's push landed it, and the first,
+      // which had taken it back, was told its own push had landed, and took the other's change
+      // off the ref).
+      if (onRef) {
+        const by = sql.exec<{ sending: ArrayBuffer }>("SELECT sending FROM sent_by WHERE ref = ? AND id = ?", ref, sent).toArray();
+        if (by.length === 0 || by.some((row) => hex(new Uint8Array(row.sending)) === hex(sending))) return { landed: true as const };
+      }
       sql.exec("INSERT OR IGNORE INTO withdrawn_sendings (ref, sent, sending) VALUES (?, ?, ?)", ref, sent, sending);
+      if (onRef) return { withdrawn: true as const, onRef: true as const };
       // Refused as a conflict and kept aside, its answer lost: taken back, it is not kept aside
       // either (seventy-sixth round: its commits stayed readable as a conflict of the ref's).
       this.dropAside(ref, sent);
       return { withdrawn: true as const };
     });
+  }
+
+  /// Which sending landed each commit of a push, by the id it was sent under: a withdrawal is
+  /// answered for its own sending, not for another writer's push of the same commit object. One
+  /// row for each commit sent, as the history has.
+  private sentBy(ref: string, chain: Uint8Array[], sending: Uint8Array | null, result: PushResult): PushResult {
+    if (sending === null || (result.status !== "updated" && result.status !== "rebased")) return result;
+    const per = PARAMS_MAX - 2;
+    for (let from = 0; from < chain.length; from += per) {
+      const part = chain.slice(from, from + per);
+      this.ctx.storage.sql.exec(
+        `INSERT OR IGNORE INTO sent_by (ref, id, sending) VALUES ${part.map((_, i) => `(?1, ?${i + 3}, ?2)`).join(", ")}`,
+        ref,
+        sending,
+        ...part.map((bytes) => idOf(bytes)),
+      );
+    }
+    return result;
   }
 
   /// Whether a sending was withdrawn: asked before what it carries goes into the bucket, and again
@@ -806,7 +836,7 @@ export class Repo extends DurableObject<Env> {
 
       const parent = first.parents[0] ?? null;
       const accept = (onto: Uint8Array | null, status: "updated" | "rebased", behind: number): PushResult =>
-        this.accept(
+        this.sentBy(ref, chain, sending, this.accept(
           ref,
           at ?? null,
           parent,
@@ -827,7 +857,7 @@ export class Repo extends DurableObject<Env> {
           sent,
           since,
           { submitted: (i) => chain[i]!, asker },
-        );
+        ));
       // A new ref starts wherever its first commit says.
       if (!tip || !at || (parent && hex(parent) === hex(tip))) return accept(null, "updated", 0);
 
@@ -1525,6 +1555,7 @@ export class Repo extends DurableObject<Env> {
         () => (after === null ? [] : this.steps(ref, after, Number.MAX_SAFE_INTEGER, Math.min(page, RPC_MAX))),
         { submitted: (i) => chain[i]!, asker },
       );
+      this.sentBy(ref, chain, sending, result);
       if (result.status === "rebased" || result.status === "updated") {
         // Landed, it is no longer a push kept aside.
         this.dropAside(ref, sent);

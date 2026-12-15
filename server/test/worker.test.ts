@@ -913,7 +913,7 @@ test("a push not heard back from is withdrawn: landed, it says so, and not lande
   const sending = (n: number) => n.toString(16).padStart(32, "0");
   const withdraw = async (id: Uint8Array, by: string, key?: string, more = "") => {
     const answer = await ask(`/o/r/withdraw/main?sent=${hex(id)}&sending=${by}${more}`, { method: "POST", ...(key ? { key } : {}) });
-    return { status: answer.status, body: (await answer.json()) as { landed?: boolean; withdrawn?: boolean; error?: string } };
+    return { status: answer.status, body: (await answer.json()) as { landed?: boolean; withdrawn?: boolean; onRef?: boolean; error?: string } };
   };
   // Landed: it says so, and the push sent again gets the answer it got.
   const landed = commit(idOf(base), [["list", a]], "landed");
@@ -941,12 +941,23 @@ test("a push not heard back from is withdrawn: landed, it says so, and not lande
   // Another sending of the same commit is not that sending: it lands.
   const other = await ask(`/o/r/push/main?after=2&sending=${sending(3)}`, { method: "POST", body: frame(never, secret) });
   assert.equal(other.status, 200, await other.clone().text());
-  // Asked of a commit the ref has that no push ended with: landed, not withdrawn.
+  // Asked of a commit the ref has that no push ended with: landed, not withdrawn, by the sending
+  // that carried it. By another, the commit is on the ref and that sending never lands, and the
+  // answer says both (ninety-sixth round: two writers made one commit object; the one whose
+  // sending never came was told it had landed, and took the other's change off the ref).
   const [x1, x2] = [text("x1\n"), text("x2\n")];
   const mid = commit(idOf(never), [["x", x1]], "mid");
   const end = commit(idOf(mid), [["x", x2]], "end");
   assert.equal((await ask(`/o/r/push/main?after=3&commits=2&sending=${sending(4)}`, { method: "POST", body: frame(mid, end, x1, x2) })).status, 200);
-  assert.deepEqual(await withdraw(idOf(mid), sending(5)), { status: 200, body: { landed: true } });
+  assert.deepEqual(await withdraw(idOf(mid), sending(4)), { status: 200, body: { landed: true } });
+  assert.deepEqual(await withdraw(idOf(mid), sending(5)), { status: 200, body: { withdrawn: true, onRef: true } });
+  assert.deepEqual(await withdraw(idOf(end), sending(5)), { status: 200, body: { withdrawn: true, onRef: true } });
+  assert.deepEqual(await withdraw(idOf(end), sending(4)), { status: 200, body: { landed: true } });
+  // Landed with no sending named (a client before sendings): landed, whoever asks.
+  const [y1] = [text("y1\n")];
+  const plain = commit(idOf(end), [["y", y1]], "plain");
+  assert.equal((await ask(`/o/r/push/main?after=5`, { method: "POST", body: frame(plain, y1) })).status, 200);
+  assert.deepEqual(await withdraw(idOf(plain), sending(8)), { status: 200, body: { landed: true } });
   const now = await tip();
   // Withdrawn while the server merges it by union: not landed either, and not kept aside.
   const stated = {
