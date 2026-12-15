@@ -1229,7 +1229,7 @@ pub fn push(store: &mut Store, ws: &mut Workspace, author: &str) -> Result<Pushe
 /// is (fifty-ninth round: a sync and a push went ahead in the middle of it, as `nv commit` and
 /// Git's own pull do not).
 pub fn refuse_in_stopped_merge(ws: &Workspace, what: &str) -> Result<()> {
-  if !crate::colocated::shared(&ws.root) && ws.root.join(".nv").join("git-merge").exists() {
+  if !crate::colocated::shared(&ws.root) && ws.root.join(".nv").join("git-merge").exists() && !ws.index_ahead() {
     return Err(format!(
       "`nv git merge` stopped, and is not concluded: no {what} until it is. `nv git commit` concludes it, once its files are settled and added, or `nv git merge --abort` undoes it. Nothing was touched"
     ));
@@ -2174,16 +2174,35 @@ fn send_ahead(store: &mut Store, ws: &Workspace, url: &str, name: &str, history:
 }
 
 /// Whether `wanted` is on the first-parent line from `from` down to (not into) `until`.
+/// The commits `from` stands on, itself included: at most 100,000, as only a refusal asks.
+fn history_of(store: &mut Store, from: Option<Id>) -> Result<std::collections::HashSet<Id>> {
+  let mut seen = std::collections::HashSet::new();
+  let mut todo: Vec<Id> = from.into_iter().collect();
+  while let Some(id) = todo.pop() {
+    if seen.len() >= 100_000 || !seen.insert(id) {
+      continue;
+    }
+    todo.extend(Commit::parents_of(store, &id)?);
+  }
+  Ok(seen)
+}
+
 /// The commits a merge brought in that neither its first parent nor the ref has: those below its
 /// other parents, short of the ref's commits since the common point (`theirs`), of the common
 /// point, and of what its first parent's line has since then. Oldest first, each after its
 /// parents, as `git cherry-pick` takes them.
-fn carried_by(store: &mut Store, parents: &[Id], theirs: &std::collections::HashSet<Id>, common: Option<Id>) -> Result<Vec<Id>> {
+fn carried_by(
+  store: &mut Store,
+  parents: &[Id],
+  theirs: &std::collections::HashSet<Id>,
+  common: Option<Id>,
+  below: &std::collections::HashSet<Id>,
+) -> Result<Vec<Id>> {
   let Some((first, others)) = parents.split_first() else { return Ok(Vec::new()) };
   let mut first_line = std::collections::HashSet::new();
   let mut todo = vec![*first];
   while let Some(id) = todo.pop() {
-    if Some(id) == common || theirs.contains(&id) || first_line.len() > 10_000 || !first_line.insert(id) {
+    if Some(id) == common || theirs.contains(&id) || below.contains(&id) || first_line.len() > 10_000 || !first_line.insert(id) {
       continue;
     }
     todo.extend(Commit::parents_of(store, &id)?);
@@ -2192,7 +2211,13 @@ fn carried_by(store: &mut Store, parents: &[Id], theirs: &std::collections::Hash
   let mut looked = std::collections::HashSet::new();
   let mut todo: Vec<Id> = others.to_vec();
   while let Some(id) = todo.pop() {
-    if Some(id) == common || theirs.contains(&id) || first_line.contains(&id) || looked.len() > 10_000 || !looked.insert(id) {
+    if Some(id) == common
+      || theirs.contains(&id)
+      || below.contains(&id)
+      || first_line.contains(&id)
+      || looked.len() > 10_000
+      || !looked.insert(id)
+    {
       continue;
     }
     let up = Commit::parents_of(store, &id)?;
@@ -4501,64 +4526,112 @@ fn arrive_from(
           };
           // The commits made after it go with it, and are named (seventy-sixth round: the reset
           // took one off unsaid, and the push went without it).
-          let mut later = Vec::new();
-          for id in &unlanded[at_own + 1..] {
-            let said = workspace::subject_of(&Commit::load(store, id)?.rest);
-            let oid = crate::git::git_id_of(store, id).map(|oid| hex(&oid)).unwrap_or_else(|_| hex(id));
-            later.push((said, oid));
-          }
-          let after = if later.is_empty() {
-            String::new()
-          } else {
-            let named = later.iter().map(|(said, oid)| format!("\"{said}\" ({})", &oid[..12])).collect::<Vec<_>>().join(", ");
-            if crate::colocated::shared(&ws.root) {
-              let ids = later.iter().map(|(_, oid)| oid.as_str()).collect::<Vec<_>>().join(" ");
-              format!(
-                "\nThe reset takes off the commits made after the merge too: {named}. Make them again once the sync is done: `git cherry-pick {ids}`."
-              )
-            } else {
-              // Named by Git's id, which `nv git show` takes (seventy-eighth round: nothing said
-              // how to see what they changed, and `nv restore` refused the id).
-              let shows = later.iter().map(|(_, oid)| format!("`nv git show {}`", &oid[..12])).collect::<Vec<_>>().join(", ");
-              format!(
-                "\nThe reset takes off the commits made after the merge too: {named}. The state it keeps has what they changed: make them again once the sync is done ({shows} shows what each changed)."
-              )
+          // The ref's history below the common point: none of it is the workspace's to make again
+          // (ninety-third round: the walk from a merge's other parents ran down to the root, and
+          // `git cherry-pick` of the first commit stopped on add/add conflicts).
+          let below = history_of(store, common)?;
+          let beside = crate::colocated::shared(&ws.root);
+          // Each named with Git's id and whether it is a merge: a merge is not made again by
+          // `git cherry-pick` (ninety-third round: "is a merge but no -m option was given"); the
+          // commits it joined are, and are named before it.
+          let mut named_once = std::collections::HashSet::new();
+          let mut name = |store: &mut Store, id: Id, list: &mut Vec<(String, String, bool)>| -> Result<()> {
+            if named_once.insert(id) {
+              let merge = Commit::parents_of(store, &id)?.len() > 1;
+              let said = workspace::subject_of(&Commit::load(store, &id)?.rest);
+              let oid = crate::git::git_id_of(store, &id).map(|oid| hex(&oid)).unwrap_or_else(|_| hex(&id));
+              list.push((said, oid, merge));
             }
+            Ok(())
           };
           // And the commits the merge brought in that the ref does not have: the workspace's own,
           // never pushed, which the reset takes off with the merge (ninety-second round: brought
           // back by a merge of their id, they were neither on the ref nor on disk after the sync
           // and the push, and nothing had said so).
           let mut carried = Vec::new();
-          for id in carried_by(store, &parents, &theirs_seen, common)? {
-            let said = workspace::subject_of(&Commit::load(store, &id)?.rest);
-            let oid = crate::git::git_id_of(store, &id).map(|oid| hex(&oid)).unwrap_or_else(|_| hex(&id));
-            carried.push((said, oid));
+          for id in carried_by(store, &parents, &theirs_seen, common, &below)? {
+            name(store, id, &mut carried)?;
           }
-          // Named, as what it settled of a conflict is in no other commit (ninety-second round: a
-          // resolution committed in the merge went with the reset, unsaid).
-          let merge = crate::git::git_id_of(store, own).map(|oid| hex(&oid)).unwrap_or_else(|_| hex(own));
-          let git = if crate::colocated::shared(&ws.root) { "git" } else { "nv git" };
+          // The commits made after it go with it, and are named (seventy-sixth round: the reset
+          // took one off unsaid, and the push went without it); so are those a merge among them
+          // joined (ninety-third round: a branch merged with `--no-ff` after the refused merge was
+          // named by the merge alone, and its own commit was on neither the ref nor the disk).
+          let mut later = Vec::new();
+          for id in &unlanded[at_own + 1..] {
+            let up = Commit::parents_of(store, id)?;
+            if up.len() > 1 {
+              for joined in carried_by(store, &up, &theirs_seen, common, &below)? {
+                if !unlanded.contains(&joined) {
+                  name(store, joined, &mut later)?;
+                }
+              }
+            }
+            name(store, *id, &mut later)?;
+          }
+          let listed = |list: &[(String, String, bool)]| {
+            list
+              .iter()
+              .map(|(said, oid, merge)| format!("\"{said}\" ({}{})", &oid[..12], if *merge { ", a merge" } else { "" }))
+              .collect::<Vec<_>>()
+              .join(", ")
+          };
+          let picked = |list: &[(String, String, bool)]| {
+            list.iter().filter(|(_, _, merge)| !merge).map(|(_, oid, _)| oid.as_str()).collect::<Vec<_>>().join(" ")
+          };
+          let after = if later.is_empty() {
+            String::new()
+          } else if beside {
+            let ids = picked(&later);
+            let again =
+              if ids.is_empty() { String::new() } else { format!(" Make them again once the sync is done: `git cherry-pick {ids}`.") };
+            format!("\nThe reset takes off the commits made after the merge too: {}.{again}", listed(&later))
+          } else {
+            // Named by Git's id, which `nv git show` takes (seventy-eighth round: nothing said
+            // how to see what they changed, and `nv restore` refused the id).
+            let shows = later
+              .iter()
+              .filter(|(_, _, merge)| !merge)
+              .map(|(_, oid, _)| format!("`nv git show {}`", &oid[..12]))
+              .collect::<Vec<_>>()
+              .join(", ");
+            let shown = if shows.is_empty() { String::new() } else { format!(" ({shows} shows what each changed)") };
+            format!(
+              "\nThe reset takes off the commits made after the merge too: {}. The state it keeps has what they changed: make them again once the sync is done{shown}.",
+              listed(&later)
+            )
+          };
           let carried = if carried.is_empty() {
             String::new()
+          } else if beside {
+            let ids = picked(&carried);
+            let again =
+              if ids.is_empty() { String::new() } else { format!(" Make them again once the sync is done: `git cherry-pick {ids}`.") };
+            format!(
+              "\nThe merge also brought in commits the ref does not have, and the reset takes them off with it: {}.{again}",
+              listed(&carried)
+            )
           } else {
-            let named = carried.iter().map(|(said, oid)| format!("\"{said}\" ({})", &oid[..12])).collect::<Vec<_>>().join(", ");
-            if crate::colocated::shared(&ws.root) {
-              let ids = carried.iter().map(|(_, oid)| oid.as_str()).collect::<Vec<_>>().join(" ");
-              format!(
-                "\nThe merge also brought in commits the ref does not have, and the reset takes them off with it: {named}. Make them again once the sync is done: `git cherry-pick {ids}`."
-              )
-            } else {
-              // `nv git` does not speak `cherry-pick`: a merge of the last of them on the ref's
-              // tip, sent as one commit.
-              let last = carried.last().map(|(_, oid)| oid.as_str()).unwrap_or_default();
-              format!(
-                "\nThe merge also brought in commits the ref does not have, and the reset takes them off with it: {named}. Bring them in again once the sync is done: `nv git merge --no-edit {last}`, then `nv push --flatten`, which sends what they changed as one commit."
-              )
-            }
+            // `nv git` does not speak `cherry-pick`: a merge of the last of them on the ref's
+            // tip, sent as one commit.
+            let last = carried.last().map(|(_, oid, _)| oid.as_str()).unwrap_or_default();
+            format!(
+              "\nThe merge also brought in commits the ref does not have, and the reset takes them off with it: {}. Bring them in again once the sync is done: `nv git merge --no-edit {last}`, then `nv push --flatten`, which sends what they changed as one commit.",
+              listed(&carried)
+            )
+          };
+          // Named, as what it settled of a conflict is in no other commit (ninety-second round: a
+          // resolution committed in the merge went with the reset, unsaid). `nv git show` does not
+          // show a merge that settled one (ninety-third round): without Git, the state kept has it.
+          let merge = crate::git::git_id_of(store, own).map(|oid| hex(&oid)).unwrap_or_else(|_| hex(own));
+          let itself = if beside {
+            format!("\nThe merge itself stays as {merge}, should it have settled a conflict: `git show {merge}` shows how.")
+          } else {
+            format!(
+              "\nThe merge itself stays as {merge}; should it have settled a conflict, the state the reset keeps has the files as it settled them."
+            )
           };
           return Err(format!(
-            "the commit \"{subject}\" is a merge of commits the ref has, taken in by Git (a `git pull` or `git merge`): made again on the ref's tip, it would put back what the ref has done since. Nothing was touched.\nTake the ref's commits in with `nv sync` instead: undo the merge ({undo}), then `nv sync`.{carried}{after}\nThe merge itself stays as {merge}, should it have settled a conflict: `{git} show {merge}` shows how."
+            "the commit \"{subject}\" is a merge of commits the ref has, taken in by Git (a `git pull` or `git merge`): made again on the ref's tip, it would put back what the ref has done since. Nothing was touched.\nTake the ref's commits in with `nv sync` instead: undo the merge ({undo}), then `nv sync`.{carried}{after}{itself}"
           ));
         }
         todo.extend(Commit::parents_of(store, &id)?);

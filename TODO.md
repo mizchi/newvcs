@@ -1,5 +1,23 @@
 # TODO
 
+## From the ninety-third round
+
+- `nv git tag`, `nv git branch` and `nv git branch -D` do not finish a `reset --hard`, a merge or
+  a switch cut short while it wrote files (the states reviewer's B); `branch -D o` while a switch to
+  `o` is cut short deletes `o` (G).
+- The command that finishes a switch or `reset --hard` cut short says of a path it never touched
+  that it "changed since … left as it is" (E, I).
+- A `nv git merge --abort` cut short is logged twice, and `~1` names the wrong state (C).
+- An untracked link standing over a tracked directory is said to have been written to while the
+  command ran (D).
+- A restore that takes away an ignore rule leaves the file the rule ignored unsaid (H).
+- A checkout killed at its last rename is not finished by the retry, which says "x is there
+  already" (K).
+- Beside Git, Git's raw "cannot lock ref" message where a restore's move of Git's branch meets a
+  lock Git holds.
+- The server: declaring a scope costs every other label's paths on the ref (`docs/limitations.md`);
+  names whose normalization costs much (the server reviewer's `nf1.py`).
+
 ## From the ninety-second round
 
 - Beside Git, a push or `before-sync` killed holding Git's index lock, the lock removed by the user
@@ -32,9 +50,6 @@
   made: files are left untracked, and every sync after it is refused.
 - `nv git merge --abort` drops a resolution that was staged before it, as Git's does; Git's
   `reset --merge` keeps an unstaged edit, and so does nv.
-- `nv git commit` concluding a merge, killed once the merge commit is HEAD and before the merge's
-  state is removed: the merge is said to be under way, and a commit made then is a second, empty
-  merge commit (Git killed at the same point does the same).
 - `nv git restore --staged -- b` of a path in neither HEAD, the staging nor the files, after a long
   history of kills (twin seed 517), exits 0 where Git says the pathspec matched nothing.
 - `nv push` of a held `push --flatten` that the server had not answered says "under ids of the

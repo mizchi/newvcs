@@ -7763,6 +7763,16 @@ fn beside_git_a_commit_of_git_s_while_a_push_catches_up_keeps_the_ref_s_change()
       "sync . >/dev/null && SLOW_ON='update-ref -m nv: where nv is HEAD' MARK=$PWD/../mark NV_REAL_GIT=$PWD/../slowgit NV_NO_WATCH=1 $NV restore . before-sync",
       "git reset -q --soft HEAD~ && while ! grep -q '^end$' ../push.out; do sleep 0.2; done && echo U > u.txt && git add u.txt && git commit -qm user",
     ),
+    // Ninety-third round: and a squash whose move of Git's branch is still under way (Git holding
+    // `HEAD.lock`; a slow `reference-transaction` hook stands for a busy machine) when the restore
+    // goes to bring Git along: the move was refused, Git had not moved yet, and the note was
+    // dropped.
+    (
+      "back-ref-in-flight",
+      "",
+      back_slow,
+      "printf '%s\\n' '#!/bin/sh' '[ \"$1\" = prepared ] && sleep 3' 'exit 0' > .git/hooks/reference-transaction && chmod +x .git/hooks/reference-transaction && echo U > u.txt && git reset -q --soft HEAD~ && git add u.txt && git commit -qm user; rm -f .git/hooks/reference-transaction",
+    ),
   ];
   for (n, (how, env, run, window)) in cases.iter().enumerate() {
     let Some((root, url)) = shared_file(&format!("git-commit-in-push-catch-up-{n}")) else { return };
@@ -7779,6 +7789,29 @@ fn beside_git_a_commit_of_git_s_while_a_push_catches_up_keeps_the_ref_s_change()
     assert_eq!(code, 0, "{how}: {said}");
     assert!(said.contains("\na=theirs b=b1 u=U\n"), "{how}: the ref lost a change: {said}");
   }
+}
+
+/// Ninety-third round, beside Git: a `git commit` made while `nv restore . pushed` looked at Git,
+/// after the command had taken Git's moves in. The restore took the commit in at its end as one on
+/// the files it had written, and the next `nv commit` published their removal: the user's commit
+/// reverted on the ref. A restore that finds Git moved since it took Git's moves in refuses.
+#[test]
+fn beside_git_a_commit_made_while_restore_pushed_looks_is_not_reverted() {
+  let Some((root, url)) = shared_file("git-commit-in-restore-pushed") else { return };
+  let (code, said) = script(
+    &root,
+    &format!(
+      "printf '#!/bin/sh\\ncase \" $* \" in *\" diff --cached \"*) touch \"$MARK\"; sleep 2 ;; esac\\nexec {{git}} \"$@\"\\n' > slowgit && sed -i \"s|{{git}}|$(command -v git)|\" slowgit && chmod +x slowgit \\
+       && git clone -q repo c && cd c && echo c0 > c.txt && git add c.txt && $NV adopt . >/dev/null && $NV remote . {url} main && $NV commit . c0 >/dev/null && $NV push . >/dev/null \\
+       && echo C1 > c.txt && git commit -qam lc1 \\
+       && ( (MARK=$PWD/../mark NV_REAL_GIT=$PWD/../slowgit NV_NO_WATCH=1 $NV restore . pushed > ../r.out 2>&1; echo end >> ../r.out) & ) \\
+       && for i in $(seq 1 300); do [ -e ../mark ] && break; sleep 0.1; done && echo U > u.txt && git add u.txt && git commit -qm user \\
+       && for i in $(seq 1 120); do grep -q '^end$' ../r.out && break; sleep 1; done; cat ../r.out; ($NV commit . next; $NV push . || ($NV sync .; $NV commit . fix; $NV push .)) >/dev/null 2>&1; \\
+       cd .. && $NV clone {url} main v >/dev/null 2>&1; echo u=$(cat v/u.txt 2>/dev/null)"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("\nu=U\n"), "the user's commit was reverted on the ref: {said}");
 }
 
 /// Seventy-second round: in a sync's window Git ran a cherry-pick of two whose first step moved
@@ -13030,6 +13063,45 @@ fn the_way_out_of_a_refused_merge_names_the_commits_it_carried() {
   let (code, said) = run("w2", "$NV sync . >/dev/null && cat x.txt x2.txt b.txt");
   assert_eq!(code, 0, "{said}");
   assert!(said.contains("K1") && said.contains("X2") && said.contains("Y2"), "the ref does not have them all: {said}");
+}
+
+/// Ninety-third round (many writers): the commits a refused merge carried were looked for down to
+/// the root, so a branch made on the first commit named the first commit too, to be made again; a
+/// merge among the commits made after it was named to be shown or made again, which neither `nv
+/// git show` nor `git cherry-pick` does, and the commit that merge joined was not named at all.
+/// Only the workspace's own commits above the common point are named, merges as merges, and the
+/// commits a later merge joined with it.
+#[test]
+fn a_refused_merge_names_its_own_commits_and_no_older_ones() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("refused-merge-own-commits");
+  assert_eq!(run("w1", "echo X1 >> a.txt && $NV commit . X1 >/dev/null && $NV push . >/dev/null").0, 0);
+  assert_eq!(run("w2", "$NV sync . >/dev/null && echo Y1 >> b.txt && $NV commit . Y1 >/dev/null && $NV push . >/dev/null").0, 0);
+  let (code, said) = run(
+    "w1",
+    "x1=$($NV git rev-parse HEAD) && init=$($NV git rev-parse HEAD~1) && $NV sync . >/dev/null \
+     && $NV git switch -q -c z $init && echo Z > z.txt && $NV commit . 'made on the first commit' >/dev/null \
+     && $NV git switch -q main && $NV git merge -q --no-edit z && k=$($NV git rev-parse HEAD) \
+     && $NV git reset -q --hard $x1 && echo X2 > x2.txt && $NV commit . X2 >/dev/null && $NV git merge -q --no-edit $k \
+     && $NV git switch -q -c w && echo W > w.txt && $NV commit . 'joined by a later merge' >/dev/null \
+     && $NV git switch -q main && $NV git merge -q --no-ff --no-edit w",
+  );
+  assert_eq!(code, 0, "{said}");
+  assert_eq!(run("w2", "echo Y2 >> b.txt && $NV commit . Y2 >/dev/null && $NV push . >/dev/null").0, 0);
+  let (code, said) = run("w1", "$NV sync .");
+  assert_eq!(code, 2, "{said}");
+  assert!(said.contains("is a merge") && said.contains("made on the first commit"), "the commit the merge carried is not named: {said}");
+  assert!(!said.contains("\"init\""), "a commit below the common point is named: {said}");
+  assert!(said.contains("joined by a later merge"), "the commit a later merge joined is not named: {said}");
+  assert!(!said.contains("shows how"), "a merge is said to be shown: {said}");
+  // Each id named to be shown is one `nv git show` shows.
+  for id in said.split("`nv git show ").skip(1).filter_map(|rest| rest.split('`').next()) {
+    let (code, shown) = run("w1", &format!("$NV git show --stat {id}"));
+    assert_eq!(code, 0, "`nv git show {id}` named and refused: {shown}\n{said}");
+  }
 }
 
 /// Ninety-second round (the server's adversary): a commit that changes more than 1,000 files the

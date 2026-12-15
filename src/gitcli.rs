@@ -645,8 +645,12 @@ impl Repo {
   /// held out of the commit it stopped at, until each is added (eighth pass: one settled to the
   /// other writer's version was taken as added, and `commit` ended the stop with nothing added).
   fn unmerged(&self) -> std::collections::BTreeSet<Vec<u8>> {
-    let mut paths: std::collections::BTreeSet<Vec<u8>> =
-      std::fs::read_to_string(self.meta("git-unmerged")).unwrap_or_default().lines().filter_map(unhex).collect();
+    // A commit killed once it was the head was made with nothing unmerged, whatever note it left.
+    let mut paths: std::collections::BTreeSet<Vec<u8>> = if self.ws.index_ahead() {
+      Default::default()
+    } else {
+      std::fs::read_to_string(self.meta("git-unmerged")).unwrap_or_default().lines().filter_map(unhex).collect()
+    };
     if let Some((id, held)) = workspace::stopped_at(&self.ws.root) {
       let settled = self.settled(&id);
       paths.extend(held.into_iter().filter(|path| !settled.contains(path)));
@@ -907,6 +911,10 @@ impl Repo {
 
   /// The merge under way, if one stopped for conflicts: the commit being merged in, and the message its commit will carry.
   fn merging(&self) -> Option<(Id, String)> {
+    // A commit killed once it was the head concluded the merge, whatever note it left.
+    if self.ws.index_ahead() {
+      return None;
+    }
     let text = std::fs::read_to_string(self.meta("git-merge")).ok()?;
     let (id, message) = text.split_once('\n')?;
     Some((unhex(id).and_then(|b| Id::try_from(b).ok())?, message.to_string()))
@@ -3061,6 +3069,10 @@ fn answered(args: &[String]) -> i32 {
     // a `switch` carried it to another branch).
     if writes && repo.ws.index_ahead() {
       repo.set_staged(&repo.staged())?;
+      // And the merge it concluded (ninety-third round: its note stayed, and the next commit
+      // was a second, empty merge); then the commit's note goes, its entries in the index.
+      repo.end_merge();
+      workspace::ahead_kept(&repo.ws)?;
     }
     if workspace::undoing(&repo.ws).exists() {
       if writes {
@@ -6142,6 +6154,8 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
   crate::limits::die_at("commit-all-made");
   repo.set_staged(&Staged::new())?;
   repo.advance(before, id)?;
+  crate::limits::die_at("commit-staging-spent");
+  workspace::ahead_let_go(&repo.ws);
   repo.index_written(false)?;
   let oid = repo.git_oid(&id)?;
   if !silent {

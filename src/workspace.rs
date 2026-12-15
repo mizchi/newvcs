@@ -7198,6 +7198,15 @@ fn restore_noted_as(
   // file is written, would have the state's files put over Git's (twenty-third round: a branch
   // switched while a restore ran was undone by it, and the undoing published by the next commit).
   let git_was = crate::colocated::where_git_is(&ws.root);
+  // Nor one after the command took Git's moves in and before this look: what Git committed then
+  // is not what the restore was asked to go back over (ninety-third round: `restore . pushed` took
+  // a commit made in that window in at its end, as a commit on the files it had written, and the
+  // next commit published their removal).
+  if !resuming && crate::colocated::moved_since_agreed(&ws.root) {
+    return Err(
+      "Git moved (a commit, a reset, a switch of branch) while this restore looked at the files. Nothing was written. Restore again: it starts from where Git is now.".to_string(),
+    );
+  }
   let looked = if resuming { Looked::default() } else { snapshot_looking(store, ws, author, look)?.1 };
   let went_from = if resuming {
     std::fs::read_to_string(&note_file)
@@ -9975,8 +9984,25 @@ pub fn commit_entries_as(
   ws.save()?;
   crate::limits::die_at("commit-head-saved");
   index.save()?;
-  let _ = std::fs::remove_file(&ahead);
+  // The note stays until what was staged for the commit, and the merge it concludes, are let go
+  // (`ahead_let_go`): killed before, they read as the commit's own (ninety-third round: killed
+  // after the index, the staging stayed staged, a `switch` carried it to another branch, and the
+  // next commit there put this branch's edits on it; a merge's note stayed, and the next commit
+  // was a second, empty merge).
   Ok(id)
+}
+
+/// A commit's `index-ahead` note, let go once what it was made of is: the index has its entries.
+pub fn ahead_let_go(ws: &Workspace) {
+  let _ = std::fs::remove_file(ws.root.join(META).join(INDEX_AHEAD));
+}
+
+/// A commit killed before it let go of its note: the index is saved as the note says, and the
+/// note goes.
+pub fn ahead_kept(ws: &Workspace) -> Result<()> {
+  ws.load_index().save()?;
+  ahead_let_go(ws);
+  Ok(())
 }
 
 /// What a restore finds at a path just before it writes over it or removes it.

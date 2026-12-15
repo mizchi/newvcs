@@ -91,6 +91,12 @@ fn write_point(root: &Path, point: &Point) -> Result<()> {
 }
 
 /// Where Git is, where Git shares the directory: its branch and commit, read from its files.
+/// Whether Git's commit is not the one the two last agreed on, where nothing of Git's is under
+/// way: a move of Git's made after the command took Git's moves in.
+pub(crate) fn moved_since_agreed(root: &Path) -> bool {
+  shared(root) && bringing_in(root).is_none() && read_point(root).is_some_and(|point| point.git != git_head(root).1)
+}
+
 pub(crate) fn where_git_is(root: &Path) -> Option<(Option<String>, Option<String>)> {
   shared(root).then(|| git_head(root))
 }
@@ -580,6 +586,10 @@ fn mirror(store: &mut Store, ws: &Workspace, was: Option<Id>) -> Result<PutBack>
   // Met after nv wrote: the files are as nv has them, and only Git is behind (seventy-sixth round:
   // a sync, a push's catch-up or a restore that had written its files said nothing was touched).
   locked(&ws.root).map_err(|e| {
+    // A Git that holds its lock now is in the window: what it commits is a move in it, for what a
+    // restore noted pending (ninety-third round: an amend holding Git's index lock took the files
+    // written for the going back, and the next push took the ref's change off it).
+    moved_in_window(&ws.root);
     e.replace(
       "Nothing was touched.\nOnce no Git is running here, remove it and try again.",
       "The files are as nv has them, and Git was not brought along to them.\nOnce no Git is running here (remove the lock if one was stopped and left it), the next `nv commit` brings Git along.",
@@ -599,6 +609,7 @@ fn mirror(store: &mut Store, ws: &Workspace, was: Option<Id>) -> Result<PutBack>
   // nowhere; a commit before HEAD moved was left on no branch). Git's index is written as a copy
   // that takes its place; a kill leaves the lock as nv's, which the next command lets go of.
   let held = hold_index(&ws.root).map_err(|e| {
+    moved_in_window(&ws.root);
     e.replace(
       "Nothing was touched.\nOnce no Git is running here, remove it and try again.",
       "The files are as nv has them, and Git was not brought along to them.\nOnce no Git is running here (remove the lock if one was stopped and left it), the next `nv commit` brings Git along.",
@@ -705,7 +716,11 @@ fn mirror(store: &mut Store, ws: &Workspace, was: Option<Id>) -> Result<PutBack>
   // Refused where Git moved without the index lock (`git reset --soft`, `git update-ref`): a move
   // in the window as well, for what a restore noted pending.
   if let Err(e) = run_git(&ws.root, &moving) {
-    if git_head(&ws.root).1 != git_was {
+    // Or Git is moving it now, holding the lock of HEAD or of its branch (ninety-third round: a
+    // commit whose move of the branch was still under way).
+    let ref_lock = |name: &str| ws.root.join(".git").join(format!("{name}.lock")).exists();
+    let branch_locked = git_head(&ws.root).0.is_some_and(|branch| ref_lock(&format!("refs/heads/{branch}")));
+    if git_head(&ws.root).1 != git_was || ref_lock("HEAD") || branch_locked {
       moved_in_window(&ws.root);
     }
     return Err(e);

@@ -8756,3 +8756,43 @@ about 30,000 requests.
   `docs/limitations.md` and `TODO.md`, not fixed.
 
 Work was lost beside Git, and the ninety-second round is not counted as clean.
+
+## The ninety-third round
+
+Four reviewers on f68471f, in the safe range. Beside Git: about 495 runs, 20,000 commands and 98
+kills. Many writers: 56 seeds, 37,579 commands, 546 kills, 4,228 pushes, 3,194 syncs, and 278 runs
+that followed a refused merge's way out. Snapshots: about 924,000 commands against a twin and 2,562
+kills. The server: about 15,000 requests.
+
+- **Beside Git**:
+  - **Work lost.** A `git commit` or amend made while `nv restore . pushed` looked at the files
+    (after it took Git's moves in, before it wrote): the restore took the commit in at its end,
+    wrote the pushed files over it, and the next commit published the revert. A restore that finds
+    Git moved since that first look refuses before it writes anything
+    (`beside_git_a_commit_made_while_restore_pushed_looks_is_not_reverted`).
+  - **Work lost.** In the window of `before-sync`, a Git commit that holds a lock (`HEAD.lock`
+    while its ref transaction is under way, or `index.lock`) as the restore brings Git along: the
+    note of what the restore wrote was dropped, and the ref's change was published reverted. A
+    move refused for a lock Git holds keeps the note, as one refused because Git moved does (a new
+    case, `back-ref-in-flight`, in
+    `beside_git_a_commit_of_git_s_while_a_push_catches_up_keeps_the_ref_s_change`).
+- **Snapshots, restores and kills**: nothing lost. `nv git commit` killed once its commit was the
+  head and its index written left what it committed staged, and a merge's note: a `switch` carried
+  the staging to another branch and the next commit there put this branch's edits on it, and the
+  next commit after a merge was a second, empty merge. The commit's note of what the index is to
+  say now stays until those are let go, and while it stands they read as the commit's
+  (`a_commit_killed_after_it_was_made_leaves_nothing_staged_and_no_merge`). Not fixed, in
+  `TODO.md`: tag and branch on a half move, a branch deleted under a switch cut short, words after
+  a finish, an abort logged twice, a link said written to, an ignored file unsaid, a checkout
+  killed at its end.
+- **Many writers**, against a model of the ref: nothing lost. The way out of a refused merge named
+  `nv git show <merge>`, which refuses a merge that settled a conflict; named commits below where
+  the two lines met, down to the root, whose `git cherry-pick` conflicts; named merges for `git
+  cherry-pick`, which needs `-m`; and did not name the commit a later `--no-ff` merge joined. Only
+  the workspace's own commits above that point are named, merges as merges and never to be picked
+  or shown, and those a later merge joined with it
+  (`a_refused_merge_names_its_own_commits_and_no_older_ones`).
+- **The server, given its address and nothing else**: nothing lost or read. Declaring a scope
+  costs every other label's paths on the ref; in `docs/limitations.md`, not fixed.
+
+Work was lost beside Git, and the ninety-third round is not counted as clean.

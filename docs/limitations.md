@@ -136,6 +136,9 @@
   commit and push refused until `git reset --soft` to where the undo began (sixty-fourth round).
   Likewise a sync cut short, then the commit it stood on amended or rebased: nothing goes on until
   Git is put back where the sync began (`git reset --soft HEAD@{1}` right after the amend).
+- Beside Git, a restore that finds Git moved (a commit, an amend, a reset) after it took Git's
+  moves in and before it writes a file is refused, with nothing written: restore again, from
+  where Git is now (ninety-third round). A restore cut short is finished as before.
 - A sync cut short before it wrote the ref's version of a file, and that file then removed, is
   finished with the ref's version put back and named. Made a directory or a link instead, the
   writer's directory or link stands, on top of what arrived, is shown as a change not
@@ -1667,6 +1670,10 @@
   refused, for every reader, and `nv team events` and `nv team follow`
   exit 2 until a later cursor is given; `scope/<ref>` meets the same
   bound with about 130 labels of 256 long paths (fifty-ninth round).
+- Declaring a scope looks at every path every other label declared on the ref, at each of its
+  directories: with 100 labels of 50 paths each, a declaration took 1.67 s on a local server, and
+  with 200 labels 5.9 s, during which other requests to that repository waited (ninety-third
+  round, the reviewer's measure). Not fixed.
 - What the server keeps of a push's answer, and of a signed commit as it
   was sent, is one value of SQLite's: past its bound (8 to 10 MB on a
   local server; Durable Objects say 2 MB) the push is refused with

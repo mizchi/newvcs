@@ -692,7 +692,7 @@ fn fork_outside_the_safe_range(ws: &Workspace) -> Result<()> {
       // A merge stopped for a person, `nv git`'s or Git's, is bringing in commits that may be
       // ones not pushed: settled in the fork, they are the fork's to push (sixty-third round: the
       // fork settled the parent's stopped merge of its branch and pushed the parent's commit).
-      if ws.root.join(".nv").join("git-merge").exists() || newvcs::colocated::bringing_in(&ws.root).is_some() {
+      if (ws.root.join(".nv").join("git-merge").exists() && !ws.index_ahead()) || newvcs::colocated::bringing_in(&ws.root).is_some() {
         return newvcs::safe::refuse(
           "a fork of a workspace in the middle of a merge: what it brings in may be commits not pushed (finish or abort it, push, then fork)",
         );
@@ -1058,7 +1058,7 @@ fn run(args: &[String]) -> Result<()> {
       // parents, or undone by `nv git merge --abort`, as beside Git, where Git concludes it
       // (forty-third round: the commit had one parent, and the next `nv git commit` concluded the
       // merge with nothing of the other side's files).
-      if !newvcs::colocated::shared(&ws.root) && ws.root.join(".nv").join("git-merge").exists() {
+      if !newvcs::colocated::shared(&ws.root) && ws.root.join(".nv").join("git-merge").exists() && !ws.index_ahead() {
         return Err(
           "`nv git merge` stopped, and is not concluded: `nv git commit` concludes it, once its files are settled and added, or `nv git merge --abort` undoes it. Nothing was touched".into(),
         );
