@@ -1435,7 +1435,14 @@
     workspace changed, as its log says since the thirty-eighth round; a
     workspace that pushed before then, or whose log lost the line to a kill,
     merges such a file as someone else's, with both versions where the
-    lines meet.
+    lines meet. Since the ninety-eighth round "pushed from this workspace"
+    means sent from it and not refused unread, withdrawn, or answered as
+    another sending's: a commit this workspace made and another workspace
+    on its store pushed (a checkout of the store), or another writer of
+    the same identity made as the same object in the same second, is that
+    workspace's on the ref. Made again here without a line, the line stays
+    on the ref (the fifty-fourth round took it back); taking it back is a
+    commit on top of the ref.
   - `nv git`, against Git 2.43 (no Git beside it): `<rev>:..` from a
     subdirectory is taken for a path, where Git reads a range; `diff <rev>`
     and `diff --stat <rev>` never say that a file's line endings will be

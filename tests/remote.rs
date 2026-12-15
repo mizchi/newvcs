@@ -4648,7 +4648,11 @@ fn a_restore_pushed_that_cannot_write_a_file_still_keeps_the_commit_it_sets_asid
     );
     // Git's commit is on no branch then, as after a restore that wrote everything: what it held is
     // the state named, which has its files.
-    let id = said.split("is set aside as ").nth(1).and_then(|rest| rest.get(..64)).unwrap_or_else(|| panic!("{then}: named nowhere\n{said}\n{after}"));
+    let id = said
+      .split("is set aside as ")
+      .nth(1)
+      .and_then(|rest| rest.get(..64))
+      .unwrap_or_else(|| panic!("{then}: named nowhere\n{said}\n{after}"));
     let (code, files) = script(&root, &format!("rm -rf co && $NV checkout d/.nv/store {id} co >/dev/null && cat co/a.txt && ls co"));
     assert_eq!(code, 0, "{files}");
     assert!(files.starts_with("BL\n") && !files.contains("big.txt"), "{then}: the state named is not Git's commit\n{files}");
@@ -12828,13 +12832,15 @@ fn a_restore_to_an_own_mark_below_another_writers_push_after_a_commit_made_again
   assert!(said.contains("b-line\n"), "another writer's pushed line left the ref: {said}");
 }
 
-/// Fifty-fourth round: workspace A's commit, pushed by a checkout of A's store, and then made
-/// again by A without one of its lines: the sync said the commit made again was on the ref
-/// already, and the line stayed there and came back into A's files. Pushed from A itself, the
-/// line is taken back. A commit the workspace's log says it made is its own on the ref, whoever
-/// pushed it.
+/// Fifty-fourth round, as the ninety-eighth turned it: workspace A's commit, pushed by a checkout
+/// of A's store, and then made again by A without one of its lines. The fifty-fourth round took
+/// the line back off the ref, as A's own; but a commit A made and never sent is, on the ref, the
+/// workspace's that sent it, and is not A's to take back, any more than the same commit object
+/// made by another writer of the same identity in the same second (ninety-eighth round: that
+/// writer's change was lost so). The line stays on the ref, and A's commit made again comes to
+/// what the ref has; taking the line back is a commit on top of the ref.
 #[test]
-fn a_commit_made_again_takes_back_its_line_when_another_workspace_on_the_store_pushed_it() {
+fn a_commit_made_again_leaves_its_line_when_another_workspace_on_the_store_pushed_it() {
   let Ok(server) = std::env::var("NV_SERVER") else {
     eprintln!("NV_SERVER is not set: skipping the test against a server");
     return;
@@ -12871,8 +12877,15 @@ fn a_commit_made_again_takes_back_its_line_when_another_workspace_on_the_store_p
   assert_eq!(code, 0, "{said}");
   let (_, said) = run("$NV push a; $NV sync a; $NV push a; $NV clone $URL main check >/dev/null && cat check/f");
   let ref_has: Vec<&str> = said.lines().rev().take(10).collect();
-  assert!(!ref_has.contains(&"A0"), "the line taken back is still on the ref: {said}");
+  assert!(ref_has.contains(&"A0"), "the line another workspace pushed left the ref: {said}");
   assert!(ref_has.contains(&"C1") && ref_has.contains(&"A1"), "{said}");
+  assert_eq!(run("cat a/f").1, run("cat check/f").1, "{said}");
+  // Taken back on top of the ref, it goes.
+  let (code, said) = run(
+    "grep -v A0 a/f > a/f.new && mv a/f.new a/f && $NV commit a 'without A0' >/dev/null && $NV push a >/dev/null && $NV clone $URL main check2 >/dev/null && cat check2/f",
+  );
+  assert_eq!(code, 0, "{said}");
+  assert!(!said.contains("A0") && said.contains("C1\n"), "{said}");
 }
 
 /// Fifty-sixth round: two commits of this workspace's own put on another writer's commit that
@@ -14551,6 +14564,96 @@ fn a_twin_commit_found_on_the_ref_is_asked_after_before_it_is_taken_for_one_s_ow
     let (_, got) = run("w2", "$NV sync . >/dev/null; cat z.txt x2.txt");
     assert_eq!(got, "Z\nX2\n", "{n} ({before} {cut}): the other writer's change is off the ref: {said}");
   }
+}
+
+/// Ninety-eighth round: the same twin commit, where the workspace never sent it, or sent it after
+/// the other writer's push had landed it. Its log said it made the commit, and that was taken for
+/// its own on the ref: taken back and pushed, the other writer's change left the ref.
+#[test]
+fn a_twin_commit_this_workspace_never_landed_is_not_its_own_to_take_back() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let same = "GIT_AUTHOR_NAME=dev GIT_COMMITTER_NAME=dev GIT_AUTHOR_DATE='1700000000 +0000' GIT_COMMITTER_DATE='1700000000 +0000'";
+  for (n, before) in ["$NV sync . >/dev/null 2>&1;", "$NV push . >/dev/null 2>&1;"].into_iter().enumerate() {
+    let (_root, run) = two_writers(&format!("twin-never-{n}"));
+    run("w1", &format!("echo Z > z.txt && $NV git add z.txt && {same} $NV git commit -qm wip"));
+    let (code, more) = run("w2", &format!("echo Z > z.txt && $NV git add z.txt && {same} $NV git commit -qm wip && $NV push . >/dev/null"));
+    assert_eq!(code, 0, "{more}");
+    let (_, said) = run(
+      "w1",
+      &format!(
+        "{before} $NV git reset -q --hard HEAD~1 && echo X2 > x2.txt && $NV commit . X2 >/dev/null && ($NV push . 2>&1; true) && $NV sync . 2>&1; $NV push . 2>&1"
+      ),
+    );
+    let (_, got) = run("w2", "$NV sync . >/dev/null; cat z.txt x2.txt");
+    assert_eq!(got, "Z\nX2\n", "{n} ({before}): the other writer's change is off the ref: {said}");
+  }
+}
+
+/// Ninety-eighth round: as above, with this workspace's push of the twin refused before it was
+/// read (the ref's rule): nothing of that sending arrived, and the other writer's landing of the
+/// same commit object, on the ref the refusal pointed to, is not this workspace's. Its "pushed"
+/// line stood, and a reset and a push took the other writer's file off the ref.
+#[test]
+fn a_twin_commit_whose_push_was_refused_unread_is_not_its_own_to_take_back() {
+  if std::env::var("NV_SERVER").is_err() || std::env::var("NV_TOKEN").is_err() {
+    eprintln!("NV_SERVER or NV_TOKEN is not set: skipping the test against a server");
+    return;
+  }
+  let same = "GIT_AUTHOR_NAME=dev GIT_COMMITTER_NAME=dev GIT_AUTHOR_DATE='1700000000 +0000' GIT_COMMITTER_DATE='1700000000 +0000'";
+  let (_root, run) = two_writers("twin-refused-unread");
+  let url = "$(sed -n 's/^remote //p' .nv/workspace)";
+  let (code, said) =
+    run("w1", &format!("echo Z > z.txt && $NV git add z.txt && {same} $NV git commit -qm wip && $NV team rule {url} main promoted"));
+  assert_eq!(code, 0, "{said}");
+  let (code, said) = run("w1", "$NV push .");
+  assert_ne!(code, 0, "the push under the rule landed: {said}");
+  let (code, more) = run(
+    "w2",
+    &format!(
+      "echo Z > z.txt && $NV git add z.txt && {same} $NV git commit -qm wip && $NV remote . {url} dev >/dev/null && $NV push . >/dev/null"
+    ),
+  );
+  assert_eq!(code, 0, "{more}");
+  let (_, said) = run(
+    "w1",
+    &format!(
+      "$NV remote . {url} dev >/dev/null && $NV sync . >/dev/null 2>&1; $NV git reset -q --hard HEAD~1 && echo X2 > x2.txt && $NV commit . X2 >/dev/null && ($NV push . 2>&1; true) && $NV sync . 2>&1; $NV push . 2>&1"
+    ),
+  );
+  let (_, got) = run("w2", "$NV sync . >/dev/null; cat z.txt x2.txt");
+  assert_eq!(got, "Z\nX2\n", "the other writer's change is off the ref: {said}");
+}
+
+/// Ninety-eighth round: a commit of this workspace's, landed by a checkout of its store while its
+/// own sending never left (killed once noted), and then made again here. It is the checkout's on
+/// the ref, and the sync keeps it there; the push was refused saying this workspace had pushed it
+/// and that the sync would take it back, which the sync then did not do.
+#[test]
+fn a_commit_a_checkout_of_the_store_landed_is_not_said_to_be_pushed_from_here() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
+  let (_root, run) = two_writers("sibling-landed");
+  let url = "$(sed -n 's/^remote //p' w1/.nv/workspace)";
+  let (code, said) = run(
+    ".",
+    &format!(
+      "echo A1 >> w1/a.txt && $NV commit w1 A1 >/dev/null && (NV_DIE_AT=push-noted $NV push w1 >/dev/null 2>&1; true) \
+       && $NV checkout w1/.nv/store $(sed -n 's/^head //p' w1/.nv/workspace) sib >/dev/null && $NV remote sib {url} main >/dev/null && $NV push sib >/dev/null"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  let (_, said) = run(
+    "w1",
+    "$NV sync . >/dev/null 2>&1; $NV git reset -q --hard HEAD~1 && echo A1x > x.txt && $NV commit . A1x >/dev/null && $NV push . 2>&1; $NV sync . 2>&1; $NV push . 2>&1",
+  );
+  assert!(!said.contains("which this workspace pushed"), "{said}");
+  let (_, got) = run("w2", "$NV sync . >/dev/null; tail -1 a.txt; cat x.txt");
+  assert_eq!(got, "A1\nA1x\n", "{said}");
 }
 
 /// Seventy-ninth round: the writer committed a change to L and the ref changed the same line; a

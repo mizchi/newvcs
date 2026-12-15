@@ -2,17 +2,6 @@
 
 ## From the ninety-eighth round
 
-- Many writers, a twin commit not sent (or not arrived) from here taken for this workspace's own
-  (class 1, the many-writers reviewer's `twinnever.sh sync|push`, `twinrule.sh reset sync
-  rule|readkey`, `twinwd.sh sync|push`). X and Y make one commit object; Y lands it. X never
-  pushed it, or its push was refused before it was read (a rule, a key that may only read), or
-  its sending was withdrawn plain: X's "commit"/"pushed" lines still count it as X's
-  (`pushed_from_here`), a reset and a push take it back off the ref, and Y's file is gone. And the
-  server answers a push it already has (`again`) without recording who sent it, and X is told
-  "pushed 1 commit" (class 2 as well). Open.
-- A sibling on the same store lands A's commit while A's own sending never arrived; A resets past
-  it and pushes: refused saying `nv sync` takes the ref's back, and the sync writes A's commit
-  back unsaid (class 2, `sibtheirs.sh`).
 - Server, withdrawals (the server reviewer's `repro-90.py`, `p98/w4.py`, `p98/w8.py`): a commit the
   server made (rebased, or a `merge=union` merge) or a promotion brought answers `landed` to any
   sending's withdrawal, one that sent nothing included, where it should answer `onRef`; and the

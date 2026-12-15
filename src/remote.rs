@@ -1142,11 +1142,12 @@ fn stands_on(store: &mut Store, from: Option<Id>, at: &Id) -> bool {
 /// The commit of this workspace's own the ref had where the workspace last saw it, and that the
 /// workspace no longer stands on: a commit it pushed and has since made again (an amend, a reset
 /// and a commit). Looked for from that tip down to where the workspace stands on the ref now; a
-/// commit of another writer's, reset here, is not one (thirty-fourth round).
+/// commit of another writer's, reset here, is not one (thirty-fourth round). Nor is one made here
+/// and landed by another sending, as `pushed_from_here` has it: that is the sync's to keep, not to
+/// take back (ninety-eighth round: refused saying the sync would take it back, which it did not).
 fn made_again_of_pushed(store: &mut Store, ws: &Workspace, heard_at: Option<Id>) -> Option<Id> {
   let tip = heard_at.filter(|at| !stands_on(store, ws.base, at))?;
-  let own: std::collections::HashSet<String> =
-    ws.operations().into_iter().filter(|(_, what, _)| what == "commit" || what == "landed").map(|(_, _, id)| id).collect();
+  let own = ws.pushed_from_here();
   let mut at = Some(tip);
   for _ in 0..100_000 {
     let id = at?;
@@ -1715,7 +1716,11 @@ fn push_on(
     // Refused for who asked, or for the ref's rule, before its body was read: nothing of this
     // sending lands, and it is heard back from (seventy-seventh round: the note stayed, and the
     // workspace could not be pointed at another ref, as the refusal advised, nor restored).
+    // Nor is what it sent this workspace's on the ref, should another writer push the same commit
+    // objects (ninety-eighth round: the "pushed" line stayed, and the other's landing was taken
+    // for this one's).
     if !earlier && refused_unread(why) {
+      let _ = ws.log_all("unsent", &sent);
       let _ = std::fs::remove_file(workspace::unheard(ws));
     }
   })?;
@@ -1739,9 +1744,17 @@ fn push_on(
   // came from had pushed was told "pushed", and "now at" the commit that push landed).
   let furthest = furthest_step(&answer);
   let found_again = given_again(&answer);
+  // On the ref already, landed by another sending of the same commit objects: another writer's,
+  // which made the same commit (one identity, one second, one change). Found, and not this
+  // workspace's to take back off the ref when it makes them again (ninety-eighth round: the answer
+  // was taken for this push's landing, and the other writer's change was lost).
+  let theirs = answer["theirs"].as_bool() == Some(true) && matches!(answer["status"].as_str(), Some("updated" | "rebased"));
+  if theirs {
+    ws.log_all("theirs", &sent)?;
+  }
   scoped_of(&mut done, &answer);
   match answer["status"].as_str() {
-    _ if found_again => done.found += own_commits,
+    _ if found_again || theirs => done.found += own_commits,
     Some("updated") => {
       done.updated += own_commits;
     }
@@ -1800,7 +1813,9 @@ fn push_on(
   *HEARD_LANDED.lock().unwrap_or_else(|e| e.into_inner()) = Some(sending.clone());
   // Its own commits as they landed: taken with the others', and not counted among them.
   done.landed = answer["commits"].as_array().into_iter().flatten().filter_map(|id| id_of(id).ok()).collect();
-  log_landed(ws, &done.landed);
+  if !theirs {
+    log_landed(ws, &done.landed);
+  }
   take_commits(store, &url, &answer)?;
   let came: Vec<Id> = steps(&answer).collect();
   let kept = keep_inlined(store, &came, inlined)?;
@@ -2308,6 +2323,10 @@ fn withdrawn(ws: &Workspace, url: &str, name: &str, last: &Id, sending: &str) ->
   let withdrawn = answer["withdrawn"].as_bool() == Some(true);
   if withdrawn && answer["onRef"].as_bool() == Some(true) {
     ws.log("theirs", last)?;
+  } else if withdrawn {
+    // Withdrawn, the sending never lands: should the commit reach the ref by another writer's push
+    // of the same object, it is not this workspace's (ninety-eighth round).
+    ws.log("unsent", last)?;
   }
   Ok(withdrawn)
 }
@@ -2596,6 +2615,9 @@ impl Synced {
 /// put them on a newer tip, under ids of its making that nothing else here names (thirty-third
 /// round: such a commit, made again, was merged as someone else's). A note lost to a kill only
 /// leaves such a commit taken for someone else's, as before.
+/// The versions a file left with both was merged from: base, ours, theirs, and what was written.
+type Sides = (Option<Entry>, Entry, Entry, Id);
+
 fn log_landed(ws: &Workspace, landed: &[Id]) {
   let made: std::collections::HashSet<String> =
     ws.operations().into_iter().filter(|(_, what, _)| what == "commit" || what == "landed").map(|(_, _, id)| id).collect();
@@ -5291,7 +5313,7 @@ fn arrive_from(
   let ws_root = ws.root.clone();
   // What each file left with both versions was merged from, and the bytes merged: kept in the
   // store as its conflict once the arrival is written (`docs/conflicts.md`).
-  let sides: std::cell::RefCell<std::collections::HashMap<Vec<u8>, (Option<Entry>, Entry, Entry, Id)>> = Default::default();
+  let sides: std::cell::RefCell<std::collections::HashMap<Vec<u8>, Sides>> = Default::default();
   let three_way =
     |store: &mut Store, path: &[u8], was: Option<Entry>, ours: Entry, theirs: Entry| -> Result<Option<(Vec<u8>, bool, u32)>> {
       // The mode is merged as the text is: whoever changed it from what both had, has it.

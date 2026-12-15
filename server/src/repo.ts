@@ -171,6 +171,11 @@ export type Landed = {
   since: Step[];
   merged?: string[];
   again?: true;
+  /// With `again`: the commits were landed by another sending, not this one, which carried the same
+  /// commit objects (ninety-eighth round: two writers of one identity made one commit object in one
+  /// second; the second's push was answered as if it had landed it, and it took the other's change
+  /// back off the ref as its own).
+  theirs?: true;
   /// Paths the push changed that another key's live declaration holds (`scope`): said, not refused.
   scoped?: Scoped[];
 };
@@ -463,6 +468,16 @@ export class Repo extends DurableObject<Env> {
       this.dropAside(ref, sent);
       return { withdrawn: true as const };
     });
+  }
+
+  /// A push answered as one that landed before: said to be another sending's where its last commit
+  /// was landed by sendings this one is not among. One nothing was noted of (the server's own, or
+  /// a push that named no sending) is not said to be anyone's.
+  private whose(ref: string, sent: Uint8Array, sending: Uint8Array | null, result: PushResult): PushResult {
+    if (sending === null || (result.status !== "updated" && result.status !== "rebased")) return result;
+    const by = this.ctx.storage.sql.exec<{ sending: ArrayBuffer }>("SELECT sending FROM sent_by WHERE ref = ? AND id = ?", ref, sent).toArray();
+    if (by.length === 0 || by.some((row) => hex(new Uint8Array(row.sending)) === hex(sending))) return result;
+    return { ...result, theirs: true };
   }
 
   /// Which sending landed each commit of a push, by the id it was sent under: a withdrawal is
@@ -826,14 +841,14 @@ export class Repo extends DurableObject<Env> {
         return { status: "unknown-base", tip: null };
       }
 
-      // Landed before, as it was or moved: the same answer again.
+      // Landed before, as it was or moved: the same answer again, and whether this sending landed it.
       const again = at ? this.landedBefore(ref, sent, first, chain.length, since) : null;
-      if (again) return again;
+      if (again) return this.whose(ref, sent, sending, again);
 
       // Every one of them is on the ref already, though not from this push: the ref has them.
       if (had === all.length && at) {
         const seq = sql.exec<{ seq: number }>("SELECT seq FROM history WHERE ref = ? AND id = ?", ref, sent).toArray()[0]!.seq;
-        return { status: "updated", commit: hex(sent), commits: all.map((c) => hex(idOf(c))), seq, behind: 0, since: since(), again: true };
+        return this.whose(ref, sent, sending, { status: "updated", commit: hex(sent), commits: all.map((c) => hex(idOf(c))), seq, behind: 0, since: since(), again: true });
       }
 
       const parent = first.parents[0] ?? null;
@@ -1526,7 +1541,7 @@ export class Repo extends DurableObject<Env> {
       const again = this.landedBefore(ref, sent, commits[0]!, chain.length, () =>
         after === null ? [] : this.steps(ref, after, Number.MAX_SAFE_INTEGER, Math.min(page, RPC_MAX)),
       );
-      if (again) return again;
+      if (again) return this.whose(ref, sent, sending, again);
       // Withdrawn while it was merged: not landed, and not kept aside as the conflict it was.
       if (this.withdrawnPush(ref, sending)) {
         this.dropAside(ref, sent);

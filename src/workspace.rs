@@ -778,7 +778,7 @@ impl Workspace {
   /// not read from these files.
   fn note_converted(&self, what: &str) -> Result<()> {
     match what {
-      "sync" | "landed" | "fork" | "theirs" => Ok(()),
+      "sync" | "landed" | "fork" | "theirs" | "unsent" => Ok(()),
       _ => crate::eol::note_if_converted(&self.root),
     }
   }
@@ -795,22 +795,24 @@ impl Workspace {
   /// The commits this workspace sent in a push (or that landed for it under ids of the server's
   /// making) since it was forked, as its log says: what is its own on the ref, published from
   /// here. A fork's log is its parent's up to the fork, and a commit the parent made and pushed
-  /// after is the parent's, not the fork's to take back (thirty-eighth round). And the commits it
-  /// made: on the ref, they are its own whoever pushed them (fifty-fourth round: one pushed by a
-  /// checkout of this workspace's store, and then made again here, was taken for someone else's,
-  /// and what the commit made again took back stayed on the ref). Not those it set aside since
+  /// after is the parent's, not the fork's to take back (thirty-eighth round). A commit made here
+  /// and never sent from here is not its own on the ref: another writer of the same identity may
+  /// have made the same commit object in the same second and pushed it (ninety-eighth round: taken
+  /// for this workspace's own, it was taken back off the ref, and the other writer's change with
+  /// it). What a checkout of this workspace's store pushed of its commits is so too: made again
+  /// here, what it took back stays on the ref, as it does when another writer pushed it (the
+  /// fifty-fourth round took it for this workspace's own). Not those it set aside since
   /// (`restore pushed`): given up here, what brings them to the ref is somebody else's doing.
   /// Nor one the server said another writer landed, the same commit object made there too, where
   /// this workspace's own sending of it did not land (ninety-sixth round).
   pub fn pushed_from_here(&self) -> std::collections::HashSet<String> {
     let operations = self.operations();
     let since = operations.iter().rposition(|(_, what, _)| what == "fork").map_or(0, |at| at + 1);
-    let kept = operations.iter().rposition(|(_, what, _)| what == "set-aside").map_or(since, |at| (at + 1).max(since));
     // Where the server said so, after the workspace sent it (ninety-seventh round: the sending was
     // noted as pushed before it went, and still counted once the other writer's landing was known).
     let mut theirs: std::collections::HashMap<&String, usize> = std::collections::HashMap::new();
     for (at, (_, what, id)) in operations.iter().enumerate().skip(since) {
-      if what == "theirs" {
+      if what == "theirs" || what == "unsent" {
         theirs.insert(id, at);
       }
     }
@@ -818,10 +820,7 @@ impl Workspace {
     operations[since..]
       .iter()
       .enumerate()
-      .filter(|(at, (_, what, id))| {
-        ((what == "pushed" || what == "landed") && !theirs_after(since + at, id))
-          || (what == "commit" && since + at >= kept && !theirs.contains_key(id))
-      })
+      .filter(|(at, (_, what, id))| (what == "pushed" || what == "landed") && !theirs_after(since + at, id))
       .map(|(_, (_, _, id))| id.clone())
       .collect()
   }

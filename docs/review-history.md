@@ -8976,7 +8976,19 @@ requests to about 450 repositories.
   it went back over, and did not log a setting aside; what was advised next left Git's commit in
   Git's reflog alone. What it set aside is now logged and named, whatever it could not write, as
   when it writes everything (`a_restore_pushed_that_cannot_write_a_file_still_keeps_the_commit_it_sets_aside`).
-- **Many writers**, a twin commit this workspace never sent, or whose sending never arrived, taken
-  for its own and taken back off the ref: open (TODO.md).
+- **Many writers**, a twin commit (one commit object, made by two writers of one identity in one
+  second) this workspace never sent, or whose sending never arrived, taken for its own and taken
+  back off the ref, with the other writer's file. A commit is now this workspace's on the ref only
+  where it was sent from here and not refused unread, withdrawn, or answered as another sending's:
+  the server says `theirs` where a push it already has was landed by another sending. This turns
+  the fifty-fourth round: a commit this workspace made and a checkout of its store pushed is that
+  checkout's, and made again here, its line stays on the ref
+  (`a_twin_commit_this_workspace_never_landed_is_not_its_own_to_take_back`,
+  `a_twin_commit_whose_push_was_refused_unread_is_not_its_own_to_take_back`,
+  `a_commit_made_again_leaves_its_line_when_another_workspace_on_the_store_pushed_it`). The
+  reviewer's eight forms keep the other writer's file. The same rule now names what a push refuses
+  as "made again": a commit made here that a checkout of the store landed, while this workspace's
+  own sending never left, was called pushed from here, and the sync was said to take it back, which
+  it did not (`a_commit_a_checkout_of_the_store_landed_is_not_said_to_be_pushed_from_here`).
 - The server's answers to withdrawals, its cost with many commits in one push, and seven
   wrong states after kills in snapshots and `nv git`: open (TODO.md). None lost work.

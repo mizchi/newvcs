@@ -953,6 +953,19 @@ test("a push not heard back from is withdrawn: landed, it says so, and not lande
   assert.deepEqual(await withdraw(idOf(mid), sending(5)), { status: 200, body: { withdrawn: true, onRef: true } });
   assert.deepEqual(await withdraw(idOf(end), sending(5)), { status: 200, body: { withdrawn: true, onRef: true } });
   assert.deepEqual(await withdraw(idOf(end), sending(4)), { status: 200, body: { landed: true } });
+  // Pushed again, by the sending that landed it and by another: the same answer, and to the other
+  // that the commits on the ref are another sending's (ninety-eighth round: the other writer was
+  // told its push landed them, and took them back off the ref as its own).
+  const pushedAgain = async (by: string) =>
+    (await (await ask(`/o/r/push/main?after=3&commits=2&sending=${by}`, { method: "POST", body: frame(mid, end, x1, x2) })).json()) as {
+      status: string;
+      commit: string;
+      theirs?: boolean;
+    };
+  const [own, twin] = [await pushedAgain(sending(4)), await pushedAgain(sending(6))];
+  assert.deepEqual([own.status, own.commit, own.theirs], ["updated", hex(idOf(end)), undefined]);
+  assert.deepEqual([twin.status, twin.commit, twin.theirs], ["updated", hex(idOf(end)), true]);
+  assert.equal(againSaid.commit && (againSaid as { theirs?: boolean }).theirs, undefined, "a sending's own push again is its own");
   // Landed with no sending named (a client before sendings): landed, whoever asks.
   const [y1] = [text("y1\n")];
   const plain = commit(idOf(end), [["y", y1]], "plain");
