@@ -1621,47 +1621,56 @@ fn a_failed_append_does_not_cut_what_another_workspace_took_in() {
   assert_eq!(code, 0, "what the snapshot names is not in the store: {restored}");
 }
 
-/// A disk image attached at a directory: let go of, and removed, when the test ends, however it
-/// ends.
-struct Attached {
+/// A small file system mounted at a directory: a disk image on macOS, a tmpfs elsewhere. Let go
+/// of, and its image removed, when the test ends, however it ends.
+struct Mounted {
   at: PathBuf,
-  image: PathBuf,
+  image: Option<PathBuf>,
 }
 
-impl Drop for Attached {
+impl Drop for Mounted {
   fn drop(&mut self) {
-    let _ = Command::new("hdiutil").args(["detach", "-quiet", "-force"]).arg(&self.at).status();
-    let _ = std::fs::remove_file(&self.image);
+    match &self.image {
+      Some(image) => {
+        let _ = Command::new("hdiutil").args(["detach", "-quiet", "-force"]).arg(&self.at).status();
+        let _ = std::fs::remove_file(image);
+      }
+      None => {
+        let _ = Command::new("umount").arg(&self.at).stderr(Stdio::null()).status();
+      }
+    }
   }
 }
 
-/// The test above where a disk does fill: macOS, where the file size limit does not stop an
-/// append and that test is left out. The store is on a disk image, filled but for room for the
-/// file's record and part of the one after it. HFS+, which writes what fits of a write (macOS CI:
-/// with 49,152 bytes free, a write of 200,000 to a file of 1,000 wrote 3,096 and then 49,152);
-/// APFS refused a write of what it said was free less 50,000 bytes, and wrote nothing of it.
+/// The test above where a disk does fill: on macOS, where the file size limit does not stop an
+/// append and that test is left out, and wherever a tmpfs can be mounted (as root on Linux). The
+/// store is on a small file system, filled but for room for the file's record and part of the one
+/// after it, and left full until the snapshot has ended: given room, the snapshot writes what is
+/// waiting again on its way out, and puts back what it cut. On macOS HFS+, which writes what fits
+/// of a write (macOS CI: with 49,152 bytes free, a write of 200,000 to a file of 1,000 wrote
+/// 3,096 and then 49,152); APFS refused a write of what it said was free less 50,000 bytes, and
+/// wrote nothing of it.
 #[test]
 fn a_failed_append_on_a_full_disk_does_not_cut_what_another_workspace_took_in() {
-  if !Path::new("/usr/bin/hdiutil").exists() {
-    eprintln!("no disk images here (hdiutil): left out");
-    return;
-  }
-  let attached = || Attached {
-    at: Path::new(env!("CARGO_TARGET_TMPDIR")).join("agent-append-full-taken-in/.nv/store"),
-    image: Path::new(env!("CARGO_TARGET_TMPDIR")).join("agent-append-full-taken-in.dmg"),
-  };
-  // One left attached by a run that was killed.
-  drop(attached());
+  let image = Path::new("/usr/bin/hdiutil").exists().then(|| Path::new(env!("CARGO_TARGET_TMPDIR")).join("agent-append-full-taken-in.dmg"));
+  let mounted =
+    || Mounted { at: Path::new(env!("CARGO_TARGET_TMPDIR")).join("agent-append-full-taken-in/.nv/store"), image: image.clone() };
+  // One left mounted by a run that was killed.
+  drop(mounted());
   let dir = workspace("append-full-taken-in");
   let d = dir.display().to_string();
-  ok(
-    &dir,
-    &format!(
-      "rm -rf {d}.dmg {d}.was && hdiutil create -quiet -size 8m -fs HFS+ -volname nvfull {d}.dmg && mv .nv/store {d}.was && mkdir .nv/store && \
-       hdiutil attach -quiet -nobrowse -mountpoint .nv/store {d}.dmg"
+  let mount = match &image {
+    Some(_) => format!(
+      "hdiutil create -quiet -size 8m -fs HFS+ -volname nvfull {d}.dmg && hdiutil attach -quiet -nobrowse -mountpoint .nv/store {d}.dmg"
     ),
-  );
-  let _attached = attached();
+    None => "mount -t tmpfs -o size=8m nvfull .nv/store".to_string(),
+  };
+  let (code, said) = code_of(&dir, &format!("rm -rf {d}.dmg {d}.was && mv .nv/store {d}.was && mkdir .nv/store && {mount}"));
+  if code != 0 {
+    eprintln!("no small file system can be mounted here: left out ({said})");
+    return;
+  }
+  let _mounted = mounted();
   ok(&dir, &format!("cp -Rp {d}.was/. .nv/store/ && rm -rf {d}.was"));
   let b = fresh("append-full-taken-in-b");
   std::fs::remove_dir(&b).unwrap();
@@ -1674,18 +1683,17 @@ fn a_failed_append_on_a_full_disk_does_not_cut_what_another_workspace_took_in() 
   ok(&dir, &format!("head -c 3000 /dev/urandom > {bs}.shared && cp {bs}.shared shared && head -c 600000 /dev/urandom > zbig"));
   let free: u64 = ok(&dir, "df -k .nv/store | awk 'NR==2 {print $4}'").trim().parse::<u64>().unwrap() * 1024;
   ok(&dir, &format!("head -c {} /dev/zero > .nv/store/fill", free - 3000 - 150_000));
-  let filled = ok(&dir, "df -k .nv/store | awk 'NR==2 {print $4}'");
   ok(
     &dir,
     &format!(
       "( (NV_PAUSE_AT=segment-write-failed $NV snapshot . > {bs}.a 2>&1; echo end >> {bs}.a) </dev/null >/dev/null 2>&1 & ) && \
-       sleep 1 && wc -c < .nv/store/objects.seg > {bs}.during && rm .nv/store/fill && cp {bs}.shared {bs}/shared"
+       sleep 1 && wc -c < .nv/store/objects.seg > {bs}.during && cp {bs}.shared {bs}/shared"
     ),
   );
   let (_, taken) = code_of(&b, "$NV snapshot . 2>&1");
-  let said = ok(&dir, &format!("while ! grep -q '^end$' {bs}.a; do sleep 1; done; cat {bs}.a"));
+  let said = ok(&dir, &format!("while ! grep -q '^end$' {bs}.a; do sleep 1; done; rm .nv/store/fill; cat {bs}.a"));
   let during: u64 = ok(&dir, &format!("cat {bs}.during")).trim().parse().unwrap();
-  let why = format!("{size} bytes before, {free} free, {filled} KB once filled, {during} while it failed");
+  let why = format!("{size} bytes before, {free} free, {during} while it failed");
   assert!(said.contains("cannot write the segment"), "the append did not run out of room ({why}): {said}");
   assert!(during >= shared_ends, "the disk took too little of the append to have the file whole ({why}): {said}");
   let (code, verified) = code_of(&dir, "$NV verify .nv/store");

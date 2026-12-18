@@ -27,7 +27,7 @@ it, and stopped cut short. It syncs only what it wrote now.
   limit of 5,120 made a file of 6,144), so
   `a_failed_append_does_not_cut_what_another_workspace_took_in` is left out there, and
   `a_failed_append_on_a_full_disk_does_not_cut_what_another_workspace_took_in` fills an HFS+
-  disk image instead. The other tests that run out of room by the limit pass on macOS, where
+  disk image instead (a tmpfs on Linux, as root). The other tests that run out of room by the limit pass on macOS, where
   why they still run out is not known; a restore, a sync and a checkout on a full disk image are
   untested. APFS is untested: it refused a write of what it said was free less 50,000 bytes and
   wrote nothing of it, where HFS+ writes what fits.
