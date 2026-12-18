@@ -7428,6 +7428,10 @@ fn restore_noted_as(
   // Where Git is when the files are looked at: a move of Git's after that, and before the first
   // file is written, would have the state's files put over Git's (twenty-third round: a branch
   // switched while a restore ran was undone by it, and the undoing published by the next commit).
+  // Beside Git, a going back writes with Git's index lock held: a commit Git would make meanwhile
+  // is refused by Git (`colocated::hold_while_going_back`, a guard until the window is closed
+  // another way).
+  let _git_held = if undo.is_some() || aside { Some(crate::colocated::hold_while_going_back(&ws.root)?) } else { None };
   let git_was = crate::colocated::where_git_is(&ws.root);
   // Nor one after the command took Git's moves in and before this look: what Git committed then
   // is not what the restore was asked to go back over (ninety-third round: `restore . pushed` took

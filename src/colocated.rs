@@ -584,6 +584,27 @@ fn hold_index(root: &Path) -> Result<IndexHeld> {
   Ok(IndexHeld { root: root.to_path_buf(), handed: false })
 }
 
+/// Git's index lock, held while a restore that goes back (`before-sync`, `pushed`) writes its files
+/// beside Git, and let go of when it has written them. A guard, until the window it closes is
+/// closed another way: with nothing killed, a `git update-ref` or `git reset --soft` to a commit
+/// below and a commit made on it while the restore placed its files was now and then taken in
+/// part, and Git's commit, holding what the restore wrote, published a revert of the ref's change
+/// (ninety-fifth and ninety-sixth rounds). Held, a commit Git would make then is refused by Git
+/// itself, as `git pull` makes it refuse one. Killed holding it, the lock says it is nv's, and the
+/// next command of nv's lets go of it (`nv reconcile .` says so); until then Git refuses to stage.
+pub(crate) struct HeldWhileGoingBack(#[allow(dead_code)] Option<IndexHeld>);
+
+pub(crate) fn hold_while_going_back(root: &Path) -> Result<HeldWhileGoingBack> {
+  // `NV_NO_GUARD_GOING_BACK=1`: the tests of what nv does with a Git commit in that window, which
+  // the guard would have Git refuse.
+  if !shared(root) || std::env::var_os("NV_NO_GUARD_GOING_BACK").is_some_and(|v| v == "1") {
+    return Ok(HeldWhileGoingBack(None));
+  }
+  // What an earlier nv killed holding it left is let go of first, and a Git at work refuses.
+  locked(root)?;
+  Ok(HeldWhileGoingBack(Some(hold_index(root)?)))
+}
+
 /// Let go of Git's index lock if it is one nv took.
 fn let_go_of_index(root: &Path) {
   let dir = root.join(".git");

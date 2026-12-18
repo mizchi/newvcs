@@ -8050,7 +8050,7 @@ fn beside_git_a_series_stopped_during_a_before_sync_keeps_its_change_on_disk() {
     let (code, said) = script(
       &root,
       &format!(
-        "git clone -q repo c && cd c && printf '1\\n2\\n3\\n' > m.txt && echo x > x.txt && git add -A && git commit -qm base && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && git pull -q ../c main 2>/dev/null; git switch -qc side && echo nS > n.txt && git add n.txt && git commit -qm side-n && printf '1\\n2\\nm3S\\n' > m.txt && echo xS > x.txt && git commit -qam side-mx && git format-patch -q -2 --stdout side > ../two.patch && git switch -q main && echo xB > x.txt && git commit -qam b-x && $NV status . >/dev/null 2>&1; cd ../c && printf 'A1\\n2\\n3\\n' > m.txt && $NV commit . a1 >/dev/null && $NV push . >/dev/null && cd ../d && $NV sync . >/dev/null && sleep 1 && git update-index -q --refresh && ( (NV_NO_WATCH=1 NV_PAUSE_AT=restore-placing $NV restore . before-sync > ../undo.out 2>&1; echo end >> ../undo.out) & ) && sleep 1 && ({run} >/dev/null 2>&1; true) && while ! grep -q '^end$' ../undo.out; do sleep 1; done && echo xR > x.txt && git add x.txt && {go_on} >/dev/null 2>&1 && echo M=$(git show HEAD:m.txt) && echo D=$(cat m.txt)"
+        "git clone -q repo c && cd c && printf '1\\n2\\n3\\n' > m.txt && echo x > x.txt && git add -A && git commit -qm base && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && git pull -q ../c main 2>/dev/null; git switch -qc side && echo nS > n.txt && git add n.txt && git commit -qm side-n && printf '1\\n2\\nm3S\\n' > m.txt && echo xS > x.txt && git commit -qam side-mx && git format-patch -q -2 --stdout side > ../two.patch && git switch -q main && echo xB > x.txt && git commit -qam b-x && $NV status . >/dev/null 2>&1; cd ../c && printf 'A1\\n2\\n3\\n' > m.txt && $NV commit . a1 >/dev/null && $NV push . >/dev/null && cd ../d && $NV sync . >/dev/null && sleep 1 && git update-index -q --refresh && ( (NV_NO_WATCH=1 NV_PAUSE_AT=restore-placing NV_NO_GUARD_GOING_BACK=1 $NV restore . before-sync > ../undo.out 2>&1; echo end >> ../undo.out) & ) && sleep 1 && ({run} >/dev/null 2>&1; true) && while ! grep -q '^end$' ../undo.out; do sleep 1; done && echo xR > x.txt && git add x.txt && {go_on} >/dev/null 2>&1 && echo M=$(git show HEAD:m.txt) && echo D=$(cat m.txt)"
       ),
     );
     assert_eq!(code, 0, "{run}: {said}");
@@ -8137,7 +8137,7 @@ fn beside_git_a_git_commit_during_a_restore_does_not_revert_what_it_stands_on() 
     let (code, said) = script(
       &root,
       &format!(
-        "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && {setup} && echo mine > m.txt && git add m.txt && ( (NV_NO_WATCH=1 NV_PAUSE_AT=restore-placing $NV restore . {to} > ../restore.out 2>&1; echo end >> ../restore.out) & ) && sleep 3 && git commit -q -m mid && while ! grep -q '^end$' ../restore.out; do sleep 1; done && cat ../restore.out && git log --format=%s && echo status: && git status --porcelain && echo files: && cat a.txt b.txt m.txt"
+        "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && {setup} && echo mine > m.txt && git add m.txt && ( (NV_NO_WATCH=1 NV_PAUSE_AT=restore-placing NV_NO_GUARD_GOING_BACK=1 $NV restore . {to} > ../restore.out 2>&1; echo end >> ../restore.out) & ) && sleep 3 && git commit -q -m mid && while ! grep -q '^end$' ../restore.out; do sleep 1; done && cat ../restore.out && git log --format=%s && echo status: && git status --porcelain && echo files: && cat a.txt b.txt m.txt"
       ),
     );
     assert_eq!(code, 0, "{to}: {said}");
@@ -8168,11 +8168,45 @@ fn beside_git_a_git_move_during_before_sync_over_the_workspaces_own_commit_keeps
     let (code, said) = script(
       &root,
       &format!(
-        "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && cd ../c && echo theirs > a.txt && $NV commit . theirs >/dev/null && $NV push . >/dev/null && cd ../d && echo nB > n.txt && git add n.txt && git commit -q -m b-local && $NV sync . >/dev/null 2>&1 && ( (NV_NO_WATCH=1 NV_PAUSE_AT=restore-placing $NV restore . before-sync > ../restore.out 2>&1; echo end >> ../restore.out) & ) && sleep 1 && {op} && while ! grep -q '^end$' ../restore.out; do sleep 1; done && cat ../restore.out && echo a=$(cat a.txt)"
+        "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && cd ../c && echo theirs > a.txt && $NV commit . theirs >/dev/null && $NV push . >/dev/null && cd ../d && echo nB > n.txt && git add n.txt && git commit -q -m b-local && $NV sync . >/dev/null 2>&1 && ( (NV_NO_WATCH=1 NV_PAUSE_AT=restore-placing NV_NO_GUARD_GOING_BACK=1 $NV restore . before-sync > ../restore.out 2>&1; echo end >> ../restore.out) & ) && sleep 1 && {op} && while ! grep -q '^end$' ../restore.out; do sleep 1; done && cat ../restore.out && echo a=$(cat a.txt)"
       ),
     );
     assert_eq!(code, 0, "{op}: {said}");
     assert!(said.contains("a=theirs"), "{op}: A's work was left reverted on disk: {said}");
+    let (code, said) = script(
+      &root,
+      "cd d && git add -A && $NV commit . after >/dev/null 2>&1; ($NV push . >/dev/null 2>&1 || ($NV sync . >/dev/null 2>&1; $NV commit . after2 >/dev/null 2>&1; $NV push . >/dev/null 2>&1)); cd ../c && $NV sync . >/dev/null 2>&1; cat a.txt",
+    );
+    assert_eq!(code, 0, "{op}: {said}");
+    assert_eq!(said.lines().next(), Some("theirs"), "{op}: A's work was taken off the ref: {said}");
+  }
+}
+
+/// Ninety-fifth and ninety-sixth rounds, with nothing killed: `git update-ref` or `git reset
+/// --soft` to a commit below, and a commit made on it, while `nv restore <dir> before-sync` placed
+/// its files. Now and then the restore took the first move in and wrote on top, Git's commit held
+/// what it wrote, and the next push published the revert of the ref's change. While a restore that
+/// goes back writes beside Git, nv holds Git's index lock, as `git pull` does: a commit Git would
+/// make then is refused by Git itself, before it does anything. A guard until the window is closed
+/// another way (`colocated::hold_while_going_back`): this test goes with it.
+#[test]
+fn beside_git_a_commit_while_a_going_back_writes_is_refused_by_git() {
+  let ops = [
+    "git update-ref refs/heads/main HEAD~1 && git commit -q --allow-empty -m mid",
+    "git reset -q --soft HEAD~1 && git commit -q --allow-empty -m mid",
+    "git commit -q --allow-empty -m mid",
+  ];
+  for (n, op) in ops.iter().enumerate() {
+    let Some((root, url)) = shared_file(&format!("git-commit-refused-going-back-{n}")) else { return };
+    let (code, said) = script(
+      &root,
+      &format!(
+        "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && cd ../c && echo theirs > a.txt && $NV commit . theirs >/dev/null && $NV push . >/dev/null && cd ../d && echo nB > n.txt && git add n.txt && git commit -q -m b-local && $NV sync . >/dev/null 2>&1 && ( (NV_NO_WATCH=1 NV_PAUSE_AT=restore-placing $NV restore . before-sync > ../restore.out 2>&1; echo end >> ../restore.out) & ) && sleep 1 && (({op}) > ../op.out 2>&1; true) && while ! grep -q '^end$' ../restore.out; do sleep 1; done && cat ../op.out && echo last=$(git log -1 --format=%s)"
+      ),
+    );
+    assert_eq!(code, 0, "{op}: {said}");
+    assert!(said.contains("index.lock"), "{op}: Git's commit was not refused: {said}");
+    assert!(!said.contains("last=mid"), "{op}: Git's commit was made in the window: {said}");
     let (code, said) = script(
       &root,
       "cd d && git add -A && $NV commit . after >/dev/null 2>&1; ($NV push . >/dev/null 2>&1 || ($NV sync . >/dev/null 2>&1; $NV commit . after2 >/dev/null 2>&1; $NV push . >/dev/null 2>&1)); cd ../c && $NV sync . >/dev/null 2>&1; cat a.txt",
@@ -8200,7 +8234,7 @@ fn beside_git_a_git_revert_made_before_a_restore_wrote_is_not_taken_for_one_that
     let (code, said) = script(
       &root,
       &format!(
-        "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && {setup} && ( (NV_NO_WATCH=1 NV_PAUSE_AT=restore-placing $NV restore . {to} > ../restore.out 2>&1; echo end >> ../restore.out) & ) && sleep 1 && git revert --no-edit HEAD >/dev/null && while ! grep -q '^end$' ../restore.out; do sleep 1; done && cat ../restore.out && echo n=$(cat n.txt)"
+        "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && {setup} && ( (NV_NO_WATCH=1 NV_PAUSE_AT=restore-placing NV_NO_GUARD_GOING_BACK=1 $NV restore . {to} > ../restore.out 2>&1; echo end >> ../restore.out) & ) && sleep 1 && git revert --no-edit HEAD >/dev/null && while ! grep -q '^end$' ../restore.out; do sleep 1; done && cat ../restore.out && echo n=$(cat n.txt)"
       ),
     );
     assert_eq!(code, 0, "{to}: {said}");
@@ -8234,7 +8268,7 @@ fn beside_git_a_git_revert_committed_after_a_restore_wrote_is_not_taken_for_one_
     let (code, said) = script(
       &root,
       &format!(
-        "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && for f in n s u; do echo ${{f}}B > $f.txt; done && $NV commit . nb >/dev/null && $NV push . >/dev/null && for f in n s u; do echo ${{f}}K > $f.txt; done && $NV commit . k >/dev/null && ( (NV_NO_WATCH=1 NV_PAUSE_AT=restore-placing $NV restore . pushed > ../restore.out 2>&1; echo end >> ../restore.out) & ) && {git} && while ! grep -q '^end$' ../restore.out; do sleep 1; done && cat ../restore.out && echo n=$(cat n.txt) s=$(cat s.txt) u=$(cat u.txt)"
+        "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && for f in n s u; do echo ${{f}}B > $f.txt; done && $NV commit . nb >/dev/null && $NV push . >/dev/null && for f in n s u; do echo ${{f}}K > $f.txt; done && $NV commit . k >/dev/null && ( (NV_NO_WATCH=1 NV_PAUSE_AT=restore-placing NV_NO_GUARD_GOING_BACK=1 $NV restore . pushed > ../restore.out 2>&1; echo end >> ../restore.out) & ) && {git} && while ! grep -q '^end$' ../restore.out; do sleep 1; done && cat ../restore.out && echo n=$(cat n.txt) s=$(cat s.txt) u=$(cat u.txt)"
       ),
     );
     assert_eq!(code, 0, "{how}: {said}");
@@ -8260,7 +8294,7 @@ fn beside_git_a_squash_merge_stopped_in_a_restores_window_keeps_its_conflicts() 
   let (code, said) = script(
     &root,
     &format!(
-      "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && for f in n u; do echo ${{f}}B > $f.txt; done && $NV commit . nb >/dev/null && $NV push . >/dev/null && git switch -q -c side && for f in n u; do echo ${{f}}S > $f.txt; done && git commit -qam side && git switch -q - && for f in n u; do echo ${{f}}K > $f.txt; done && $NV commit . k >/dev/null && ( (NV_NO_WATCH=1 NV_PAUSE_AT=restore-placing $NV restore . pushed > ../restore.out 2>&1; echo end >> ../restore.out) & ) && sleep 1 && {{ git merge --squash side >/dev/null 2>&1; true; }} && while ! grep -q '^end$' ../restore.out; do sleep 1; done && cat ../restore.out && echo unmerged=$(git ls-files -u | awk '{{print $4}}' | sort -u | tr '\\n' ' ')"
+      "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && for f in n u; do echo ${{f}}B > $f.txt; done && $NV commit . nb >/dev/null && $NV push . >/dev/null && git switch -q -c side && for f in n u; do echo ${{f}}S > $f.txt; done && git commit -qam side && git switch -q - && for f in n u; do echo ${{f}}K > $f.txt; done && $NV commit . k >/dev/null && ( (NV_NO_WATCH=1 NV_PAUSE_AT=restore-placing NV_NO_GUARD_GOING_BACK=1 $NV restore . pushed > ../restore.out 2>&1; echo end >> ../restore.out) & ) && sleep 1 && {{ git merge --squash side >/dev/null 2>&1; true; }} && while ! grep -q '^end$' ../restore.out; do sleep 1; done && cat ../restore.out && echo unmerged=$(git ls-files -u | awk '{{print $4}}' | sort -u | tr '\\n' ' ')"
     ),
   );
   assert_eq!(code, 0, "{said}");
@@ -8312,7 +8346,7 @@ fn beside_git_a_git_operation_stopped_during_before_sync_keeps_the_refs_work() {
     let (code, said) = script(
       &root,
       &format!(
-        "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && git switch -q -c side && echo s > s.txt && echo xS > x.txt && git add s.txt x.txt && git commit -q -m side && git switch -q - && cd ../c && echo theirs > a.txt && $NV commit . theirs >/dev/null && $NV push . >/dev/null && cd ../d && echo xB > x.txt && git add x.txt && git commit -q -m b-local && $NV sync . >/dev/null 2>&1 && ( (NV_NO_WATCH=1 NV_PAUSE_AT=restore-placing $NV restore . before-sync > ../restore.out 2>&1; echo end >> ../restore.out) & ) && sleep 1 && {{ {op}; true; }} && while ! grep -q '^end$' ../restore.out; do sleep 1; done && cat ../restore.out && {end} && echo a=$(cat a.txt)"
+        "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && git switch -q -c side && echo s > s.txt && echo xS > x.txt && git add s.txt x.txt && git commit -q -m side && git switch -q - && cd ../c && echo theirs > a.txt && $NV commit . theirs >/dev/null && $NV push . >/dev/null && cd ../d && echo xB > x.txt && git add x.txt && git commit -q -m b-local && $NV sync . >/dev/null 2>&1 && ( (NV_NO_WATCH=1 NV_PAUSE_AT=restore-placing NV_NO_GUARD_GOING_BACK=1 $NV restore . before-sync > ../restore.out 2>&1; echo end >> ../restore.out) & ) && sleep 1 && {{ {op}; true; }} && while ! grep -q '^end$' ../restore.out; do sleep 1; done && cat ../restore.out && {end} && echo a=$(cat a.txt)"
       ),
     );
     assert_eq!(code, 0, "{op}: {said}");
@@ -13640,7 +13674,7 @@ fn beside_git_a_git_commit_after_a_killed_restore_is_not_dropped_by_finishing_it
   let (code, said) = script(
     &root,
     &format!(
-      "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && cd ../c && echo theirs > a.txt && echo theirs > b.txt && $NV commit . theirs >/dev/null && $NV push . >/dev/null && cd ../d && $NV sync . >/dev/null && echo mine > shared.txt && NV_NO_WATCH=1 NV_DIE_AT=restore-swapped $NV restore . before-sync >/dev/null 2>&1; git commit -qam mid && NV_NO_WATCH=1 $NV restore . before-sync > ../said 2>&1; echo rc=$? && cat ../said && echo head: && git log --format=%s -1 && $NV push . 2>&1; echo push=$? && git reset -q --soft $(grep -o 'git reset --soft [0-9a-f]*' ../said | cut -d' ' -f4) && NV_NO_WATCH=1 $NV restore . before-sync >/dev/null 2>&1; echo again=$? && echo files: && cat a.txt shared.txt | head -2 && git log --format=%s -1"
+      "git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && cd ../c && echo theirs > a.txt && echo theirs > b.txt && $NV commit . theirs >/dev/null && $NV push . >/dev/null && cd ../d && $NV sync . >/dev/null && echo mine > shared.txt && NV_NO_WATCH=1 NV_DIE_AT=restore-swapped NV_NO_GUARD_GOING_BACK=1 $NV restore . before-sync >/dev/null 2>&1; git commit -qam mid && NV_NO_WATCH=1 NV_NO_GUARD_GOING_BACK=1 $NV restore . before-sync > ../said 2>&1; echo rc=$? && cat ../said && echo head: && git log --format=%s -1 && $NV push . 2>&1; echo push=$? && git reset -q --soft $(grep -o 'git reset --soft [0-9a-f]*' ../said | cut -d' ' -f4) && NV_NO_WATCH=1 NV_NO_GUARD_GOING_BACK=1 $NV restore . before-sync >/dev/null 2>&1; echo again=$? && echo files: && cat a.txt shared.txt | head -2 && git log --format=%s -1"
     ),
   );
   assert_eq!(code, 0, "{said}");

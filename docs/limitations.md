@@ -135,12 +135,22 @@
 - Beside Git, a `git update-ref` of Git's branch and a commit made while `nv restore <dir>
   before-sync` places its files, with nothing killed: about one run in sixteen, the restore
   finishes without seeing Git moved, Git's commit holds what the restore wrote, and the next push
-  publishes the revert of the ref's change (ninety-fifth round). Not done.
+  publishes the revert of the ref's change (ninety-fifth round). Guarded, not closed: see below.
 - Beside Git, a `git reset --soft` to a commit below and a commit made on it while `nv restore
   <dir> before-sync` places its files, with nothing killed: two moves of Git's in the restore's
   window, of which the restore takes in the first and writes its files on top, and the next commit
   publishes the revert of the ref's change. Seen twice in twelve runs under load by a reviewer,
-  never in forty-eight runs here (ninety-sixth round). Not done.
+  never in forty-eight runs here (ninety-sixth round). Guarded, not closed: see below.
+- The guard for the two above, until their window is closed another way: while `nv restore
+  <dir> before-sync` or `pushed` writes its files beside Git, nv holds Git's index lock
+  (`.git/index.lock`), as `git pull` does, so a `git commit` (or anything else that writes Git's
+  index: `git add`, a mixed `git reset`, `git stash`) made then is refused by Git itself before it
+  does anything. `git update-ref` and `git reset --soft` still move the branch, and the restore
+  notes that Git moved, as before. The cost: an nv killed while it holds the lock leaves it, saying
+  it is nv's, and Git refuses to stage until the next command of nv's (`nv reconcile .`, or any
+  that records or publishes) lets go of it. The guard is to come out once the window is closed
+  (`colocated::hold_while_going_back`, and the test
+  `beside_git_a_commit_while_a_going_back_writes_is_refused_by_git`).
 - Beside Git, a `git commit` made while `nv restore <dir> before-sync` (or `pushed`) writes can
   hold the files as nv had written them, a revert of what Git's commit stands on. nv cannot
   rewrite Git's commit: it puts those files back on disk as they were where the two last agreed,

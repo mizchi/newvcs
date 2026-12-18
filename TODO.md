@@ -1,5 +1,16 @@
 # TODO
 
+## A guard to take out
+
+- `colocated::hold_while_going_back` holds Git's index lock while `before-sync` and `restore
+  pushed` write beside Git, so that a Git commit in that window is refused (the ninety-fifth and
+  ninety-sixth rounds' races, below). It is a guard, not the fix: once the restore finds every
+  move of Git's in its window by itself, take the guard and its test
+  (`beside_git_a_commit_while_a_going_back_writes_is_refused_by_git`) out, and
+  `NV_NO_GUARD_GOING_BACK=1` from the tests of a Git commit in that window, which set it to keep
+  testing what nv does then (`docs/limitations.md`). Meanwhile, class 4: the lock it leaves when
+  killed says nv "publishes", and `nv reconcile .` calls it one "a killed `nv commit` left".
+
 ## From the ninety-ninth round
 
 - Many writers (class 4): a twin told its push was "landed by an earlier push of the same commit";
