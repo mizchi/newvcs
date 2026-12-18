@@ -1604,7 +1604,7 @@ fn a_failed_append_does_not_cut_what_another_workspace_took_in() {
   let (_, taken) = code_of(&b, "$NV snapshot . 2>&1");
   let said = ok(&dir, &format!("while ! grep -q '^end$' {bs}.a; do sleep 1; done; cat {bs}.a"));
   if !said.contains("cannot write the segment") {
-    let (_, why) = code_of(&dir, &format!("cat {bs}.why; ls -la .nv .nv/store; $NV watch --status 2>&1; $NV verify .nv/store 2>&1"));
+    let (_, why) = code_of(&dir, &format!("cat {bs}.why; ls -la .nv .nv/store; $NV watch . --status 2>&1; $NV verify .nv/store 2>&1"));
     panic!("the append did not run out of room ({size} bytes before, a limit of {blocks} blocks): {said}\n{why}");
   }
   let (code, verified) = code_of(&dir, "$NV verify .nv/store");
