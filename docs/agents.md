@@ -418,10 +418,62 @@ A change not committed to a file Git tracks, staged with `git add` or
 not, makes `git pull --rebase` refuse, as Git's does, with Git's words
 and exit 128, before anything is fetched; what is not tracked does not.
 `nv sync` goes ahead over edits not committed and puts them back on top,
-still uncommitted, and refuses only where the
+still uncommitted, and refuses, touching nothing, in two cases: where the
 ref changed a staged path, whose staged copy would not have what the ref
-brings; a push that landed and caught up unstages such a path and says
-so.
+brings (a push that landed and caught up unstages such a path and says
+so); and where a file whose commits here and on the ref changed the same
+lines also has edits not committed, which its settling would put into the
+commit made again. That one says to commit first, then sync.
+
+#### Many writers through the shim, checked
+
+`tools/shim-writers.py <nv> <server> <seed> [writers] [steps]` runs
+writers at once, each in a workspace of its own made by `nv clone` with no
+Git beside it, and `tools/git-shim` first on its `PATH`, so that its `git`
+is `nv git`. Each inserts unique lines into four shared files, replaces or
+removes lines the others may be changing too (`REWRITE=0` leaves that
+out), commits with `git add -A && git commit`, pushes and syncs with `nv`,
+and now and then uses `git push`, `git push origin main`,
+`git pull --rebase`, `git pull` and `git fetch`. A clash left between
+markers is settled by keeping both sides in both sides' order, without a
+line somebody took away, and committed with `nv commit`. The oracle: the
+ref never loses a line nobody took away and never holds a marker or a
+line twice; a push that landed has the pusher's last commit on the ref;
+a sync keeps every line the workspace had and brings every line seen on
+the ref before it began; a command that refused changed no file; and at the end every line
+written and not taken away is on the ref, none taken away is, and every
+workspace is the ref. `BREAK=1` settles by dropping the other side, to
+see the oracle catch it.
+
+On 1177f6c's build, against the local dev server (`npx cf dev`) on a
+4-core Linux VM with the workspaces in `/dev/shm`, 70 runs of 40 steps a
+writer (40 with four writers, 20 with four writers and `REWRITE=0`, 10
+with six writers) ended with no failure: 5,884 lines written, 963
+pushes landed and 1,223 refused, 1,082 syncs left files with both
+versions, none of the 1,173 settlings lost a line, and no line taken
+away came back. Through the shim, `git push` and `git push origin main` (590) were
+nv's push, refused with exit 1 where the ref changed the same paths;
+`git pull --rebase` (305) was nv's sync, or refused as Git's is over
+changes not committed (169, exit 128, nothing touched); `git pull` (261)
+was refused with exit 125, and `git fetch` (274) wrote no file. One run
+with `BREAK=1` had 66 failures, the first of them a settling that lost
+another writer's line.
+
+What a runner of agents should take from it:
+
+- A push can land and exit 1: what was not committed clashed with what
+  it caught up with, and is left with both versions (3 times). A push
+  with nothing to send catches up as well, and can leave a file with both
+  versions the same way (88 times). Whether a push landed is in its
+  output (`pushed …`), not its exit code alone.
+- A sync refused for edits not committed, as above (228 times), needs a
+  commit before it goes ahead.
+- Two writers that settle the same clash differently, one keeping a line
+  where the other moved it, make a later merge that has the line on one
+  side of the markers and outside them as well; `git merge-file` gives
+  the same. Keeping both sides then has it twice. The tester keeps a line
+  inside the markers only where it is not also outside them; a writer
+  told to keep both sides should be told that too.
 
 A file a sync left with both versions is settled by whoever settles it,
 and the commit that holds the settling says so, as a Git trailer: which
