@@ -1,0 +1,56 @@
+# Temporary: how a full disk image on macOS answers an append. Removed before the pull request.
+name: fullprobe
+on:
+  push:
+    branches: [claude/affectionate-carson-8h508b]
+jobs:
+  probe:
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - name: Probe
+        run: |
+          cat > "$RUNNER_TEMP/probe.py" <<'PY'
+          import os, sys
+          d = sys.argv[1]
+          def free():
+            s = os.statvfs(d)
+            return s.f_bavail * s.f_frsize, s.f_frsize, s.f_bsize
+          print("free", free(), "entries", os.listdir(d))
+          seg = os.path.join(d, "seg")
+          fd = os.open(seg, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+          os.write(fd, b"x" * 1000)
+          f = free()[0]
+          print("after 1000", free())
+          fill = os.path.join(d, "fill")
+          try:
+            with open(fill, "wb") as fh:
+              fh.write(b"\0" * (f - 50000))
+          except OSError as e:
+            print("fill error", e)
+          print("after fill", free(), "fill", os.path.getsize(fill))
+          for i in range(3):
+            try:
+              print("write", i, "wrote", os.write(fd, b"y" * 200000))
+            except OSError as e:
+              print("write", i, "error", e)
+            print("seg", os.path.getsize(seg), "free", free())
+          os.ftruncate(fd, 1000)
+          print("cut seg", os.path.getsize(seg), "free", free())
+          os.remove(fill)
+          print("after rm", free())
+          PY
+          cd "$RUNNER_TEMP"
+          for fs in HFS+ APFS "Case-sensitive APFS"; do
+            echo "== $fs"
+            rm -rf img.dmg mnt && mkdir mnt
+            hdiutil create -quiet -size 8m -fs "$fs" -volname probe img.dmg
+            hdiutil attach -quiet img.dmg -mountpoint mnt -nobrowse
+            df -k mnt
+            python3 probe.py mnt
+            hdiutil detach -quiet mnt
+          done
+          echo "== at a directory that had files"
+          mkdir -p ws/store && echo hi > ws/store/a && mv ws/store ws/store-was && mkdir ws/store
+          hdiutil create -quiet -size 8m -fs APFS -volname probe img2.dmg
+          hdiutil attach -quiet img2.dmg -mountpoint ws/store -nobrowse && cp -R ws/store-was/. ws/store/ && ls -la ws/store && id && hdiutil detach -quiet ws/store
