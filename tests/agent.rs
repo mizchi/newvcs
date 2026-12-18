@@ -80,15 +80,18 @@ fn names_need_not_be_utf8(dir: &Path) -> bool {
   takes
 }
 
-/// Whether the file size limit (`ulimit -f`) stops a write here, as the tests that run out of
-/// room have it do.
+/// Whether the file size limit (`ulimit -f`) stops an append here, as the tests that run out of
+/// room have it do: the segment is opened to append. On macOS it stops a write to a file opened
+/// to write and not one to a file opened to append, which it takes to start where the file
+/// does (macOS CI: two appends of 3,072 bytes under a limit of 5,120 made a file of 6,144).
 fn file_size_limit_binds(dir: &Path) -> bool {
-  let binds =
-    ok(dir, "bash -c \"trap '' XFSZ; ulimit -f 1; head -c 4096 /dev/zero > size-probe\" 2>/dev/null; wc -c < size-probe; rm -f size-probe")
-      .trim()
-      != "4096";
+  let size = ok(
+    dir,
+    "bash -c \"trap '' XFSZ; ulimit -f 1; head -c 768 /dev/zero >> size-probe; head -c 768 /dev/zero >> size-probe\" 2>/dev/null; wc -c < size-probe; rm -f size-probe",
+  );
+  let binds = size.trim() != "1536";
   if !binds {
-    eprintln!("the file size limit does not stop a write here: left out");
+    eprintln!("the file size limit does not stop an append here: left out");
   }
   binds
 }
