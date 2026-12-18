@@ -439,8 +439,8 @@ markers is settled by keeping both sides in both sides' order, without a
 line somebody took away, and committed with `nv commit`. The oracle: the
 ref never loses a line nobody took away and never holds a marker or a
 line twice; a push that landed has the pusher's last commit on the ref;
-a sync keeps every line the workspace had and brings every line the ref
-had; a command that refused changed no file; and at the end every line
+a sync keeps every line the workspace had and brings every line seen on
+the ref before it began; a command that refused changed no file; and at the end every line
 written and not taken away is on the ref, none taken away is, and every
 workspace is the ref. `BREAK=1` settles by dropping the other side, to
 see the oracle catch it.

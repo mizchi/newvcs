@@ -13,8 +13,9 @@ Oracle:
   - the ref never loses a line nobody took away, and never holds a marker or a line twice;
   - a push that landed has every line of the pusher's last commit on the ref, and the pusher's
     files keep every line they had;
-  - a sync (or `git pull --rebase`) keeps every line the workspace had and brings every line the
-    ref had before it; one that refused changed no file;
+  - a sync (or `git pull --rebase`) keeps every line the workspace had and brings every line seen
+    on the ref before it began (not one of a push that lands meanwhile, which nothing orders
+    against it: the end catches that); one that refused changed no file;
   - `git pull` (a merge) is refused, and `git fetch` changes no file;
   - at the end, after everyone has pushed and synced: every line written and not taken away is on
     the ref, none taken away is, and every workspace is the ref.
@@ -24,7 +25,7 @@ workspace's files after every command. The log is ROOT/sw-<seed>/log.txt (ROOT d
 
 Usage: tools/shim-writers.py <nv> <server> <seed> [writers=4] [steps=40]
 """
-import collections, difflib, json, os, random, re, shutil, subprocess, sys, threading, time
+import collections, difflib, json, os, random, re, shlex, shutil, subprocess, sys, threading, time
 
 if len(sys.argv) < 4 or len(sys.argv) > 6:
     sys.exit("usage: tools/shim-writers.py <nv> <server> <seed> [writers] [steps]")
@@ -43,9 +44,11 @@ ROOT = os.path.join(os.environ.get("ROOT", "/dev/shm"), f"sw-{seed}")
 shutil.rmtree(ROOT, ignore_errors=True)
 os.makedirs(ROOT)
 
-ENV = dict(os.environ)
+# Nothing of the caller's Git: with GIT_DIR or GIT_WORK_TREE inherited, `nv git` hands the
+# command to Git, and setup committed the caller's files into the caller's repository.
+ENV = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
 ENV.update({
-    "PATH": SHIM + ":" + os.path.dirname(NV) + ":" + os.environ["PATH"], "NV_BIN": NV,
+    "PATH": SHIM + ":" + os.environ["PATH"], "NV_BIN": NV,
     "NV_REAL_GIT": shutil.which("git") or "/usr/bin/git", "GIT_CONFIG_GLOBAL": "/dev/null", "NV_NO_WATCH": "1",
     "GIT_AUTHOR_NAME": "w", "GIT_AUTHOR_EMAIL": "w@example.com", "GIT_COMMITTER_NAME": "w",
     "GIT_COMMITTER_EMAIL": "w@example.com",
@@ -64,8 +67,10 @@ def log(who, msg):
 
 
 def run(who, cwd, cmd, check=False):
+    # `nv` is the build under test, whatever its file is called and whatever else is on PATH.
+    shell = shlex.quote(NV) + cmd[2:] if cmd.startswith("nv ") else cmd
     try:
-        p = subprocess.run(cmd, cwd=cwd, env=ENV, shell=True, capture_output=True, text=True, timeout=180)
+        p = subprocess.run(shell, cwd=cwd, env=ENV, shell=True, capture_output=True, text=True, timeout=180)
         out, code = p.stdout + p.stderr, p.returncode
     except subprocess.TimeoutExpired:
         out, code = "TIMEOUT", -9
@@ -152,12 +157,16 @@ def setup():
         run("setup", ROOT, f"nv clone {URL} main w{w}", check=True)
 
 
-def head_tokens(ws):
-    """Tokens of the files as the workspace's last commit has them."""
+def head_tokens(ws, who):
+    """Tokens of the files as the workspace's last commit has them; None, and a failure, where one
+    cannot be read (no file is ever removed, so each is in every commit)."""
     got = {}
     for f in FILES:
         p = subprocess.run(["git", "show", f"HEAD:{f}"], cwd=ws, env=ENV, capture_output=True, text=True, timeout=60)
-        got[f] = p.stdout.splitlines() if p.returncode == 0 else []
+        if p.returncode != 0:
+            fail(who, f"`git show HEAD:{f}` exited {p.returncode}: {(p.stdout + p.stderr)[:300]}")
+            return None
+        got[f] = p.stdout.splitlines()
     return tokens(got)
 
 
@@ -330,12 +339,12 @@ class Writer:
             self.settle()
         before = lines_of(self.ws)
         before_mine = tokens(before)
-        committed = head_tokens(self.ws)
+        committed = head_tokens(self.ws, self.name)
         code, out = run(self.name, self.ws, cmd)
         if "pushed " in out and (code == 0 or (code == 1 and "both sides changed the same lines" in out)):
             stats["push_landed"] += 1
             now = look_at_ref(self.name)
-            missing = committed - now - gone()
+            missing = committed - now - gone() if committed is not None else set()
             if missing:
                 fail(self.name, f"`{cmd}` landed and left out committed lines: {sorted(missing)[:8]}")
             lost = before_mine - tokens(lines_of(self.ws)) - gone()
@@ -409,7 +418,10 @@ class Writer:
         for _ in range(15):
             self.commit()
             got = self.push()
-            if got in ("landed", "nothing") and tokens(lines_of(self.ws)) <= head_tokens(self.ws):
+            committed = head_tokens(self.ws, self.name)
+            if committed is None:
+                return
+            if got in ("landed", "nothing") and tokens(lines_of(self.ws)) <= committed:
                 return
             if got != "refused":
                 self.sync()
