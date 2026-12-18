@@ -8245,8 +8245,11 @@ fn restore_noted_as(
   } else {
     crate::limits::die_at("restore-written");
   }
-  // What it wrote, on the disk before its note goes (`crate::sync_written`).
-  crate::sync_written(&ws.root, written.iter().map(Vec::as_slice))?;
+  // What it wrote, on the disk before its note goes (`crate::sync_written`). Not what it left as
+  // it was: that is a writer's, and may be one it made unreadable, which nobody but root opens
+  // (the restore stopped there, cut short by a file it had rightly not touched).
+  let left: std::collections::HashSet<&Vec<u8>> = left_as_was.iter().collect();
+  crate::sync_written(&ws.root, written.iter().filter(|path| !left.contains(path)).map(Vec::as_slice))?;
   // Git moved while the files were written (a commit made after the last look at Git): what was
   // written is noted for the follow that takes the move in, before anything says the restore is
   // done, and it puts back as Git's commit has them those Git's move changed (sixty-eighth round).

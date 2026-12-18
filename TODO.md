@@ -11,6 +11,21 @@
   testing what nv does then (`docs/limitations.md`). Meanwhile, class 4: the lock it leaves when
   killed says nv "publishes", and `nv reconcile .` calls it one "a killed `nv commit` left".
 
+## From the macOS CI (not root)
+
+The suites here run as root, and the parts that need a file nobody may read say so and are left
+out. The macOS job of CI runs as a user, and had failed since the fifty-second round: most of it
+was the tests (GNU `stat -c`, `touch -d`, `timeout`, names that are not UTF-8 on APFS, a probe
+for a case-folding file system that never found one, three tests against the server that did not
+skip without it, the shell's word on a killed command coming last). One was nv: a restore that
+left a file a writer had edited and made unreadable went on to make it durable, could not open
+it, and stopped cut short. It syncs only what it wrote now.
+
+- [ ] Run the suites as a user other than root here (`setpriv --reuid=65534` over a copy of the
+  test tree) and fix what they find; the macOS job is the only place they run that way.
+- [ ] `sync_written` after a sync (`src/remote.rs`) is given every path written: check that no
+  path it left as it was, a writer's, is among them.
+
 ## From the ninety-ninth round
 
 - Many writers (class 4): a twin told its push was "landed by an earlier push of the same commit";

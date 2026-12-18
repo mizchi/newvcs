@@ -68,6 +68,31 @@ fn fresh(name: &str) -> PathBuf {
   dir
 }
 
+/// Whether the file system takes a name that is not UTF-8. APFS refuses one ("Illegal byte
+/// sequence"): there no such name can be in the way, or be recorded, and those tests say so and
+/// are left out.
+fn names_need_not_be_utf8(dir: &Path) -> bool {
+  let takes =
+    ok(dir, "printf x > \"$(printf 'probe\\377')\" 2>/dev/null && rm -f \"$(printf 'probe\\377')\" && echo takes; true").contains("takes");
+  if !takes {
+    eprintln!("this file system takes no name that is not UTF-8: left out");
+  }
+  takes
+}
+
+/// Whether the file size limit (`ulimit -f`) stops a write here, as the tests that run out of
+/// room have it do.
+fn file_size_limit_binds(dir: &Path) -> bool {
+  let binds =
+    ok(dir, "bash -c \"trap '' XFSZ; ulimit -f 1; head -c 4096 /dev/zero > size-probe\" 2>/dev/null; wc -c < size-probe; rm -f size-probe")
+      .trim()
+      != "4096";
+  if !binds {
+    eprintln!("the file size limit does not stop a write here: left out");
+  }
+  binds
+}
+
 /// A workspace with one published commit: `a.txt`, `b.txt`, `d/x.txt`.
 fn workspace(name: &str) -> PathBuf {
   let dir = fresh(name);
@@ -1549,6 +1574,9 @@ fn a_look_in_gits_terms_cut_short_leaves_the_next_commit_what_is_on_disk() {
 #[test]
 fn a_failed_append_does_not_cut_what_another_workspace_took_in() {
   let dir = workspace("append-cut-taken-in");
+  if !file_size_limit_binds(&dir) {
+    return;
+  }
   let b = fresh("append-cut-taken-in-b");
   std::fs::remove_dir(&b).unwrap();
   let bs = b.display().to_string();
@@ -4938,6 +4966,9 @@ fn a_restore_over_an_unrecorded_link_names_the_link() {
 fn a_restore_cut_short_after_writing_a_name_that_is_not_utf8_is_finished() {
   for kind in ["file", "link"] {
     let dir = workspace(&format!("cut-short-not-utf8-{kind}"));
+    if !names_need_not_be_utf8(&dir) {
+      return;
+    }
     let make = if kind == "file" { "printf 'x\\n' > \"a/$(printf 'n\\377')\"" } else { "ln -s nowhere \"a/$(printf 'n\\377')\"" };
     ok(&dir, &format!("$NV mark . A0 && mkdir -p a && {make} && $NV mark . B && $NV restore . A0 >/dev/null"));
     assert!(!ok(&dir, "ls -A").contains("a\n"), "{kind}: the restore took a/ away");
@@ -4955,6 +4986,9 @@ fn a_restore_cut_short_after_writing_a_name_that_is_not_utf8_is_finished() {
 #[test]
 fn a_name_that_is_not_utf8_in_the_way_is_named_as_it_is() {
   let dir = workspace("not-utf8-in-the-way");
+  if !names_need_not_be_utf8(&dir) {
+    return;
+  }
   ok(&dir, "$NV mark . A0 && mkdir -p a && printf 'x\\n' > \"a/$(printf 'n\\377')\" && $NV mark . B && $NV restore . A0 >/dev/null");
   ok(&dir, "mkdir -p a && printf 'mine\\n' > \"a/$(printf 'n\\377')\" && echo 'a/' >> .gitignore");
   let (code, said) = code_of(&dir, "$NV restore . B");
@@ -4969,6 +5003,9 @@ fn a_name_that_is_not_utf8_in_the_way_is_named_as_it_is() {
 #[test]
 fn a_name_that_is_not_utf8_is_recorded_and_not_committed() {
   let dir = workspace("not-utf8-commit");
+  if !names_need_not_be_utf8(&dir) {
+    return;
+  }
   ok(&dir, "printf 'x\\n' > \"d/caf$(printf '\\351')\"");
   let state = id_of(&ok(&dir, "$NV mark . kept"));
   let (code, said) = code_of(&dir, "$NV commit . latin");
@@ -5028,7 +5065,7 @@ fn a_file_only_others_may_execute_is_not_executable_as_git_sees_it() {
   ok(&dir, "chmod 0755 f && $NV commit . exec >/dev/null && chmod 0655 f");
   assert_eq!(ok(&dir, "$NV git status --short"), "M f", "a file the owner may not run is a change");
   ok(&dir, "$NV git checkout -- f");
-  assert_eq!(ok(&dir, "stat -c %a f"), "755");
+  assert_eq!(ok(&dir, "perl -e 'printf \"%o\", (stat shift)[2] & 07777' f"), "755");
 }
 
 /// Fifty-fourth round: `nv mark <dir> 9429e17b`, the start of a recorded state's id, was taken,
@@ -5115,7 +5152,7 @@ fn a_restore_finished_with_tracked_keeps_a_link_made_of_a_directory() {
 fn a_restore_finds_an_untracked_file_in_the_way_beside_a_case_twin_leaving() {
   for how in ["--tracked", "--recorded"] {
     let dir = workspace(&format!("restore-case-twin{how}"));
-    if ok(&dir, "echo x > CASE && ls; rm CASE").contains("case") {
+    if ok(&dir, "echo x > CASE; test -e case && echo folds; rm -f CASE").contains("folds") {
       return; // A file system that folds case: the two are one file there.
     }
     ok(&dir, "mkdir Q && echo base > Q/a && $NV mark . M0");
@@ -5243,7 +5280,7 @@ fn a_directory_a_restore_makes_where_a_link_stood_holds_all_the_state_has_there(
   ok(&dir, "echo PL > k/p && $NV snapshot . >/dev/null");
   let (_, said) = code_of(
     &dir,
-    "(NV_NO_WATCH=1 NV_PAUSE_AT=restore-placing $NV restore . m0 > ../made-way.out 2>&1) & sleep 0.6; rm -rf ../outside ../d-away; cp -a k ../outside && mv k ../d-away && ln -s \"$PWD/../outside\" k; wait; cat ../made-way.out; stat -c %F k; cat k/p k/q k/big",
+    "(NV_NO_WATCH=1 NV_PAUSE_AT=restore-placing $NV restore . m0 > ../made-way.out 2>&1) & sleep 0.6; rm -rf ../outside ../d-away; cp -a k ../outside && mv k ../d-away && ln -s \"$PWD/../outside\" k; wait; cat ../made-way.out; (if [ -L k ]; then echo link; elif [ -d k ]; then echo directory; else echo file; fi); cat k/p k/q k/big",
   );
   assert!(said.contains("directory\np0\nq0\nbig0\n"), "the directory made where the link stood is not the state's: {said}");
 }
@@ -5263,7 +5300,7 @@ fn a_directory_a_restore_makes_where_a_link_stood_holds_all_there_whenever_the_l
     let (_, said) = code_of(
       &dir,
       &format!(
-        "(NV_NO_WATCH=1 NV_PAUSE_AT={at} $NV restore . m0 > ../made-way.out 2>&1) & sleep 0.6; rm -rf ../outside ../d-away; cp -a k ../outside && mv k ../d-away && ln -s \"$PWD/../outside\" k; wait; cat ../made-way.out; stat -c %F k; cat k/p k/q; ls k; NV_NO_WATCH=1 $NV status ."
+        "(NV_NO_WATCH=1 NV_PAUSE_AT={at} $NV restore . m0 > ../made-way.out 2>&1) & sleep 0.6; rm -rf ../outside ../d-away; cp -a k ../outside && mv k ../d-away && ln -s \"$PWD/../outside\" k; wait; cat ../made-way.out; (if [ -L k ]; then echo link; elif [ -d k ]; then echo directory; else echo file; fi); cat k/p k/q; ls k; NV_NO_WATCH=1 $NV status ."
       ),
     );
     assert!(
@@ -5288,7 +5325,7 @@ fn a_directory_a_git_move_makes_where_a_link_stood_holds_all_there() {
     let (_, said) = code_of(
       &dir,
       &format!(
-        "(NV_NO_WATCH=1 NV_PAUSE_AT=git-move-placing $NV {command} > ../move.out 2>&1) & sleep 0.6; rm -rf ../outside ../d-away; cp -a d ../outside && mv d ../d-away && ln -s \"$PWD/../outside\" d; wait; cat ../move.out; stat -c %F d; cat d/p d/q; echo status; NV_NO_WATCH=1 $NV git status --porcelain"
+        "(NV_NO_WATCH=1 NV_PAUSE_AT=git-move-placing $NV {command} > ../move.out 2>&1) & sleep 0.6; rm -rf ../outside ../d-away; cp -a d ../outside && mv d ../d-away && ln -s \"$PWD/../outside\" d; wait; cat ../move.out; (if [ -L d ]; then echo link; elif [ -d d ]; then echo directory; else echo file; fi); cat d/p d/q; echo status; NV_NO_WATCH=1 $NV git status --porcelain"
       ),
     );
     assert!(said.contains("directory\np0\nq0\nstatus\n"), "{command}: the directory made where the link stood is not the commit's: {said}");
@@ -5347,7 +5384,8 @@ fn a_save_swapped_out_by_a_restore_that_stopped_is_not_removed() {
     "(NV_NO_WATCH=1 NV_PAUSE_AT=restore-placing NV_DIE_AT=restore-swapped $NV restore . base >/dev/null 2>&1) & sleep 1 && echo SAVED > .a.tmp && mv -f .a.tmp a.txt && wait; NV_NO_WATCH=1 $NV snapshot . 2>&1; NV_NO_WATCH=1 $NV restore . base 2>&1; grep -rl SAVED .nv/aside",
   );
   assert!(said.contains(".nv/aside"), "the save was removed: {said}");
-  assert!(said.lines().last().is_some_and(|l| l.contains(".nv/aside/")), "the save is not under .nv/aside: {said}");
+  // What `grep -rl` found; the shell's word that it killed the restore may come after it.
+  assert!(said.lines().any(|l| l.starts_with(".nv/aside/")), "the save is not under .nv/aside: {said}");
 }
 
 /// Sixty-second round: what a stopped command took out of a path went to `.nv/aside` under its
@@ -5386,7 +5424,7 @@ fn a_pipe_put_at_the_path_while_a_restore_writes_does_not_stop_it() {
   ok(&dir, "echo a2 > a.txt && $NV snapshot . >/dev/null");
   let (code, said) = code_of(
     &dir,
-    "(NV_NO_WATCH=1 NV_PAUSE_AT=restore-placing timeout 20 $NV restore . base > ../pipe.out 2>&1; echo restore=$? >> ../pipe.out) & sleep 1 && rm a.txt && mkfifo a.txt && wait; cat ../pipe.out; cat a.txt; find .nv/aside -type p | wc -l",
+    "(NV_NO_WATCH=1 NV_PAUSE_AT=restore-placing $NV restore . base > ../pipe.out 2>&1; echo restore=$? >> ../pipe.out) & sleep 1 && rm a.txt && mkfifo a.txt && wait; cat ../pipe.out; if [ -p a.txt ]; then echo 'a pipe still'; else cat a.txt; fi; find .nv/aside -type p | wc -l",
   );
   assert_eq!(code, 0, "{said}");
   assert!(said.contains("restore=0"), "{said}");
@@ -5740,7 +5778,8 @@ fn a_restore_that_cannot_remove_a_directory_made_where_a_file_was_says_why() {
   );
   assert_eq!(code, 0, "{said}");
   assert!(said.contains("zz (a directory now"), "{said}");
-  assert!(said.ends_with("mine\n"), "{said}");
+  // The shell's word that it killed the first restore may come anywhere (last, with bash 3.2).
+  assert!(said.contains("rc=1\nmine\n"), "{said}");
 }
 
 /// Sixty-fifth round: a writer put a link to a directory outside the workspace where one of the
@@ -5902,7 +5941,7 @@ fn a_store_put_back_under_a_commit_is_not_called_a_crash() {
   let dir = fresh("store-put-back");
   ok(
     &dir,
-    "$NV git init -q -b main w && echo one > w/a && $NV commit w first >/dev/null && for f in objects.seg roots.map git.map; do stat -c %s w/.nv/store/$f > $f.size 2>/dev/null || true; done && echo two > w/a && $NV commit w second >/dev/null && for f in objects.seg roots.map git.map; do [ -f $f.size ] && truncate -s $(cat $f.size) w/.nv/store/$f; done; true",
+    "$NV git init -q -b main w && echo one > w/a && $NV commit w first >/dev/null && for f in objects.seg roots.map git.map; do [ -f w/.nv/store/$f ] && wc -c < w/.nv/store/$f | tr -d ' ' > $f.size || true; done && echo two > w/a && $NV commit w second >/dev/null && for f in objects.seg roots.map git.map; do [ -f $f.size ] && truncate -s $(cat $f.size) w/.nv/store/$f; done; true",
   );
   let (code, said) = code_of(&dir, "$NV commit w third");
   assert!(code != 0 && said.contains("put back from a copy") && !said.contains("machine went down before"), "{said}");

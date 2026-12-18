@@ -3449,6 +3449,10 @@ fn two_writers(name: &str) -> (PathBuf, impl Fn(&str, &str) -> (i32, String) + u
 /// round).
 #[test]
 fn a_push_that_landed_says_so_where_its_note_cannot_be_written() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
   let (_, run) = two_writers("landed-note-unwritten");
   assert_eq!(run("w1", "echo c > c.txt && $NV commit . 'add c' >/dev/null && $NV push . >/dev/null").0, 0);
   let (code, said) = run(
@@ -3465,6 +3469,10 @@ fn a_push_that_landed_says_so_where_its_note_cannot_be_written() {
 /// next push took the other writer's work off the ref (seventieth round).
 #[test]
 fn a_refused_push_does_not_open_a_way_back_past_a_sync() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
   for target in ["m0", "~1"] {
     let (_, run) = two_writers(&format!("refused-push-floor-{}", target.len()));
     assert_eq!(
@@ -10263,6 +10271,10 @@ fn taking_the_ref_s_removal_drops_the_commit_that_edited_the_file_and_keeps_the_
 /// catching-up was undone already, which it was not (seventy-first round).
 #[test]
 fn before_sync_after_a_sync_killed_once_it_kept_where_it_stood_says_the_sync_was_cut_short() {
+  if std::env::var("NV_SERVER").is_err() {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  }
   let (_, run) = two_writers("before-sync-killed-standing");
   assert_eq!(run("w1", "echo o > other.txt && $NV commit . other >/dev/null && $NV push . >/dev/null").0, 0);
   run("w2", "echo y >> b.txt && $NV commit . mine >/dev/null && (NV_DIE_AT=arrive-standing $NV sync . >/dev/null 2>&1; true)");

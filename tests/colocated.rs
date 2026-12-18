@@ -4880,8 +4880,8 @@ fn an_edit_that_keeps_size_and_time_is_committed_beside_git() {
   // Alone, with another edit, and with something the user staged (the commit is `--only` its paths).
   for (other, staged) in [(false, false), (true, false), (false, true)] {
     let dir = adopted(&format!("same-size-same-time-{other}-{staged}"));
-    ok(&dir, "git config core.trustctime false && touch -d '2020-01-01' a.txt && git update-index -q --refresh");
-    ok(&dir, "printf 'ONE\\ntwo\\nthree\\n' | dd of=a.txt conv=notrunc status=none && touch -d '2020-01-01' a.txt");
+    ok(&dir, "git config core.trustctime false && touch -t 202001010000 a.txt && git update-index -q --refresh");
+    ok(&dir, "printf 'ONE\\ntwo\\nthree\\n' | dd of=a.txt conv=notrunc status=none && touch -t 202001010000 a.txt");
     if other {
       ok(&dir, "echo y > d/x.txt");
     }
