@@ -14,6 +14,7 @@
 pub mod checks;
 pub mod colocated;
 pub mod commit;
+pub mod conflict;
 pub mod drivers;
 pub mod eol;
 pub mod fsck;
@@ -31,6 +32,7 @@ pub mod output;
 pub mod remote;
 pub mod safe;
 pub mod store;
+pub mod team;
 pub mod textdiff;
 pub mod union;
 pub mod watch;
@@ -188,6 +190,10 @@ pub fn write_synced(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> Result<(
     return Err(fail(e));
   }
   crate::limits::die_at("write-whole");
+  if let Err(e) = workspace::still_held(path) {
+    let _ = std::fs::remove_file(&temp);
+    return Err(e);
+  }
   std::fs::rename(&temp, path).map_err(|e| {
     let _ = std::fs::remove_file(&temp);
     fail(e)
@@ -202,6 +208,14 @@ pub fn write_durable(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> Result<
   sync_dir(path.parent().unwrap_or(std::path::Path::new("."))).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
+/// A name for a ref, as the server holds it (`refOk` in `server/src/commit.ts`): a name Git can
+/// hold as a branch's.
+pub fn ref_name_ok(name: &str) -> bool {
+  let parts_ok = name.split('/').all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"));
+  let whole_ok = name != "HEAD" && !name.starts_with('-') && !name.ends_with('.') && !name.contains("..") && name.len() <= 255;
+  parts_ok && whole_ok && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b))
+}
+
 /// Replace a file's contents so that whoever reads it, at any moment and
 /// after a process is killed at any moment, finds the old contents or the
 /// new, never a part of either. Every file that says where a workspace or
@@ -209,8 +223,16 @@ pub fn write_durable(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> Result<
 pub fn write_whole(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> Result<()> {
   let fail = |e: std::io::Error| format!("cannot write {}: {e}", path.display());
   let temp = temporary_for(path);
-  std::fs::write(&temp, bytes).map_err(fail)?;
+  // What could not be written whole is not left beside the file (seventieth round).
+  std::fs::write(&temp, bytes).map_err(|e| {
+    let _ = std::fs::remove_file(&temp);
+    fail(e)
+  })?;
   crate::limits::die_at("write-whole");
+  if let Err(e) = workspace::still_held(path) {
+    let _ = std::fs::remove_file(&temp);
+    return Err(e);
+  }
   std::fs::rename(&temp, path).map_err(|e| {
     let _ = std::fs::remove_file(&temp);
     fail(e)
@@ -239,6 +261,27 @@ pub(crate) fn temporary_for(path: &std::path::Path) -> std::path::PathBuf {
   path.with_file_name(format!(".{name}.tmp{}", std::process::id()))
 }
 
+/// Where a unit test keeps its files: under one directory for each run of the tests, in a place
+/// for files of the moment. A run takes away what runs before it left that are not running any
+/// more: each left its directories behind, and runs of them filled a disk (forty-ninth round).
+#[cfg(test)]
+pub(crate) fn test_dir(name: &str) -> std::path::PathBuf {
+  static CLEARED: std::sync::Once = std::sync::Once::new();
+  let all = std::env::temp_dir().join("nv-unit-tests");
+  CLEARED.call_once(|| {
+    for entry in std::fs::read_dir(&all).into_iter().flatten().flatten() {
+      let pid = entry.file_name().to_str().and_then(|n| n.parse::<i32>().ok());
+      // A process that is gone answers a signal of 0 with ESRCH; one of another user's, with EPERM.
+      if pid.is_some_and(|pid| unsafe { libc::kill(pid, 0) } != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)) {
+        let _ = std::fs::remove_dir_all(entry.path());
+      }
+    }
+  });
+  let dir = all.join(std::process::id().to_string()).join(name);
+  let _ = std::fs::create_dir_all(all.join(std::process::id().to_string()));
+  dir
+}
+
 #[cfg(test)]
 mod tests {
   /// Every byte is written as the two digits `{:02x}` writes, and read back.
@@ -249,6 +292,24 @@ mod tests {
     assert_eq!(super::hex(&all), wanted);
     assert_eq!(super::unhex(&wanted), Some(all));
     assert_eq!(super::hex(&[]), "");
+  }
+
+  /// A file replaced whole whose new bytes could not be written (a full disk, here a device that
+  /// is always full) leaves nothing of its own beside it: what it began is removed with the
+  /// failure (seventieth round: a mark left an empty `.nv/marks/.<name>.tmp<pid>`).
+  #[test]
+  fn a_whole_write_that_fails_leaves_no_copy_of_its_own() {
+    if !std::path::Path::new("/dev/full").exists() {
+      return;
+    }
+    let dir = super::test_dir("whole-write-fails");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("m2");
+    let temp = super::temporary_for(&path);
+    std::os::unix::fs::symlink("/dev/full", &temp).unwrap();
+    assert!(super::write_whole(&path, "some bytes").is_err());
+    assert!(std::fs::symlink_metadata(&temp).is_err(), "left {}", temp.display());
+    assert!(!path.exists());
   }
 
   /// A time is one word that sorts as it reads, on both sides of a leap day and of 1970.

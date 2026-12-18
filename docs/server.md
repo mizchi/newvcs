@@ -49,6 +49,37 @@ prepares every statement again and so makes each cost more than a Durable
 Object does, the same pushes went from 1,002 a second (c877c8e) to 623
 (3d1c64e) and 678 (bda1d0b). The rest is those checks, and stays.
 
+A push of many directories set whole once cost what it pushed times what
+the ref held set whole: for each link it pushed, the server dropped what
+was set below that link with one statement that read the ref's whole
+table of links, and spelled each name of the link's tree with a query of
+its own (eightieth round). 40,000 links in one push held every
+repository of the Worker for 62 s on `cf dev`; 10,000 more links on a ref
+that already held links took 5.4 s, then 21 s as the ref grew. Now what
+is set below a link is dropped by the table's index, the depth of each
+tree is worked out once, and the names are folded and written 99 to a
+statement: 40,000 links take 1.83 s on `cf dev` (2.5 s on node's
+SQLite), 10,000 take 0.54 s, 10,000 more on a ref of 30,000 take 0.63 to
+0.74 s however many the ref holds, and a promotion of 10,000 links 0.38 s
+where it took 4.27 s. One link pushed to a ref of 30,000 takes 79 ms (a
+file: 54 ms). `server/test/worker.test.ts` asks SQLite how each statement
+of such a push reads the table, and fails on one that reads all of it
+more than once.
+
+What a push set whole was then still spelled at once: the names directly
+in each directory set whole went into `live`, and each directory among
+them into the table of what is to be spelled later, so that a push of N
+links to one directory of K entries wrote N × K rows and took that long,
+every other repository waiting (eighty-first round: a thousand links to a
+wide directory filled the disk under the local server). Now a directory
+set whole is one row of what is to be spelled later, and its names are
+spelled when a later push reaches below it, as those of its directories
+already were. On `cf dev` on the 4-core VM, links to one directory of
+20,000 empty directories: one link 0.66 s before and 0.47 s after, twenty
+links 2.99 s before and 0.45 s after, and the promotion of a candidate
+setting twenty of them 2.68 s before and 0.02 s after; a thousand links
+to a directory of 2,000 take 0.19 s, where a reviewer measured 15 s.
+
 A second set, later on the same VM, c877c8e alternated with bcff50a
 (where `hex` builds a string from a table of pairs rather than one per
 byte, which had been a tenth of a push's own time on node), three runs
@@ -64,7 +95,8 @@ of the bucket's stand-in and 67,482 repositories, the same pushes ran at
 as a new one: that was the dev server's own files, not a repository's.
 
 A refused push is its writer's to merge and send again. The server keeps
-it aside for whoever wants to see what was refused (`divergent/<ref>`),
+it aside for whoever wants to see what was refused (`divergent/<ref>`;
+of a ref that does not exist, 404 "no such ref", as `log` answers),
 and a ref keeps the newest 64 of them: the older ones leave, with those
 of their commits that no push still kept holds and no ref took. Before
 (#30) each stayed for ever, a row and its commits, which on the last line
@@ -149,7 +181,92 @@ before:
   ([Over a network](performance.md#over-a-network)).
 - **A push that is sent again gets the answer it got.** The server keeps,
   for the last commit of each push that landed, where it landed. A writer
-  that was killed before it heard back repeats the push and goes on.
+  that was killed before it heard back repeats the push and goes on. Where
+  the push that landed them was another sending, the answer also has
+  `"theirs":true`: the same commit objects, made by another writer of the
+  same identity in the same second, landed by that writer. The client
+  takes them as the ref's, not its own to take back when it makes them
+  again (ninety-eighth round). A push that named no sending, or landed
+  them with none, is not said to be anyone's. Where the push's first
+  commits were on the ref already, landed by another sending, the server
+  keeps how many of them this push landed (`landed_count`), and the push
+  sent again gets those, not every commit it sent (ninety-ninth round:
+  sent again, a push was answered with a twin commit another writer had
+  landed, and the client took it back as its own).
+- **Which commits on a ref a workspace landed is the server's to say.**
+  The client keeps the name of every sending it made, in
+  `.nv/sendings`, written before its note of the push. Before it takes a
+  commit on the ref back as its own (made again, or set aside on a sync),
+  it asks `POST /<o>/<r>/own/<ref>` with a body of lines: the names of
+  its sendings (32 lowercase hex digits) and the ids of the commits it
+  asks about (64), 2,048 of each at most. The answer is `{"own":[ids]}`:
+  the ids, among those asked, that one of those sendings landed on that
+  ref, as it was sent or made again on a newer tip, and that are in the
+  ref's history. A key that may read is enough; a ref that does not exist
+  answers an empty list. Knowing that it made a commit is not enough: a
+  writer of the same identity makes the same commit in the same second,
+  and a commit this workspace sent to another ref, or sent and never
+  landed, is not its own on this one (ninety-ninth round: each of these
+  was taken back, and another writer's work went with it). A server that
+  does not know `own` (404 or 405) is answered from the client's own note
+  of what it pushed, as before.
+- **A push not heard back from can be withdrawn.** Each push names its
+  sending: `sending=<32 lowercase hex digits>` on `push`, a random name the
+  client draws and keeps with its note of the push until it hears back.
+  Where the writer took its commits back since (a reset past them, an
+  amend, a soft reset and a commit made again), or a sync put them on a
+  newer tip, the client does not send them again; and where it finds the
+  last commit it sent on the ref, it does not take that for its push
+  landed (ninety-seventh round). Either way it asks
+  `POST /<o>/<r>/withdraw/<ref>?sent=<id of the last commit sent>&sending=<its name>`,
+  with no body, which answers `{"landed":true}` where a push of that
+  sending, or a push that named no sending, landed that commit, as it was
+  sent or made again on a newer tip, and where a push of that sending
+  landed any commit at all (ninety-ninth round: a sending whose last
+  commit was a twin another writer had landed first was answered
+  `onRef`, though it had landed the commits below it); `{"withdrawn":true,"onRef":true}`
+  where the commit is on the ref only from other sendings (a writer of the
+  same identity that made the same commit: the client takes it as the
+  ref's, not its own; ninety-sixth round); or, where the commit is not on
+  the ref (the parent a ref's first commit brings along is not on it:
+  ninety-seventh round, a sending that sent nothing was told it had landed
+  the commit below a ref's start),
+  `{"withdrawn":true}`, and from then on refuses that sending, all of it,
+  whichever of its commits named it (409, `"status":"withdrawn"`), whenever
+  it comes, before anything of it is written to the bucket. A push of it
+  that was refused as a conflict and kept aside is not kept aside any more
+  (seventy-sixth round: withdrawn by a commit in its middle, a sending still
+  landed; a commit of a push landed on a newer tip was answered withdrawn;
+  and a push kept aside stayed readable as a conflict of the ref's). What
+  it carried that is in the bucket already stays readable by id: the
+  contents of a push kept aside, and a file of 1 MB or more, which the
+  client sends on its own ahead of the push. Asked in one step with every landing, so that a
+  first sending still on its way either landed before or never lands
+  (seventy-fourth round: sent again as noted, a commit taken back landed on
+  the ref, and the push said it had been refused with nothing sent). Only
+  that sending is refused: the same commit sent again, by this writer
+  after bringing it back or by another workspace of its store, lands
+  (seventy-fifth round: withdrawn by its ref and commit alone, the commit
+  could never be pushed again as it was, any key that could write could
+  withdraw another's push, and a withdrawn push's contents were still
+  written to the bucket). A key that may write is needed. A ref under
+  `rule=promoted` takes withdrawals too: a withdrawal moves nothing, and a
+  sending made before the rule may still be on its way, to land once the
+  rule is taken away. The client withdraws the sending it noted when that
+  sending, sent again, is refused before it is read (the ref's rule, a key
+  that may not write), and is then heard back from (seventy-eighth round:
+  refused for the rule, a held sending landed once the rule was taken
+  away, and a workspace whose push was cut short could not follow the ref
+  the refusal sent it to). A withdrawal is of the ref it names: a sending
+  to another ref, by the same commit, is that ref's to answer. It finds a
+  commit only in the history the ref has, from the commit it was started
+  on: a commit below that start is answered as never landed. And it finds
+  the commit as it landed on that ref: a sending that landed on `dev`,
+  put on a newer tip there, and then promoted to `main` is answered
+  `withdrawn` by `main`, whose history has only the promoted commit, not
+  the one that was sent (seventy-ninth round). A push from
+  a client that names no sending is never withdrawn, and is sent again as
+  before.
 - **A commit put on a newer tip is put there unsigned**, as Git's rebase
   puts one: its `gpgsig` and `gpgsig-sha256` lines go when its first
   parent changes, and when the server merges a file for it. A signature
@@ -239,7 +356,10 @@ before:
   started on another ref's commit has that ref's history behind it, and is
   checked against it, through as many refs as it was started on
   (thirty-seventh round: the pusher's word was taken there, and a base
-  with another writer's line in it dropped that line). Where no history
+  with another writer's line in it dropped that line). A ref is started
+  on another only where that one is fewer than 64 starts from a ref
+  begun from nothing (`STARTS_MAX`), as deep as `nv clone` follows
+  (sixty-fifth round: a ref 66 deep was taken, and no clone could take it). Where no history
   the server has says (below a directory set whole, or a ref begun before
   its paths were indexed), it is taken on the pusher's word. That gives a writer nothing it could not have by
   syncing and pushing whatever it liked on top, and a union never drops a
@@ -250,12 +370,20 @@ before:
   the server indexed every change to every path (one row per path a commit
   changes, beside the row it had). A merged push writes the bucket twice:
   the contents it brought, then the merged ones. A file over 256 KiB is
-  not merged here, nor a push whose paths come to more than 32,768 lines
-  (each path's largest side, once for each commit that changes it): the
+  not merged here, nor one whose rules are read from a `.gitattributes`
+  over 256 KiB (Git reads one up to 100 MB; seventieth round: the 409
+  names the path and not why), nor a push whose paths come to more than 32,768 lines
+  or more than 1 MiB (each path's largest side, once for each commit that
+  changes it; fifty-eighth round: four paths of 240 KB merged and five were
+  refused, as were 1,000 paths of 9 KB): the
   push is refused and its writer's sync merges it, so that no push holds
-  the server for longer than a moment. Where pushes
+  the server for longer than a moment. What a merge costs follows its
+  paths and commits: it reads each content it needs once, those of a pack
+  a span at a time (a push of 1,000 union paths merged in 0.6 s on the
+  local workerd server, 3 commits of them in 0.8 s). Where pushes
   arrive at once, a merge made on a tip that moved is made again, up to
-  sixteen times. Macros of `.gitattributes` (`[attr]m merge=union`) are
+  sixteen times. A push states at most 1,000 union paths; nv refuses a
+  push of more before it sends it (`docs/limitations.md`). Macros of `.gitattributes` (`[attr]m merge=union`) are
   read as Git reads them, here and in a sync: set, a macro says what its
   attributes say; defined anywhere but the top file, it is not one. A
   file new on both sides, which the ref's history says was not there at
@@ -282,7 +410,13 @@ before:
   and push then removed the other writer's work for everyone without a
   word. A reviewer followed the invitation and found that. The price is
   that a mark made before a sync is no longer somewhere to go back to;
-  and once the workspace has pushed, there is no sync left to undo. The
+  and once the workspace has pushed, there is no sync left to undo.
+  Going back through commits the workspace made itself stops at the
+  newest commit of the ref, as last seen, that it did not make: a soft
+  reset below it and a commit put such a commit's parent under the
+  workspace, and `restore ~1` went there (fifty-fourth round: its files
+  were from before another writer's push, and the next commit took that
+  push back on the ref). The
   other way round holds too: once the sync is undone, a state from after
   it (a mark, or `before-undo`, what the undo wrote over) is refused
   until a sync takes the ref's commits in again, since its files on the
@@ -339,7 +473,8 @@ reads anything else of the request.
   answers every request with 503: a deployment that forgot it is closed,
   not open. (`pnpm dev` writes one into `.dev.vars` for the local server,
   `local-dev-key-not-a-secret`, which is what the tests bear.)
-- **A key of a repository** may read it, or read it and write to it.
+- **A key of a repository** may read it, or read it and write to it,
+  or be one of the kinds a team that promotes candidates uses (below).
   `nv grant <url> <label> read|write` asks the server to make one: 32
   random bytes, said once in the answer and kept on the server only as
   their SHA-256, under the label. `nv keys <url>` lists labels and what
@@ -446,6 +581,247 @@ Not done: a key that expires; a key for one ref, or for reading some
 paths and not others; a limit on how much or how often a key may write;
 a record of which key pushed which commit; a key anyone may read a
 public repository with.
+
+## Promoting a candidate (mizchi/newvcs#98)
+
+A team of writers pushes to one ref, `dev`, in parallel. Another ref,
+`main`, is moved by nothing but promotion: a supervisor pins a commit of
+`dev` as a candidate, a checker records how the checks went on that very
+commit, and the server advances `main` to it in one step, only if what
+the candidate was pinned with still holds. The first experiment the issue
+describes, on the local server: the server's half below, and the client's
+in `nv team` (after the list).
+
+- **Kinds of key.** Besides `read` and `write`, a key may be a `worker`
+  (it reads and writes as `write` does), a `checker` (it reads, and
+  records checks), or a `supervisor` (it reads, pins, promotes, and says
+  what is to be repaired). `write` and `worker` keys do not check, pin or
+  promote; checkers and supervisors do not push. A checker's key runs
+  candidates' code, so it is a checker's in every repository it is
+  granted in: granting it anything else anywhere, its own repository and
+  its own label included, or making another key a checker's, is refused
+  (409) and names the repositories (fifty-fourth round: granted again in
+  its own repository as a supervisor's, it was one, and then could be one
+  anywhere). Taken back everywhere first, it may be granted anew. The server keeps
+  what each key is in every repository in one object of its own, asked
+  in the same step as it is told, before the repository grants; a grant
+  cut short leaves it refusing more, never less.
+- **A ref only promotion moves**: `POST /<o>/<r>/rule/<ref>?rule=promoted`
+  with the server's own key (`DELETE` takes the rule away). A push to it
+  is refused (403) before its body is read, and again (403) in the step
+  that would write, whoever sends it, the server's own key included. A
+  push refused for the rule when its headers came stays refused, also when
+  the rule is taken away before its body has ended; it is sent again
+  (seventy-ninth round). A ref
+  with no commit is not put under the rule (409): nothing could start it
+  then, neither a push nor a pin (fifty-fifth round).
+- **Approved policies**: `POST /<o>/<r>/policy/<id>` with the server's
+  own key approves the check policy with that id (the id of the content
+  of the file the checks are read from); `DELETE` takes it back, and
+  every candidate pinned under it is stale from then on, for good: no
+  check is recorded on it and it is not promoted, also once the policy is
+  approved again (fiftieth round: a pass recorded while the policy was
+  retired promoted the candidate once it was back). A stale candidate is
+  pinned again.
+- **Pin**: `POST /<o>/<r>/pin/main?from=dev&commit=<id>&expect=<id>&policy=<id>`,
+  by a supervisor. Refused (409) unless the policy is approved, `main` is
+  at `expect`, and `commit` is on `dev` past `expect`, at most 4,096
+  commits past it (413 past that: what a push may take; pin one nearer
+  first). The answer is the candidate's number. A later push to `dev` is
+  not this candidate. The same pin asked again by the same supervisor
+  (commit, `expect` and policy) while its candidate stands, not stale and
+  not promoted, is answered with that candidate and `again`, and no second
+  `pinned` event (sixty-fourth round: it made a second candidate, and
+  checkers following the events checked one commit twice).
+- **Check**: `POST /<o>/<r>/check/<n>?attempt=<name>&policy=<id>&outcome=pass|fail`,
+  by a checker. Under the candidate's own policy, approved, on a
+  candidate that is not stale and was not promoted, or refused (409); an
+  attempt is recorded once, with who recorded it, and recorded again only
+  as it was (also once the candidate was promoted, or its policy retired,
+  so that a check whose answer was lost can be asked again: fifty-sixth
+  round, it was refused as stale once the policy was). A check that never finished
+  records nothing. A promoted candidate takes no new check, whatever
+  became of its policy (fifty-third round: one promoted before its policy
+  was retired took checks again once the policy was approved again).
+- **Promote**: `POST /<o>/<r>/promote/<n>`, by a supervisor. In one
+  transaction of the repository: the last check recorded on the candidate
+  passed, under its policy, by a key that may still check; the policy is
+  still approved; `main` is at the tip the candidate expects; and the
+  commits of `dev` from there to the candidate are a line, each on the
+  one before, no more of them, nor of their paths and path parts, than a
+  push may have (413, fifty-sixth round: a promotion read a chain of any
+  length in one step). Then `main` takes those commits as they are, ending at the
+  candidate's exact id, and a `promoted` event is appended. Anything else
+  is refused (409) with `main` where it was. Two promotions from the same
+  tip advance it once: the second finds `main` moved. A promotion asked
+  again after its answer was lost gets the receipt it had, and no second
+  event.
+- **Read**: `GET /<o>/<r>/candidate/<n>`, by any key that reads, gives the
+  candidate as it was pinned (ref, source, commit, `expect`, policy, who
+  pinned it and when), its checks (attempt, policy, outcome, the checker's
+  label, when), the newest 1,024 of them in the order they were recorded
+  with how many there are (`checked`), and its promotion's receipt, or
+  null (sixty-sixth round: every check was listed, about 200 bytes each,
+  so that enough of them made an answer larger than may cross from the
+  repository's object).
+- **Events**: `GET /<o>/<r>/events/all?after=<seq>`, by any key that
+  reads, gives the events after a cursor in order (`pinned`, `checked`,
+  `promoted`, `said`), each with a number that never changes, a thousand
+  at most at a time. `POST /<o>/<r>/say/<label>?candidate=<n>` lets a
+  supervisor say what is to be repaired, to the key with that label, as
+  one more event (4 KiB at most).
+
+The client (`nv team`, each with the key kept for the repository):
+
+```sh
+nv team rule $URL main promoted          # the server's own key
+P=$(nv team policy nv.toml)              # the id of main's nv.toml
+nv team approve $URL $P                  # the server's own key
+N=$(nv team pin $URL main dev $P)        # a supervisor: dev's tip, main where it is now
+nv team check $URL $N                    # a checker
+nv team promote $URL $N                  # a supervisor; asked again, the same receipt
+nv team say $URL w 'f fails: make it pass' $N
+nv team follow ./w w                     # a worker: the events since its cursor, into `nv inbox`
+```
+
+- `nv team check` clones the candidate's source ref into a directory of
+  its own (removed after), reads `nv.toml` from the tip of the target the
+  candidate expects, never from the candidate, and records nothing unless
+  that file's id is the policy the candidate was pinned with. It checks
+  out the candidate's exact commit, which a later push to the source does
+  not change, runs the policy's conditions there, and records `pass` or
+  `fail` under an attempt of its own. It exits 1 on a failed check. A
+  clone or a checkout that fails, or a run that ends without an outcome,
+  records nothing. The policy's commands run what the candidate holds,
+  so they are given none of the checker's keys: no `NV_TOKEN`, no
+  `NV_KEYS`, and a `HOME` and `XDG_CONFIG_HOME` of their own, empty
+  (fiftieth round: a worker's test copied `NV_TOKEN` and recorded a pass
+  with it on a candidate that had failed). Before it runs anything it asks
+  the server what its key may do, with requests refused before they do
+  anything (a check and a promotion of candidate 0): a key that may not
+  record a check, or that may pin and promote too (a supervisor's, the
+  server's own), runs nothing (fifty-first round: a supervisor's and the
+  server's own key were there for the candidate's code to find, and the
+  server said the key could not record a check only after the code ran).
+  On Linux the check makes itself not dumpable before the code runs, so
+  that a process of the same user cannot read its `/proc/<pid>/environ`
+  or its memory; what started it (a shell, `timeout`) is not covered, and
+  a key given in `NV_TOKEN` is in their environment too (`docs/limitations.md`).
+  Root reads any process, dumpable or not: a check run by root runs the
+  candidate's commands as a user and group of their own, numbered from the
+  check's process id (`0x7F000000` and up, which no account is expected to
+  have), in a tree and a home given to them that no other user may enter
+  (fifty-second round: as root, a test read the key from the check's own
+  environment and recorded a pass; fifty-third round: two checks at once
+  both ran as user 65534, and one candidate's code wrote over the other's
+  tree, which then passed). The commands are given none of the checker's
+  environment but `PATH`, `LANG`, `LC_*`, `TZ` and `TERM`, and a `HOME`,
+  `XDG_CONFIG_HOME`, `USER` and `NV_STATE` of their own (fifty-third round:
+  a key the checker kept in another variable reached them).
+  Whatever the commands leave running as that user (a process in a session
+  of its own) is stopped and killed when each ends, and before a check
+  runs anything as that user: the number comes back with the process id,
+  and what one candidate left would write into another repository's check
+  (fifty-fourth round: it did, and a failing candidate was promoted). The
+  check's directory is root's and may not be listed; the clone of the
+  repository and the logs in it are root's alone (fifty-fourth round: any
+  local user read the clone, history and all, while a check ran). Nothing
+  the check holds open goes to the commands (fifty-fourth round: they were
+  handed the pipe the check stops itself through, and a failing candidate
+  ended its check with no outcome recorded and nothing said). A check run
+  by root needs the `nv` it runs reachable by that user: under a directory
+  only root may enter, every condition fails to start, and nothing is
+  recorded.
+  A check that was killed leaves its directory; the next check removes
+  those whose process is gone.
+- A ref started on a commit another ref has (`nv remote <dir> <url> dev`
+  in a clone of `main`, then a push) is cloned with that ref's history up
+  to there: the answer to `GET /refs/<ref>` names the ref and the position
+  (`origin`), and a workspace with no commit takes that history first
+  (fifty-first round: such a ref could not be cloned, nor a candidate of
+  it checked).
+- `nv team follow` takes the events after the workspace's cursor
+  (`.nv/team-events`, a number in the events of the repository it names,
+  for the label it follows as: in another repository, or as another label,
+  the workspace starts at the first event) into its
+  inbox, in order; what is said to another
+  label is passed over. The inbox is written before the cursor moves: a
+  kill between the two gives an event again, with its number, and never
+  loses one.
+
+### Who works where, and where a commit came from
+
+- `nv team scope <url> <ref> <minutes> <path>...` declares the paths the
+  key works on in a ref (`POST /<o>/<r>/scope/<ref>?ttl=<seconds>`, a
+  path to a line, from a key that may write): in place of what the same
+  label declared there before. Refused, naming the holder and until when,
+  while another label's declaration holds one of them, or a directory above
+  or below one, the names folded as for spellings (`SRC/A` is `src/a`); a
+  path no tree may have is refused as a push's would be, and so is one with
+  `.gitmodules` or `.gitattributes` as a directory on its way. A ref a push
+  could not start (`MAIN` beside `main`, `main/x`) takes no declaration. At
+  most 256 paths, and a label holds declarations on at most 64 refs at once:
+  a 65th is refused (409) until one is released or lapses, so taking a key
+  back lets go of at most 16,384 paths in its one step (sixty-third round:
+  6,000 refs of 256 paths each, on refs nobody pushed to, held the
+  repository 4.3 s). The server takes a time in seconds, from one second to
+  a day (`ttl`), 1,800 seconds where none is given; `nv team scope` takes
+  minutes, from one to 1,440.
+- A declaration holds for its time after its holder last declared or pushed
+  to the ref: a push by its label keeps it. Past that it lapses, with a
+  `lapsed` event, at the next write to the ref's declarations, the next
+  push to the ref, or the next declaration by its label on any ref; `GET /<o>/<r>/scope/<ref>` (`nv team scopes`) leaves out
+  what has lapsed and writes nothing. `nv team release` (`DELETE`) lets go,
+  with a `released` event. Declaring is `scoped`. `nv team events` and
+  `nv team follow` give all three.
+- A declaration refuses nothing but another declaration. A push into what
+  another label declared lands, as any push of different paths does (writers
+  do not queue behind each other), and its answer names each such path, who
+  declared it and the path declared; `nv push` says so on stderr. The same
+  push sent again gets the same answer, these included. A ref with no
+  declaration asks nothing more of a push than whether it has one. One with
+  declarations asks, of each path pushed, about itself and each directory on
+  its way: a push costs its own paths, not how much is declared. Measured
+  under `cf dev` on the 4-core Linux VM, a push of 100,000 paths with 60
+  labels of 256 paths each declared (15,360) took 38.4 s before and held a
+  read of another repository as long; after, 3.4 s, beside 3.3 s with none
+  declared (fifty-fifth round).
+- The label `server` is what the server's own key is recorded as: no key is
+  given it.
+- A commit the server puts on a newer tip is another commit than the one its
+  writer sent: its parent is the tip, and a signature made over the old
+  parent is dropped (round 32). Both ids are kept, with the ref, the
+  position, the label of the key that pushed and when; and where a signature
+  was dropped, the commit as it was sent, so that the signature can be
+  checked against what it was made over. `GET /<o>/<r>/provenance/<id>`
+  (`nv team provenance <url> <id>`) answers for either id; a commit that
+  landed as it was sent has nothing to answer (404). A commit sent to two
+  refs and put on a newer tip on each is known by its id as both:
+  `landings` lists them, and `nv team provenance` names the others
+  (fifty-sixth round: it gave one and said nothing of the other). It lists
+  the first 64, by when they landed, and `landingsCount` says how many there
+  are; `sent` and `sentCount` likewise (sixty-seventh round: a commit sent to
+  6,000 refs made an answer of 2.23 MB, and at some 90,000 it would pass what
+  may cross from the object). A commit that landed as another and was then sent on itself, by a writer that had synced it, and landed again as a third, is answered for with `sent`: where it went next (sixty-fourth round: asked of the second, only how it came was said). The client holds the
+  answer to the id it asked of, and the kept commit to the id it is said to
+  have. Only a commit that landed as another is written down, and only one
+  that lost a signature keeps its bytes twice; a commit that lands as sent
+  is not hashed again for it. Measured on the 4-core Linux VM under
+  `cf dev`, the code before and after alternately, twice each: a push put
+  on a newer tip 22.6 and 22.9 ms before, 23.4 and 23.4 after (median of
+  41); a push of 1,000 paths 143.0 and 143.9 ms before, 143.7 and 145.5
+  after; 64 writers on one repository 131 and 132 pushes a second before,
+  128 and 125 after.
+
+Tested in `server/test/promote.test.ts`, through the Worker, and end to
+end in `a_team_promotes_the_checked_candidate_and_nothing_else`,
+`a_checker_keeps_its_key_from_the_candidate_and_a_follow_its_place_per_repository`
+and `a_team_declares_what_it_works_on_and_finds_a_commit_by_the_id_it_was_sent_with`
+(`tests/remote.rs`). Not done: a checker that reuses a checkout instead
+of cloning the source each time, a check run in a sandbox (the policy's
+commands run as the checker's user, in the clean checkout), and a
+declaration that a workspace keeps alive by itself while its writer works
+without pushing (it lapses unless declared again).
 
 ## Where the server keeps contents
 
@@ -633,9 +1009,12 @@ What the fifteenth round's server reviewer asked to have written down:
 - **A push** is `POST /<owner>/<repo>/push/<ref>?after=N&commits=M`,
   its body frames (a little-endian u32 of the length, then the bytes):
   the `M` commits, oldest first, each on the one before; with
-  `stated=1`, one frame of JSON saying, for the paths the commits change
+  `stated=1`, one frame saying, for the paths the commits change
   that `.gitattributes` merges by union, what each was at the chain's
-  base and the rules above it, so that the server can merge them; then
+  base and the rules above it, so that the server can merge them: JSON as
+  nv writes it, byte for byte (no whitespace, its keys in nv's order, each
+  path once); any other spelling of the same statement is refused as not
+  well formed (seventy-fifth round); then
   the contents the commits name. With `z=1` each content's frame (its
   u32 counts what follows) starts with a byte: 0, and the bytes as they
   are; or 1, a little-endian u32 of how many bytes the content holds
@@ -659,14 +1038,19 @@ What the fifteenth round's server reviewer asked to have written down:
   commit's header and message of 1 MiB; past either the push is refused
   (413) and nothing of it is taken. Its contents are the ones its
   commits name, what its statement names to merge with, and the files
-  the repository could not find below a directory it sets whole: more
-  frames than those come to are refused (413) before any is hashed, and
-  where it sets no directory whole, a content none of them names is
-  refused (400) before anything is written to the bucket. Before (thirty-
-  ninth round), a push of one path carried 200,000 tiny contents nothing
-  named, in 2.6 MB: each was hashed and kept, readable by id, while
-  another repository's requests waited 6.2 s; 420,000 failed in the
-  runtime after 4.7 s, its pack written. Within the body's 32 MiB, one commit
+  the files below a directory it sets whole: more frames than those come
+  to, the files of each distinct directory below counted once, are
+  refused (413) before any is hashed, and a content none of them names
+  is refused (400) before anything is written to the bucket. Before
+  (thirty-ninth round), a push of one path carried 200,000 tiny contents
+  nothing named, in 2.6 MB: each was hashed and kept, readable by id,
+  while another repository's requests waited 6.2 s; 420,000 failed in
+  the runtime after 4.7 s, its pack written. And beside a directory set
+  whole (eighty-ninth round), the room was the files below it counted
+  once for each path, and what filled it was not held to their names:
+  one link to 3,000 directories of the same 64 files carried 190,000
+  contents nothing named, hashed and kept in 4.1 s while another
+  repository waited; it is refused in 0.19 s now. Within the body's 32 MiB, one commit
   of 300,000 paths, or of a message of 30 MiB, held the server for 34 to
   40 s and 14 to 19 s, every other request waiting behind it (thirty-second
   round; **A push holds the server for as long as its paths**, below).
@@ -700,7 +1084,26 @@ What the fifteenth round's server reviewer asked to have written down:
   bytes and numbers, in parts of 4 MiB or 65,536 directories, the
   directories below before those above, each part one step of the
   repository: a directory the repository knows has every directory below
-  it known. A tree object of more than 31 MiB is refused (413). Before
+  it known. One it knows already, handed over again, is neither checked
+  nor noted again: only where its entries begin is read, for the files
+  below it still to be sent. That reaches below it too: a directory
+  handed over in an earlier adoption, whose files were never sent, is
+  walked for them when a directory above it is handed over alone, 65,536
+  entries a step, and they are named as missing, or taken over with
+  `from=` (ninetieth round: they were not named, and the push that set
+  the directory was refused for them). Other repositories are meant to be
+  let in between the steps; on `cf dev` none got in (ninety-first round):
+  a one-entry adoption above a chain of 6 directories of 65,536 files
+  each, handed over level by level, took 6.7–7.1 s each time it was sent,
+  with another repository's `GET refs` waiting as long, until a push set
+  the chain; with 1,080,000 files below never sent it took 18.7 s and
+  answered 72 MB of names (see `limitations.md`). Before (sixty-fourth round), a flat
+  directory of 520,000 entries handed over again took 4.5 s, and four at
+  once 15–16 s while another repository waited 8–10 s; now four at once
+  take 1.5 s, and the other waited 0.8 s (`cf dev`, the 4-core Linux VM).
+  The files below are found once each by a table of their ids rather
+  than by sorting them (0.6 s of an adoption of 520,000 files of one
+  content). A tree object of more than 31 MiB is refused (413). Before
   (twenty-ninth round), 20 to 31 MiB of directories, under the 32 MiB a
   body may be, were refused with workerd's own words. The parts cost:
   16 MiB of flat directories (66,314) took 8.0–8.8 s before and 9.7–10.6
@@ -761,7 +1164,15 @@ What the fifteenth round's server reviewer asked to have written down:
   once by a key that may only read, took 11.9 s each, and a `refs` of
   the same repository waited 4.0 s (3.7 s for another repository, on
   `cf dev`, a 4-core Linux VM); now each answer is 4,096 directories in
-  1.7 s, and `refs` waited 0.5 s.
+  1.7 s, and `refs` waited 0.5 s. The first directory is not bounded: one
+  flat directory of 520,000 entries (23.8 MiB) is handed back whole. It
+  was checked when it came in, and a read looks in it only for the
+  directories it names. Before (sixty-fourth round), each read checked
+  every entry again and made an object of each: one read by a key that
+  may only read took 2.3–2.9 s, four at once 6.3–7.5 s, and a `refs` of
+  another repository waited 2.2 s; now one takes 0.51 s, four at once
+  1.6 s, and `refs` waited at most 1.2 s (`cf dev`, the 4-core Linux VM,
+  with other reviewers' load on it).
 - **An answer of contents is made as it is read.** A fetch reads the
   bucket a span of a pack at a time, at most 16 MiB and eight reads ahead
   of what it has handed over, and unpacks a content kept compressed only
@@ -859,11 +1270,15 @@ What the fifteenth round's server reviewer asked to have written down:
   and a push alike: nothing has been there for anyone to have seen.
   Before (thirty-second round), `since` and `log` answered with no
   commits and the ref where it was, and a push with `after=` past the end
-  was taken as if it were at the end. `z` and `stated` are 1 or 0, and
+  was taken as if it were at the end. A ref that does not exist is 404
+  ("no such ref") for `log` as for `since` (sixty-seventh round: `log`
+  answered 200 `[]` whatever `after` said). `z` and `stated` are 1 or 0, and
   anything else is refused (400), where before any value but 1 was 0.
 - **A key is taken back** by `DELETE /<owner>/<repo>/keys/<label>` with
   the server's own key, which `nv revoke <url> <label>` sends: 204, or 404
-  where no key has that label. A request it began whose body was still
+  where no key has that label. What its label declared it works on goes
+  with it, with a `released` event for each ref (fifty-sixth round: the
+  declarations held others out until they lapsed). A request it began whose body was still
   coming is asked about its key again once the body has come, and refused
   (403) before anything is made of it (twentieth round: a push begun
   before the key was taken back landed after). The question is asked
@@ -903,11 +1318,31 @@ What the fifteenth round's server reviewer asked to have written down:
   ref the commit is on held at that commit are copied to the new ref, as
   they were there and then (a path the other ref changed since is spelled
   again from what it was at that commit, through every ref it was started
-  on in turn). That is the one push whose cost is the tree's and not the
+  on in turn: what the change that last set it or a directory above it
+  left there, then every change below it after that one, in order, and a
+  file above it that a change below made a directory since; eighty-second
+  round: a directory made a file after that commit was spelled as the
+  link that set it, or as nothing, and the new ref took `L/d/Z` beside
+  the commit's `L/d/z`). That is the one push whose cost is the tree's and not the
   push's: starting a ref on a commit of 100,000 paths takes 0.26 s on
   node and 0.7 to 4.7 s on `cf dev` (a 4-core Linux VM shared with other
   servers; the next push to it is 1 ms on node), and the ref keeps rows
-  of its own for every path, as `main` does. A ref is not started on a
+  of its own for every path, as `main` does. It is the tree's once for
+  each ref on that way whose paths changed since: the fifty-eighth round
+  started each of 14 refs on the first commit of the one before, after
+  that one had changed all of 20,000 paths, and the start took 3.2 s at
+  the second level and 19.6 s at the fourteenth (`cf dev`), holding every
+  repository's requests that long. A ref started on an older commit of a
+  ref that was itself started on an older one is the costly case; a ref
+  started on a ref's tip costs the tree once. And it is not only the tree's: what the ref it
+  came from changed below a path it moved since is replayed change by change, and paths at depth
+  cost their depth (eighty-third round, `cf dev`: 7.5 s where 100,000 changes below `A` came
+  before the commit and `A` was made a file after it, the commit's tree being 3 files; 5.7 s
+  for one file changed 64,000 times before it; 17.7 s for 2,000 files at depth 100 edited after
+  it; a start refused with 400 pays it again). Every path the ref came to have after the commit
+  is taken back one by one too, though the commit never had it (eighty-sixth round, `cf dev`:
+  7.15 s for a commit of 2 files after one commit added 40,000, 12–13 s after 80,000, where a
+  start on the tip took 0.47 s). This is in "Not done". A ref is not started on a
   commit the repository was not given: that push is refused as
   `unknown-base` (409), as a push to a ref that never was at its base is,
   and the client gives the ref the history it stands on first (below).
@@ -979,6 +1414,26 @@ What the fifteenth round's server reviewer asked to have written down:
   (`server/test/push-bench.ts`). On `cf dev` the repositories and the
   Worker share one thread, and a push holds the others for as long as
   its repository's step takes.
+  Put on a tip that moved since its base, a push asked again for each
+  directory of each path whether it had moved, and a union merge asked
+  it twice more and named each directory of each path again (sixtieth
+  round). Each directory is now asked once, and a path looks no higher
+  than the first directory above it that was looked at before; a test
+  counts 2,100 statements at most where 500 paths 200 deep one commit
+  behind took 102,055. On `cf dev` (the same VM, with four reviewers at
+  work beside it), paths 500 directories deep:
+
+  | Push | Before | After |
+  | --- | ---: | ---: |
+  | 1,990 paths, one commit behind (on the tip: 2.6 s) | 9.5 s | 2.7 s |
+  | 1,000 union paths, merged here | 13.5 s | 2.9 s |
+  | the same, with 8 writers moving the ref | 14 to 22 s | 4.1 s |
+  | the same, sent 4 times at once (lands once) | 50 to 54 s | 8.1 s |
+  | 1,000 union paths 3 deep, for comparison | 1.1 s | 0.8 s |
+
+  A push sent again while the first is still being worked is checked in
+  full, as every arrival is: four at once cost about four pushes, and
+  land once.
 - **A push holds the server for as long as its paths, and its paths are
   bounded.** Its cost a path is a statement's share of writing it, and
   the commit decoded in the Worker and again in the repository: 62 to

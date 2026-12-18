@@ -144,6 +144,65 @@ the last commit kept, its files as they are, as changes not committed
 noted as not heard back from: the note is durable before the request is
 sent, and the server is durable when it answers.
 
+A store put back from a copy, or cut by hand, under a workspace that
+committed or synced since, looks the same from the workspace, but is not
+something a machine that goes down leaves: the commit the workspace stood
+on is gone. nv says so, goes back to the newest commit the workspace's log
+names that the store still has, and stops the command once before it does
+anything. What a sync wrote since is then on disk as a change of the
+workspace's own, and a commit of it takes back what others did: outside the
+safe range ([trial.md](trial.md)).
+
+## File systems that keep whole seconds
+
+Whether a file changed is taken from its size and two times (AGENTS.md). On
+ext3, ext4 made with 128-byte inodes, HFS+, FAT and network file systems
+over these, a time is kept to the second (to two seconds on FAT), and two
+writes in one tick leave it the same: the sixty-sixth round lost an edit of
+the same size made in the second nv looked at a file. A file whose change
+time (`ctime`, which nobody sets) falls on the second is taken to be on
+such a file system, and its times to stand for a whole tick, two seconds: a
+file written that close to a look is read again at the next one, and a file
+nv wrote is believed unchanged only once its change time is a tick before
+the moment nv had put it in place. A modification time set to the second
+(`touch`, `utime`) on a file system with fine times is judged as Git judges
+it; a change time on the second by chance costs a file read again, nothing
+more. A file whose change time is within its tick is read again whatever its
+modification time says (sixty-seventh round: a `chmod`, a hard link or nv's
+own fork moved the change time to the second and left the modification time
+old, and an edit of the same size in that second, its modification time put
+back, had all three as a look had noted them).
+
+The same doubt holds for the two other places nv takes a file for what it was
+by what the file system says of it. A restore or a sync that looked at a file
+and then writes over it compares the file with how it stood when looked at;
+a look taken within the file's tick says nothing of what it holds, and the
+file is read again (sixty-seventh round: written in place with the same size
+in the second a restore or a sync looked at it, the edit was written over).
+And Git's index, which Git replaces through `index.lock` so that its inode
+goes back and forth between two numbers: written within its tick, it is not
+known by its inode, size and times. A note that nothing is staged is not
+made of it, and a commit beside Git that read what is staged compares what
+the index holds, not only its stamp, once it has Git's lock (sixty-seventh
+round: two writes in the second nv looked came back as the index nv had read,
+a sync wrote the ref's version over what was staged, and a commit took in
+what was staged while it prepared).
+
+Where a file's times are in doubt and the question is whether it is still
+what nv wrote or recorded (a follow of Git's move deciding what it may put
+back as Git's commit has it), what it holds answers: its bytes and its mode
+against the index's entry, read once (sixty-eighth round: a file a restore
+wrote two seconds before the follow had its times in doubt, was taken for
+an edit made since, and was left over the commit Git made while the restore
+wrote).
+
+A file nv writes in a restore, a sync or a reset is believed unchanged up to
+the moment it was put in place, not up to the end of the command: an edit
+made while the command goes on writing other files, its time put back, is
+somebody else's. The clock the kernel stamps changes by can lag the one nv
+reads by a few milliseconds, and an edit in that window, its time put back,
+is still taken for nv's own.
+
 Checked on this VM: the model with nv's design holds on `ordered` (26,282
 states) and `weak` (34,158) at three objects, one edit and two restores;
 the explorer found nothing in 1,568 distinct states of 3,064 it built
@@ -177,9 +236,18 @@ were. Its counterexamples, each then reproduced with nv against the server:
   a sync whose result was pushed, and an amend made the pushed commit again. Each made the
   next sync a conflict between two versions of the workspace's own. A push leaves a note from
   before it is sent until its answer is heard or a sync finds its commits on the ref, and
-  those three are refused while it is there.
+  those three are refused while it is there. A commit of the workspace's own that another
+  workspace on the same store pushed is the same (fifty-third round: a checkout of the store
+  published it, and `restore pushed` set it aside): `restore pushed` asks the server which of
+  the workspace's commits the ref has before it goes back, holds the answer to the ref's own
+  history, and sets aside only what the ref does not have. It needs the server for that when
+  there are commits not pushed from here, and refuses, touching nothing, when it is not
+  answered.
 - Found beside it: **amending a commit that was pushed and heard** did the same. A ref only
-  goes forward, and the amend is refused.
+  goes forward, and the amend is refused. So is amending the commit a workspace was made at
+  (a checkout of a store, a clone), which other workspaces have and a ref may have before this
+  workspace has heard from it (fifty-second round: a checkout amended a ref's first commit and
+  stood on a history no ref reaches, and every push and sync after was refused).
 - Where it is made again all the same (a reset and a commit, or Git's own amend beside Git),
   the push is refused and the sync no longer puts the workspace's pushed lines against their
   new version (mizchi/newvcs#95). Commits the workspace's log says it made, or that the server
@@ -189,7 +257,11 @@ were. Its counterexamples, each then reproduced with nv against the server:
   what was pushed, so its newer version stands beside what others changed since, and what the
   commits made again took back, a line or a whole file, is taken back on the ref, and the sync
   names it (thirty-third round: a file taken back whole came back, while a line taken back
-  beside another change stood). `nv restore <dir> before-sync` goes back to before it. Commits
+  beside another change stood). A commit the log says the workspace made counts whoever pushed
+  it: a checkout of the same store, say (fifty-fourth round: pushed so, it was taken for
+  someone else's, and what the commit made again took back stayed on the ref, unsaid); not one
+  it set aside since with `restore pushed`, which it gave up.
+  `nv restore <dir> before-sync` goes back to before it. Commits
   made again as they were are dropped
   (`a_pushed_commit_made_again_is_merged_on_what_was_pushed`,
   `a_pushed_commit_put_on_a_newer_tip_and_made_again_is_merged_on_what_was_pushed`,

@@ -811,7 +811,18 @@ impl Store {
   /// last looked. Workspaces share a store, and each of them appends.
   fn catch_up(&mut self) -> Result<()> {
     let len = self.segment.metadata().map_err(|e| e.to_string())?.len();
-    if len <= self.flushed {
+    // Shorter than records this process read from it: cut by something that is not an append of
+    // nv's, which cuts only bytes after the last whole record. Written to now, the records this
+    // process holds as there would be zeros, or another's (seventieth round).
+    if len < self.flushed {
+      return Err(format!(
+        "the store {} has a segment of {len} bytes, and {} bytes of whole records were read from it: it was cut short since, and nothing is written to it. `nv verify {}` says what is there",
+        self.dir.display(),
+        self.flushed,
+        self.dir.display()
+      ));
+    }
+    if len == self.flushed {
       return Ok(());
     }
     // What is waiting here to be written comes after those records, wherever it was thought to go.
@@ -910,7 +921,27 @@ impl Store {
           self.segment.set_len(self.flushed).map_err(|e| format!("cannot cut the segment's torn end: {e}"))?;
           self.unread = 0;
         }
-        self.segment.write_all(&self.pending).map_err(|e| format!("cannot write the segment: {e}"))?;
+        if let Err(e) = self.segment.write_all(&self.pending) {
+          crate::limits::pause_at("segment-write-failed");
+          // Part of a record written (a full disk): cut back to the last whole one while the
+          // segment is still held, or every look until the next append calls the store damaged
+          // (sixty-ninth round). Not the records written whole: a process that opened the store
+          // meanwhile took them in, holds its own of those objects as already there, and appends
+          // after where it takes the end to be (seventieth round: two workspaces on one store and
+          // a disk filling left zeros inside the segment, and a snapshot naming an object that
+          // was gone). They stay, as the next append takes them in. What failed is said either way.
+          let cut = self
+            .segment
+            .metadata()
+            .map_err(|e| e.to_string())
+            .and_then(|meta| {
+              let whole = scan(&self.segment, self.flushed, meta.len(), &mut IdMap::default(), None, &mut Stats::default())?;
+              self.segment.set_len(self.flushed + whole).map_err(|e| e.to_string())
+            })
+            .map_err(|e| format!(" (and its torn end could not be cut: {e})"))
+            .err();
+          return Err(format!("cannot write the segment: {e}{}", cut.unwrap_or_default()));
+        }
         self.flushed += self.pending.len() as u64;
         self.pending.clear();
         // What a large object took is given back, not kept for the small ones that follow.
@@ -923,12 +954,18 @@ impl Store {
       // segment's are: a record cut short would put every one after it out of step.
       if !self.pending_gits.is_empty() {
         cut_to_whole(&self.git_log, GIT_RECORD).map_err(|e| format!("cannot cut the git map's torn end: {e}"))?;
-        self.git_log.write_all(&self.pending_gits).map_err(|e| format!("cannot write the git map: {e}"))?;
+        if let Err(e) = self.git_log.write_all(&self.pending_gits) {
+          let _ = cut_to_whole(&self.git_log, GIT_RECORD);
+          return Err(format!("cannot write the git map: {e}"));
+        }
         self.pending_gits.clear();
       }
       if !self.pending_roots.is_empty() {
         cut_to_whole(&self.roots_log, ROOT_RECORD).map_err(|e| format!("cannot cut the roots map's torn end: {e}"))?;
-        self.roots_log.write_all(&self.pending_roots).map_err(|e| format!("cannot write the roots map: {e}"))?;
+        if let Err(e) = self.roots_log.write_all(&self.pending_roots) {
+          let _ = cut_to_whole(&self.roots_log, ROOT_RECORD);
+          return Err(format!("cannot write the roots map: {e}"));
+        }
         self.pending_roots.clear();
       }
       Ok(())
@@ -1414,6 +1451,16 @@ impl Store {
   /// object is wrong if it cannot be read or is not what its name says.
   pub fn check(&mut self) -> Result<(usize, Vec<String>)> {
     const HELD_BY_A_CHECK: usize = 32 << 20;
+    // Bytes after the last whole record may be a record another process is appending: whole once
+    // it lets go of the segment, which is waited for before they are called damage (forty-eighth
+    // round: `nv verify` said a store was damaged while another workspace wrote to it).
+    if self.unread > 0 {
+      use std::os::fd::AsRawFd;
+      crate::limits::lock(&self.segment, &format!("the store {}", self.dir.display()))?;
+      let caught = self.catch_up();
+      unsafe { libc::flock(self.segment.as_raw_fd(), libc::LOCK_UN) };
+      caught?;
+    }
     let ids = self.ids();
     let mut wrong = Vec::new();
     if self.unread > 0 {
@@ -1683,7 +1730,7 @@ mod tests {
   fn a_git_id_table_holds_what_another_process_appended_meanwhile() {
     // Round 18: forks append to one `git.map` and each keeps a `git.idx`. A table written by a
     // process that had not taken in what another appended since it looked said it held it.
-    let dir = std::env::temp_dir().join(format!("nv-gitidx-{}", std::process::id()));
+    let dir = crate::test_dir("nv-gitidx");
     let _ = std::fs::remove_dir_all(&dir);
     let mut first = Store::create(&dir).unwrap();
     let (own, own_oid) = given_git_id(&mut first, 1);
@@ -1707,7 +1754,7 @@ mod tests {
   fn a_git_id_is_appended_after_the_last_whole_record() {
     // Round 18: a Git id written with nothing else waiting went straight after a torn end of
     // `git.map`, and every record after it was read out of step.
-    let dir = std::env::temp_dir().join(format!("nv-gitmap-torn-{}", std::process::id()));
+    let dir = crate::test_dir("nv-gitmap-torn");
     let _ = std::fs::remove_dir_all(&dir);
     let mut store = Store::create(&dir).unwrap();
     let (a, a_oid) = given_git_id(&mut store, 1);
@@ -1725,7 +1772,7 @@ mod tests {
 
   #[test]
   fn roots_are_found_in_the_sorted_index_and_after_it() {
-    let dir = std::env::temp_dir().join(format!("nv-roots-{}", std::process::id()));
+    let dir = crate::test_dir("nv-roots");
     let _ = std::fs::remove_dir_all(&dir);
     let id = |n: u32| -> Id { *blake3::hash(&n.to_le_bytes()).as_bytes() };
     {
@@ -1798,7 +1845,7 @@ mod tests {
   }
 
   fn temp(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("newvcs-store-{}-{name}", std::process::id()));
+    let dir = crate::test_dir(&format!("newvcs-store-{name}"));
     let _ = std::fs::remove_dir_all(&dir);
     dir
   }
@@ -2208,7 +2255,7 @@ mod tests {
 
   #[test]
   fn two_writers_on_one_store_do_not_write_over_each_other() {
-    let dir = std::env::temp_dir().join(format!("newvcs-store-two-{}", std::process::id()));
+    let dir = crate::test_dir("newvcs-store-two");
     let _ = std::fs::remove_dir_all(&dir);
     let (mut a, mut b) = (Store::create(&dir).unwrap(), Store::create(&dir).unwrap());
     let text = |who: &str, n: usize| format!("{who} wrote object {n}\n").repeat(40 + n).into_bytes();
@@ -2244,7 +2291,7 @@ mod tests {
 
   #[test]
   fn whole_records_behind_a_damaged_length_are_not_cut_away_as_a_torn_end() {
-    let dir = std::env::temp_dir().join(format!("newvcs-store-damaged-length-{}", std::process::id()));
+    let dir = crate::test_dir("newvcs-store-damaged-length");
     let _ = std::fs::remove_dir_all(&dir);
     let mut store = Store::create(&dir).unwrap();
     let compressible = b"a line that compresses well\n".repeat(200);

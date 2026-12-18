@@ -91,6 +91,445 @@ fn adopting_leaves_git_as_it_was_and_can_be_undone() {
   assert_eq!(ok(&dir, "cat .git/info/exclude | grep -c '^.nv/$'; git status --porcelain; git fsck --strict 2>&1"), "0\n M a.txt");
 }
 
+/// Eighty-third round: an edit recorded and then written over by Git, which nobody but nv has.
+/// Taking nv out drops what it recorded: that is refused while the last state nv recorded has a
+/// file neither the disk nor Git has, naming it, until the writer says to drop it.
+#[test]
+fn taking_nv_out_does_not_drop_unsaid_what_only_nv_holds() {
+  let dir = adopted("undo-only-nv");
+  ok(&dir, "echo precious >> a.txt && $NV snapshot . >/dev/null && git checkout -q -- a.txt");
+  let refused = sh(&dir, "$NV adopt . --undo");
+  assert!(!refused.status.success(), "{}", text(&refused));
+  let said = text(&refused);
+  assert!(said.contains("a.txt") && said.contains("--drop"), "{said}");
+  assert!(dir.join(".nv").exists(), "refused, nv is still there: {said}");
+  // What Git has, or the disk, is not only nv's: a commit of the edit lets nv go.
+  let other = adopted("undo-git-has");
+  ok(&other, "echo kept >> a.txt && $NV snapshot . >/dev/null && git commit -qam kept && echo later >> a.txt && $NV adopt . --undo");
+  assert!(!other.join(".nv").exists());
+  // Nor what an earlier state recorded and the head no longer has: an edit written over by Git
+  // before Git's next commit, and a file Git let go of and nv kept aside, written over by Git.
+  let kept = adopted("undo-kept");
+  ok(&kept, "echo edit >> a.txt && $NV snapshot . >/dev/null && git checkout -q -- a.txt");
+  ok(
+    &kept,
+    "git rm -q d/x.txt && git commit -qm rm && $NV status . >/dev/null 2>&1; mkdir -p d && echo mine > d/x.txt && $NV snapshot . >/dev/null 2>&1",
+  );
+  ok(&kept, "git checkout -q HEAD~1 -- d/x.txt");
+  let refused = sh(&kept, "$NV adopt . --undo");
+  let said = text(&refused);
+  assert!(!refused.status.success() && said.contains("a.txt") && said.contains("d/x.txt"), "{said}");
+  // An edit recorded and then edited again and committed by Git: what was recorded on the way is
+  // nowhere but in nv (eighty-fourth round: nothing tells that apart from an edit Git wrote over
+  // and a later one the writer made), so it is named too, and `--drop` lets it go.
+  let later = adopted("undo-later");
+  ok(&later, "echo one >> a.txt && $NV snapshot . >/dev/null && echo two >> a.txt && git commit -qam two");
+  let refused = sh(&later, "$NV adopt . --undo");
+  assert!(!refused.status.success() && text(&refused).contains("a.txt"), "{}", text(&refused));
+  // What every state recorded is on disk or in a commit Git has: nv goes.
+  let committed = adopted("undo-committed");
+  ok(
+    &committed,
+    "echo one >> a.txt && $NV snapshot . >/dev/null && git commit -qam one && echo two >> a.txt && $NV snapshot . >/dev/null && $NV adopt . --undo",
+  );
+  assert!(!committed.join(".nv").exists());
+  // Asked to drop it, nv goes.
+  ok(&dir, "$NV adopt . --undo --drop");
+  assert!(!dir.join(".nv").exists());
+  // `--drop` is said of an undo only.
+  assert!(!sh(&other, "$NV adopt . --drop").status.success());
+}
+
+/// Eighty-fourth round: the undo asked only about the last state of each path, and only where Git
+/// had not committed the path since. An edit recorded by a mark, by a watcher before Git wrote over
+/// it, before Git moved back over a commit of the file, kept aside for a file Git let go of and
+/// then cleaned away, or kept by nv's own restore, went with `.nv`, unsaid; so did one Git held
+/// only as an object nothing names.
+#[test]
+fn taking_nv_out_names_every_recorded_state_that_only_nv_holds() {
+  let cases = [
+    ("mark", "echo PRECIOUS > a.txt && $NV mark . keep >/dev/null && git checkout -q -- a.txt"),
+    (
+      "recorded-after",
+      "echo PRECIOUS > a.txt && $NV snapshot . >/dev/null && git checkout -q -- a.txt && $NV snapshot . >/dev/null 2>&1; $NV mark . m >/dev/null",
+    ),
+    (
+      "moved-back",
+      "echo two > a.txt && git commit -qam two && echo PRECIOUS > a.txt && $NV snapshot . >/dev/null && git reset -q --hard HEAD~1",
+    ),
+    (
+      "kept-cleaned",
+      "git rm -q --cached a.txt && git commit -qm rm && $NV status . >/dev/null 2>&1; echo PRECIOUS > a.txt && $NV snapshot . >/dev/null 2>&1; git clean -qfd",
+    ),
+    ("restored-over", "echo two > a.txt && $NV snapshot . >/dev/null && echo PRECIOUS > a.txt && $NV restore . '~1' >/dev/null"),
+    ("unreachable", "echo PRECIOUS > a.txt && $NV snapshot . >/dev/null && git stash -q && git stash drop -q"),
+  ];
+  for (name, script) in cases {
+    let dir = adopted(&format!("undo-every-{name}"));
+    ok(&dir, script);
+    assert!(!ok(&dir, "cat a.txt 2>/dev/null || true").contains("PRECIOUS"), "{name}: the test writes it over");
+    let refused = sh(&dir, "$NV adopt . --undo");
+    let said = text(&refused);
+    assert!(!refused.status.success() && said.contains("a.txt"), "{name}: {said}");
+    assert!(dir.join(".nv").is_dir(), "{name}: refused, nv is still there: {said}");
+    // The way back it names brings the bytes back, beside the files.
+    let state = said.split_whitespace().find_map(|w| {
+      let w = w.trim_matches(|c: char| !c.is_ascii_hexdigit());
+      (w.len() == 64).then(|| w.to_string())
+    });
+    let state = state.unwrap_or_else(|| panic!("{name}: no state named: {said}"));
+    ok(&dir, &format!("$NV checkout .nv/store {state} ../undo-every-{name}-back >/dev/null"));
+    let back = dir.parent().unwrap().join(format!("undo-every-{name}-back"));
+    assert_eq!(std::fs::read_to_string(back.join("a.txt")).unwrap_or_default(), "PRECIOUS\n", "{name}: {said}");
+    let _ = std::fs::remove_dir_all(&back);
+  }
+}
+
+/// Eighty-fifth round: the refusal named one state for each path, the newest; an earlier version
+/// Git also wrote over was in an older state only, and following the advice left it nowhere.
+#[test]
+fn taking_nv_out_names_each_state_that_holds_a_version_only_nv_has() {
+  let dir = adopted("undo-each-version");
+  ok(&dir, "echo FIRST > a.txt && $NV snapshot . >/dev/null && git checkout -q -- a.txt");
+  ok(&dir, "echo SECOND > a.txt && $NV snapshot . >/dev/null && git checkout -q -- a.txt");
+  let said = text(&sh(&dir, "$NV adopt . --undo"));
+  let states: Vec<String> =
+    said.split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_ascii_hexdigit()).to_string()).filter(|w| w.len() == 64).collect();
+  let mut found = Vec::new();
+  for (n, state) in states.iter().enumerate() {
+    let back = dir.with_file_name(format!("colocated-undo-each-version-{n}"));
+    let _ = std::fs::remove_dir_all(&back);
+    ok(&dir, &format!("$NV checkout .nv/store {state} {} >/dev/null", back.display()));
+    found.push(std::fs::read_to_string(back.join("a.txt")).unwrap_or_default());
+    let _ = std::fs::remove_dir_all(&back);
+  }
+  assert!(found.contains(&"FIRST\n".to_string()) && found.contains(&"SECOND\n".to_string()), "{found:?}: {said}");
+}
+
+/// Ninety-seventh round: an adoption killed once it had saved nv's index, with files removed,
+/// edited and added and not committed, said nothing of it, and the next `nv commit` left the
+/// removals out. Nothing is recorded until `nv adopt` again finishes it, and then one commit holds
+/// all four, as unkilled.
+#[test]
+fn an_adoption_cut_short_is_finished_before_anything_is_committed() {
+  for point in ["move-head-index-saved", "none"] {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("colocated-adopt-cut-{point}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    ok(
+      &dir,
+      "git init -q -b main . && for p in a b e; do echo $p > $p; done && mkdir d && echo x > d/x && echo y > d/y && git add -A && git commit -q -m c1 && rm d/y e && echo a3 > a && echo new > n",
+    );
+    let _ = sh(&dir, &format!("NV_DIE_AT={point} $NV adopt ."));
+    let said = sh(&dir, "$NV commit . z");
+    if point != "none" {
+      assert!(!said.status.success(), "{}", text(&said));
+      assert!(text(&said).contains("`nv adopt` was cut short"), "{}", text(&said));
+      assert!(text(&sh(&dir, "$NV status .")).contains("`nv adopt` was cut short"));
+      ok(&dir, "$NV adopt . >/dev/null && $NV commit . z >/dev/null");
+    }
+    assert_eq!(ok(&dir, "git show --name-status --format= HEAD | sort | tr '\\t\\n' '  '").trim(), "A n D d/y D e M a", "{point}");
+    assert_eq!(ok(&dir, "git status --porcelain"), "");
+    assert!(!dir.join(".git").join("nv-adopting").exists());
+  }
+}
+
+/// Eighty-fourth round: an undo killed after it had begun to remove `.nv` left a `.nv` no command
+/// could use, or one Git no longer left out. `.nv` goes into Git's directory first, whole, and
+/// what is left there is finished by the next undo or adopt.
+#[test]
+fn an_undo_killed_part_way_is_finished_by_the_next() {
+  let dir = adopted("undo-killed");
+  ok(&dir, "echo two >> a.txt && $NV snapshot . >/dev/null");
+  let _ = sh(&dir, "NV_DIE_AT=undo-moved $NV adopt . --undo");
+  assert!(!dir.join(".nv").exists(), "the move into Git's directory is the first change");
+  assert_eq!(ok(&dir, "git status --porcelain --untracked-files=all"), "M a.txt");
+  ok(&dir, "$NV adopt . --undo");
+  assert!(!dir.join(".git").join("nv-undoing").exists());
+  assert!(!ok(&dir, "cat .git/info/exclude").lines().any(|l| l.trim() == ".nv/"));
+  // Killed again, an adopt finishes the undo first and starts afresh.
+  ok(&dir, "$NV adopt . >/dev/null");
+  let _ = sh(&dir, "NV_DIE_AT=undo-moved $NV adopt . --undo");
+  ok(&dir, "$NV adopt . >/dev/null && $NV status . >/dev/null");
+  assert!(!dir.join(".git").join("nv-undoing").exists());
+  assert_eq!(ok(&dir, "git status --porcelain --untracked-files=all"), "M a.txt");
+}
+
+/// Eighty-fourth round: the commit where Git and nv last agreed, taken back by Git and pruned, with
+/// a commit of Git's made on top before nv looked: every command of nv's failed on "bad object".
+#[test]
+fn a_pruned_agreed_commit_does_not_stop_nv() {
+  let dir = adopted("pruned-agreed");
+  ok(&dir, "echo two >> a.txt && $NV commit . two >/dev/null");
+  ok(&dir, "git reset -q --hard HEAD~1 && git reflog expire --expire-unreachable=now --all && git gc -q --prune=now");
+  ok(&dir, "echo three >> d/x.txt && git commit -qam three && echo four >> d/x.txt");
+  ok(&dir, "$NV snapshot . >/dev/null && $NV mark . m >/dev/null && $NV check . >/dev/null");
+  ok(&dir, "$NV commit . four >/dev/null");
+  assert_eq!(ok(&dir, "git log --format=%s"), "four\nthree\nbase");
+}
+
+/// Eighty-fifth round: a workspace made on the adopted directory's store (`nv checkout .nv/store
+/// <state> <dir>`, as the undo's own refusal advises) stood on a store the undo took away, with
+/// what it had recorded and committed. The undo names it and is refused, `--drop` or not; once
+/// that workspace is gone, nv goes.
+#[test]
+fn taking_nv_out_keeps_a_store_another_workspace_stands_on() {
+  let dir = adopted("undo-shared-store");
+  let two = dir.with_file_name("colocated-undo-shared-store-two");
+  let _ = std::fs::remove_dir_all(&two);
+  let head = ok(&dir, "awk '/^head/{print $2}' .nv/workspace");
+  ok(&dir, &format!("$NV checkout .nv/store {head} {} >/dev/null", two.display()));
+  ok(&two, "echo two >> a.txt && $NV commit . two >/dev/null && echo three >> a.txt && $NV snapshot . >/dev/null");
+  let named = two.canonicalize().unwrap().display().to_string();
+  for undo in ["--undo", "--undo --drop"] {
+    let out = sh(&dir, &format!("$NV adopt . {undo}"));
+    assert!(!out.status.success() && text(&out).contains(&named), "{undo}: {}", text(&out));
+    assert!(dir.join(".nv").join("store").is_dir(), "{undo}");
+  }
+  ok(&two, "$NV log . >/dev/null && $NV status . >/dev/null && $NV commit . three >/dev/null");
+  // One inside the tree stands on it too.
+  let st = ok(&dir, "awk '/^head/{print $2}' .nv/workspace");
+  ok(&dir, &format!("$NV checkout .nv/store {st} rescued >/dev/null"));
+  let out = sh(&dir, "$NV adopt . --undo");
+  assert!(!out.status.success() && text(&out).contains("rescued"), "{}", text(&out));
+  std::fs::remove_dir_all(&two).unwrap();
+  std::fs::remove_dir_all(dir.join("rescued")).unwrap();
+  // What two committed is still only in the store: nv cannot tell a workspace removed from one
+  // moved, and says so; `--drop` is the writer's word that it was removed.
+  let out = sh(&dir, "$NV adopt . --undo");
+  assert!(!out.status.success() && text(&out).contains("a.txt"), "{}", text(&out));
+  ok(&dir, "$NV adopt . --undo --drop");
+  assert!(!dir.join(".nv").exists());
+  // An option said twice is a command given wrongly.
+  let again = adopted("undo-twice");
+  assert!(!sh(&again, "$NV adopt . --undo --drop --drop").status.success());
+  assert!(again.join(".nv").exists());
+}
+
+/// Eighty-sixth round: the store's list has the workspaces `nv checkout` made on it, at the paths
+/// they were made at. A fork of one, one moved or one copied stood on the store all the same, and
+/// the undo took what it had committed with the store. A fork is on the list now; and what any
+/// state in the store holds that Git does not is asked about, whoever made it.
+#[test]
+fn taking_nv_out_finds_what_a_forked_moved_or_copied_workspace_made() {
+  for how in ["fork", "moved", "copy"] {
+    let dir = adopted(&format!("undo-standing-{how}"));
+    let two = dir.with_file_name(format!("colocated-undo-standing-{how}-two"));
+    let three = dir.with_file_name(format!("colocated-undo-standing-{how}-three"));
+    let _ = std::fs::remove_dir_all(&two);
+    let _ = std::fs::remove_dir_all(&three);
+    let head = ok(&dir, "awk '/^head/{print $2}' .nv/workspace");
+    ok(&dir, &format!("$NV checkout .nv/store {head} {} >/dev/null", two.display()));
+    match how {
+      "fork" => {
+        ok(&dir, &format!("$NV fork {} {} >/dev/null", two.display(), three.display()));
+        // The fork is on the list: named, `--drop` or not.
+        ok(&three, "echo MADE >> a.txt && $NV commit . made >/dev/null");
+        let named = three.canonicalize().unwrap().display().to_string();
+        let out = sh(&dir, "$NV adopt . --undo --drop");
+        assert!(!out.status.success() && text(&out).contains(&named), "{how}: {}", text(&out));
+        std::fs::remove_dir_all(two.join(".nv")).unwrap();
+        // Moved where the list cannot follow it.
+        std::fs::rename(&three, two.with_extension("moved")).unwrap();
+      }
+      "moved" => {
+        ok(&two, "echo MADE >> a.txt && $NV commit . made >/dev/null");
+        std::fs::rename(&two, &three).unwrap();
+      }
+      _ => {
+        ok(&dir, &format!("cp -a {} {}", two.display(), three.display()));
+        std::fs::remove_dir_all(two.join(".nv")).unwrap();
+        ok(&three, "echo MADE >> a.txt && $NV commit . made >/dev/null");
+      }
+    }
+    let out = sh(&dir, "$NV adopt . --undo");
+    assert!(!out.status.success() && text(&out).contains("a.txt"), "{how}: {}", text(&out));
+    assert!(dir.join(".nv").join("store").is_dir(), "{how}");
+    let _ = std::fs::remove_dir_all(&two);
+    let _ = std::fs::remove_dir_all(&three);
+    let _ = std::fs::remove_dir_all(two.with_extension("moved"));
+  }
+}
+
+/// Eighty-seventh round: a workspace on the store that committed with `nv git commit` gave its
+/// commit a Git id in the store's map, though no Git repository has it; moved or copied, the undo
+/// took that commit with the store. A mapped commit Git does not have is asked about too.
+#[test]
+fn taking_nv_out_finds_what_a_moved_workspace_committed_through_nv_git() {
+  for how in ["moved", "copy"] {
+    let dir = adopted(&format!("undo-nvgit-{how}"));
+    let two = dir.with_file_name(format!("colocated-undo-nvgit-{how}-two"));
+    let three = dir.with_file_name(format!("colocated-undo-nvgit-{how}-three"));
+    let _ = std::fs::remove_dir_all(&two);
+    let _ = std::fs::remove_dir_all(&three);
+    let head = ok(&dir, "awk '/^head/{print $2}' .nv/workspace");
+    ok(&dir, &format!("$NV checkout .nv/store {head} {} >/dev/null", two.display()));
+    ok(&two, "echo MADE >> a.txt && $NV git add a.txt && $NV git commit -q -m made && echo LATER >> a.txt");
+    match how {
+      "moved" => std::fs::rename(&two, &three).unwrap(),
+      _ => {
+        ok(&dir, &format!("cp -a {} {}", two.display(), three.display()));
+        std::fs::remove_dir_all(two.join(".nv")).unwrap();
+      }
+    }
+    let out = sh(&dir, "$NV adopt . --undo");
+    assert!(!out.status.success() && text(&out).contains("a.txt"), "{how}: {}", text(&out));
+    assert!(dir.join(".nv").join("store").is_dir(), "{how}");
+    let _ = std::fs::remove_dir_all(&two);
+    let _ = std::fs::remove_dir_all(&three);
+  }
+}
+
+/// Eighty-seventh round: an adoption cut short, then the watcher run on it: what the watcher keeps
+/// in `.nv` (`watch.lock`, `watch.root`, `watch.log`) was taken for files of the writer's own, and
+/// the adoption could not be finished. And a refused adoption of a `.nv` of the writer's own with a
+/// file `workspace` in it wrote `.nv/lock` there.
+#[test]
+fn an_adoption_cut_short_is_finished_after_the_watcher_ran() {
+  let dir = adopted("adopt-cut-watcher");
+  ok(&dir, "$NV watch . --start >/dev/null 2>&1; echo E1 >> a.txt; sleep 1; $NV watch . --stop >/dev/null 2>&1; rm .nv/git-synced");
+  let out = sh(&dir, "$NV adopt .");
+  assert!(out.status.success(), "{}", text(&out));
+  let mine = Path::new(env!("CARGO_TARGET_TMPDIR")).join("colocated-dotnv-workspace-file");
+  let _ = std::fs::remove_dir_all(&mine);
+  std::fs::create_dir_all(&mine).unwrap();
+  ok(&mine, "git init -q -b main . && echo n > n && git add n && git commit -qm init");
+  ok(&mine, "mkdir .nv && echo notes > .nv/workspace && echo MINE > .nv/notes.txt && echo .nv/ >> .git/info/exclude");
+  for run in ["$NV adopt .", "$NV adopt . --undo", "$NV status ."] {
+    assert!(!sh(&mine, run).status.success(), "{run}");
+    assert_eq!(ok(&mine, "ls -A .nv | tr '\\n' ' '"), "notes.txt workspace", "{run}");
+  }
+}
+
+/// Eighty-seventh round: the undo refused over versions Git has: a file with a clean filter (as
+/// git-lfs has one), whose recorded bytes Git keeps as the filter makes them, and an empty file.
+#[test]
+fn taking_nv_out_asks_git_as_git_keeps_files() {
+  let dir = adopted("undo-filtered");
+  ok(
+    &dir,
+    "printf '*.up filter=up\\n' > .gitattributes && git config filter.up.clean 'tr a-z A-Z' && git config filter.up.smudge 'tr A-Z a-z' && printf 'abc\\n' > t.up && git add -A && git commit -qm up",
+  );
+  ok(&dir, "printf 'abd\\n' > t.up && $NV snapshot . >/dev/null && git commit -qam e2 && printf 'abe\\n' > t.up");
+  ok(&dir, ": > e && $NV snapshot . >/dev/null && rm e");
+  let out = sh(&dir, "$NV adopt . --undo");
+  assert!(out.status.success(), "{}", text(&out));
+}
+
+/// Eighty-eighth round: the undo took a version for one Git has where Git has what a clean filter
+/// made of it, and the filter does not keep the bytes (a filter that scrubs a word, as is done to
+/// keep secrets out of commits): no checkout gives it back, and the undo took the only copy. Git
+/// has a version only where what Git gives back is its bytes. (Line endings Git converts are
+/// recorded by nv as Git keeps them: nothing of nv's goes there.)
+#[test]
+fn taking_nv_out_refuses_where_git_has_only_what_a_filter_made_of_a_version() {
+  for (n, (setup, v1, v2, v3)) in [(
+    "git config filter.scrub.clean 'sed s/SECRET/xxxxxx/' && git config filter.scrub.smudge cat && echo 'f filter=scrub' > .gitattributes",
+    "k=SECRET1\\n",
+    "k=SECRET2\\n",
+    "k=SECRET3\\n",
+  )]
+  .iter()
+  .enumerate()
+  {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("colocated-undo-lossy-{n}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    ok(
+      &dir,
+      &format!("git init -q -b main . && {setup} && printf '{v1}' > f && git add -A && git commit -qm init && $NV adopt . >/dev/null"),
+    );
+    ok(&dir, &format!("printf '{v2}' > f && $NV snapshot . >/dev/null && git commit -qam v2 && printf '{v3}' > f"));
+    let out = sh(&dir, "$NV adopt . --undo");
+    assert!(!out.status.success(), "{setup}: the undo took the only copy of v2: {}", text(&out));
+    assert!(text(&out).contains("Nothing was touched") || text(&out).contains("f"), "{setup}: {}", text(&out));
+    assert!(dir.join(".nv").exists(), "{setup}");
+  }
+}
+
+/// Eighty-sixth round: adopt took a `.nv` of the writer's own that had a directory `store` in
+/// it, and a directory that was an nv workspace of its own (an `nv clone` with Git put beside it)
+/// for an adoption cut short; and an undo refused for what only nv holds wrote to the store it
+/// said it had not touched.
+#[test]
+fn adopt_takes_only_what_an_adoption_of_its_own_left() {
+  let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("colocated-dotnv-store");
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  ok(&dir, "git init -q -b main . && echo n > n && git add n && git commit -qm init");
+  ok(&dir, "mkdir -p .nv/store && echo MINE > .nv/notes.txt && echo db > .nv/store/mine.db");
+  let out = sh(&dir, "$NV adopt .");
+  assert!(!out.status.success() && text(&out).contains("Nothing was touched"), "{}", text(&out));
+  assert_eq!(ok(&dir, "cat .nv/notes.txt"), "MINE");
+  // A workspace of nv's own, never adopted, with Git put beside it.
+  let ws = Path::new(env!("CARGO_TARGET_TMPDIR")).join("colocated-own-ws");
+  let _ = std::fs::remove_dir_all(&ws);
+  std::fs::create_dir_all(&ws).unwrap();
+  ok(&ws, "$NV git init -q -b main . && echo a > a && $NV git add -A && $NV git commit -q -m NVONLY");
+  ok(&ws, "echo .nv/ > .gitignore && git init -q -b main . && git add -A && git commit -qm g");
+  let out = sh(&ws, "$NV adopt .");
+  assert!(!out.status.success() && text(&out).contains("Nothing was touched"), "{}", text(&out));
+  assert!(!ok(&ws, "cat .git/info/exclude 2>/dev/null || true").lines().any(|l| l.trim() == ".nv/"));
+  // A refused undo leaves the store byte for byte.
+  let held = adopted("undo-refused-looks");
+  ok(&held, "echo ONLY >> a.txt && $NV snapshot . >/dev/null && git checkout -q -- a.txt");
+  let before = ok(&held, "cat .nv/store/* | cksum");
+  assert!(!sh(&held, "$NV adopt . --undo").status.success());
+  assert_eq!(ok(&held, "cat .nv/store/* | cksum"), before);
+}
+
+/// Eighty-fifth round: a directory `.nv` of the writer's own, tracked by Git or not, was taken for
+/// nv's: nv wrote its store beside the writer's files, and the undo took the directory away whole.
+/// It is refused, before anything is written.
+#[test]
+fn a_directory_named_nv_that_was_there_first_is_not_taken_for_nvs() {
+  for how in ["tracked", "untracked", "staged"] {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("colocated-dotnv-{how}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    ok(&dir, "git init -q -b main . && echo n > n && mkdir .nv && echo FIRST > .nv/notes.txt");
+    match how {
+      "tracked" => ok(&dir, "git add -A && git commit -qm init && echo MINE > .nv/notes.txt"),
+      "untracked" => ok(&dir, "git add n && git commit -qm init && echo MINE > .nv/notes.txt"),
+      _ => ok(&dir, "git add n && git commit -qm init && git add -f .nv && rm -r .nv"),
+    };
+    let out = sh(&dir, "$NV adopt .");
+    assert!(!out.status.success() && text(&out).contains(".nv"), "{how}: {}", text(&out));
+    assert!(text(&out).contains("Nothing was touched"), "{how}: {}", text(&out));
+    if how != "staged" {
+      assert_eq!(ok(&dir, "ls -A .nv"), "notes.txt", "{how}");
+      assert_eq!(ok(&dir, "cat .nv/notes.txt"), "MINE", "{how}");
+    } else {
+      assert!(!dir.join(".nv").exists(), "{how}");
+    }
+    assert!(!ok(&dir, "cat .git/info/exclude 2>/dev/null || true").lines().any(|l| l.trim() == ".nv/"), "{how}");
+  }
+}
+
+/// Eighty-fifth round: nv taken out after a command of its own was cut short. A commit killed while
+/// it prepared left Git's index locked, which the next command of nv's takes away: the undo went
+/// ahead and left it, with nothing of nv's left to. A restore or a sync cut short while it wrote
+/// files left them half one state and half another, which the next command of nv's finishes or
+/// gives up: the undo went ahead and left them as Git's uncommitted edits. Git's lock is taken
+/// away first; a cut write is refused, `--drop` or not.
+#[test]
+fn taking_nv_out_after_a_command_was_cut_short_leaves_git_as_it_should_be() {
+  let dir = adopted("undo-after-cut-commit");
+  let _ = sh(&dir, "echo two >> a.txt && NV_DIE_AT=publishing-copied $NV commit . two");
+  assert!(dir.join(".git").join("index.lock").exists(), "the commit was cut with Git's index held");
+  ok(&dir, "$NV adopt . --undo");
+  assert!(!dir.join(".git").join("index.lock").exists());
+  ok(&dir, "git add a.txt");
+  let cut = adopted("undo-after-cut-restore");
+  ok(&cut, "echo two >> a.txt && $NV snapshot . >/dev/null && echo three >> a.txt && $NV snapshot . >/dev/null");
+  let _ = sh(&cut, "NV_DIE_AT=restore-written $NV restore . '~1'");
+  for undo in ["--undo", "--undo --drop"] {
+    let out = sh(&cut, &format!("$NV adopt . {undo}"));
+    assert!(!out.status.success() && text(&out).contains("cut short"), "{undo}: {}", text(&out));
+    assert!(cut.join(".nv").join("store").is_dir(), "{undo}");
+  }
+}
+
 #[test]
 fn git_there_is_git_itself() {
   let dir = adopted("git-itself");
@@ -560,6 +999,16 @@ fn publishing_leaves_what_the_user_staged_as_the_user_staged_it() {
   // Told to look again, Git commits it.
   ok(&dir, "git update-index --no-assume-unchanged d/x.txt && $NV commit . 'with it' >/dev/null");
   assert_eq!(ok(&dir, "git show --name-only --format= HEAD"), "a.txt\nd/x.txt");
+  // Nor its removal (fifty-seventh round: the rest was committed, and the removal left out unsaid),
+  // whichever way the commit looks.
+  for look in ["", "--tracked", "--recorded"] {
+    ok(&dir, "git update-index --assume-unchanged d/x.txt && rm d/x.txt && echo more >> a.txt && $NV record . -- d/x.txt a.txt");
+    let before = ok(&dir, "git rev-parse HEAD");
+    let out = sh(&dir, &format!("$NV commit . 'without a file taken for unchanged' {look}"));
+    assert!(!out.status.success() && text(&out).contains("d/x.txt") && text(&out).contains("assume-unchanged"), "{look}: {}", text(&out));
+    assert_eq!(ok(&dir, "git rev-parse HEAD"), before, "{look}");
+    ok(&dir, "git update-index --no-assume-unchanged d/x.txt && git checkout -q -- d/x.txt");
+  }
 }
 
 #[test]
@@ -725,6 +1174,22 @@ fn a_step_started_and_not_yet_running_is_waited_for() {
   assert_eq!(ok(&dir, "git log --format=%s -2"), "second\nfirst", "{said}");
   assert_eq!(ok(&dir, "git status --porcelain; $NV check ."), "in step", "{said}");
   assert_eq!(ok(&dir, "git show --format= --name-only HEAD; git show --format= --name-only HEAD~1"), "new.txt\na.txt", "{said}");
+}
+
+/// Sixty-sixth round: with the command killed and its step still making the commit, `nv check`
+/// said the commit was killed while it prepared and no commit was made; the step then made it.
+#[test]
+fn a_look_while_a_killed_commits_step_still_runs_says_so() {
+  let dir = adopted("step-still-running");
+  let said = ok(
+    &dir,
+    "echo first >> a.txt; NV_PAUSE_AT=publish-step-begun $NV commit . first >/dev/null 2>&1 & pid=$!; sleep 0.5; kill -9 $pid; wait $pid 2>/dev/null; $NV check . 2>&1; true",
+  );
+  assert!(!said.contains("no commit was made"), "{said}");
+  assert!(said.contains("still making"), "{said}");
+  ok(&dir, "$NV reconcile . >/dev/null");
+  assert_eq!(ok(&dir, "git log --format=%s -1"), "first");
+  assert_eq!(ok(&dir, "git status --porcelain; $NV check ."), "in step");
 }
 
 /// Found by the test above on macOS in CI, with what each publishing said kept: Git 2.56 expires
@@ -1512,7 +1977,9 @@ fn what_a_killed_commit_left_is_said_as_it_is() {
 
 /// Thirty-second round, the random tester run on the fixes: a restore cut short (a SIGTERM),
 /// then every snapshot, mark, commit and other restore refused until it was finished, while
-/// `nv check` said only "in step". It says what is cut short, and what finishes it.
+/// `nv check` said only "in step". It says what is cut short, and what finishes it; and not
+/// "in step" first, with exit 0, while nothing can be recorded (fifty-fifth round: read by its
+/// first line, or its exit code, it said all was well).
 #[test]
 fn check_says_what_was_cut_short() {
   let dir = adopted("check-cut-short");
@@ -1521,9 +1988,11 @@ fn check_says_what_was_cut_short() {
   let out = sh(&dir, &format!("NV_DIE_AT=restore-noted $NV restore . {state}"));
   assert!(common::killed(&out), "{:?} {}", out.status, text(&out));
   let checked = sh(&dir, "$NV check .");
-  assert_eq!(checked.status.code(), Some(0), "{}", text(&checked));
+  assert_eq!(checked.status.code(), Some(1), "{}", text(&checked));
   let said = text(&checked);
-  assert!(said.starts_with("in step\n") && said.contains("cut short") && said.contains("finishes it"), "{said}");
+  assert!(!said.contains("in step"), "{said}");
+  assert!(said.starts_with("Git and nv are at the same commit, but a command was cut short here:\n"), "{said}");
+  assert!(said.contains("cut short") && said.contains("finishes it"), "{said}");
   ok(&dir, &format!("$NV restore . {state} >/dev/null"));
   assert_eq!(ok(&dir, "$NV check ."), "in step");
 }
@@ -1975,6 +2444,35 @@ fn the_git_a_step_killed_before_it_noted_it_is_waited_for() {
   assert_eq!(ok(&dir, "git ls-tree --name-only HEAD"), "a.txt\nd");
 }
 
+/// Ninety-fourth round: the Git `nv commit` runs killed after it wrote HEAD's log and before it
+/// moved the branch (Git writes the log first): the log names a commit no ref does. It was taken
+/// for made, and Git's index brought up to it with HEAD where it was, so that the user's next
+/// `git commit` took in what nv had recorded and nobody had staged. Git killed there by itself
+/// leaves the index as the user had it.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_git_commit_killed_before_its_branch_moved_is_not_taken_for_made() {
+  let dir = adopted("killed-before-ref");
+  let wrap = dir.parent().unwrap().join("killgit-before-ref.sh");
+  let _ = std::fs::remove_file(&wrap);
+  // The commit is made, its branch put back where it was with Git's lock on it, as a Git killed
+  // between its log and its branch leaves them, and the Git killed.
+  std::fs::write(
+    &wrap,
+    "#!/bin/sh\ncase \"$*\" in *\" commit \"*) if [ -n \"${GIT_INDEX_FILE:-}\" ]; then \
+     [ \"$1\" = -C ] && cd \"$2\"; was=$(git rev-parse HEAD); git \"$@\" >/dev/null 2>&1; \
+     printf '%s\\n' \"$was\" > .git/refs/heads/main; : > .git/refs/heads/main.lock; kill -9 $$; fi ;; esac\nexec git \"$@\"\n",
+  )
+  .unwrap();
+  std::fs::set_permissions(&wrap, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+  ok(&dir, "echo a2 >> a.txt && git add a.txt && echo b > b.txt && $NV snapshot . >/dev/null");
+  let out = sh(&dir, &format!("NV_REAL_GIT={} $NV commit . nc", wrap.display()));
+  assert!(!out.status.success(), "the commit was not made, and was said to be: {}", text(&out));
+  ok(&dir, "rm -f .git/refs/heads/main.lock .git/HEAD.lock && ($NV status . >/dev/null 2>&1; $NV reconcile . >/dev/null 2>&1; true)");
+  assert_eq!(ok(&dir, "git log --format=%s -1"), "base");
+  assert_eq!(ok(&dir, "git diff --cached --name-only"), "a.txt", "what nv recorded is staged in Git's index");
+}
+
 /// A restore cut short, and Git moved before it was finished: finishing it would put the state's
 /// files over what Git committed meanwhile, and the next `nv commit` would publish the undoing of
 /// it (twenty-second round). It is given up, as a fresh restore to that state is refused, and the
@@ -2206,6 +2704,279 @@ fn a_restore_refuses_once_git_moved_while_it_looked() {
   assert_eq!(ok(&dir, "git branch --show-current"), "feature");
   assert_eq!(ok(&dir, "cat a.txt"), "feature");
   assert_eq!(ok(&dir, "git status --porcelain"), "");
+}
+
+/// Sixty-eighth round: the user committed a file with Git while `nv restore` wrote the files
+/// (after its last look at Git, before it put the state's files in place). The restore took Git's
+/// commit in and left its own file over it, and the next `nv commit` published a revert of the
+/// user's commit that nobody asked for. A file the restore wrote and Git's commit changed is put
+/// back as Git's commit has it, and that is said.
+#[test]
+fn a_git_commit_made_while_a_restore_writes_is_not_reverted() {
+  let dir = adopted("restore-window-git-commit");
+  ok(&dir, "$NV mark . k0 >/dev/null && echo agent > a.txt && echo mine > d/x.txt");
+  let out = sh(&dir, "NV_PAUSE_AT=restore-placing $NV restore . k0 2>&1 & nv=$!; sleep 1; git commit -qm user -- d/x.txt; wait $nv");
+  assert!(out.status.success(), "{}", text(&out));
+  assert!(text(&out).contains("d/x.txt"), "the restore does not say what it put back:\n{}", text(&out));
+  assert_eq!(ok(&dir, "git show HEAD:d/x.txt"), "mine");
+  assert_eq!(ok(&dir, "cat d/x.txt"), "mine", "the user's commit is undone on disk:\n{}", text(&out));
+  assert_eq!(ok(&dir, "cat a.txt"), "one\ntwo\nthree");
+  ok(&dir, "$NV commit . after >/dev/null 2>&1; true");
+  assert_eq!(ok(&dir, "git show HEAD:d/x.txt"), "mine", "the next commit reverted the user's:\n{}", ok(&dir, "git log --stat"));
+}
+
+/// Eighty-seventh round: Git stopped tracking a file and committed (`git rm --cached`) while
+/// `nv restore` wrote. Git leaves the file on disk; nv put it back "as Git's commit has it" and
+/// removed it. A file Git's commit and Git's index no longer have, which the two had where they
+/// last agreed, is Git's to have removed: nv leaves what is on disk. Where Git removed it before
+/// the restore wrote it (`git rm`), the restore does not write it back.
+#[test]
+fn a_file_git_stops_tracking_while_a_restore_writes_stays_on_disk() {
+  for (n, op) in ["git rm -q --cached a.txt", "git rm -q -r --cached .", "git rm -q -f a.txt"].iter().enumerate() {
+    let dir = adopted(&format!("restore-window-untrack-{n}"));
+    ok(&dir, "$NV mark . k0 >/dev/null && echo agent > a.txt && $NV snapshot . >/dev/null");
+    let out =
+      sh(&dir, &format!("NV_PAUSE_AT=restore-placing $NV restore . k0 2>&1 & nv=$!; sleep 1; {op} && git commit -qm untrack; wait $nv"));
+    if op.contains("--cached") {
+      assert!(dir.join("a.txt").exists(), "{op}: the file Git left is gone:\n{}", text(&out));
+    } else {
+      assert!(!dir.join("a.txt").exists(), "{op}: the file Git removed is back:\n{}", text(&out));
+      ok(&dir, "$NV commit . after >/dev/null 2>&1; true");
+      assert!(!sh(&dir, "git cat-file -e HEAD:a.txt").status.success(), "{op}: the next commit took Git's removal back");
+    }
+  }
+}
+
+/// Eighty-eighth round: a file Git never tracked, recorded by nv, was left unwritten by a restore
+/// in whose window Git's index changed for something else (`git add` of another file, or only
+/// `git status` refreshing it), and the restore said Git had stopped tracking it. A file Git did
+/// not have when the restore began is no file Git stopped tracking.
+#[test]
+fn a_restore_writes_a_file_git_never_tracked_while_gits_index_changes() {
+  for (n, op) in ["git add other", "git status --short >/dev/null"].iter().enumerate() {
+    let dir = adopted(&format!("restore-window-never-tracked-{n}"));
+    ok(&dir, "echo o > other && echo u1 > u && $NV mark . k0 >/dev/null && echo u2 > u && echo a2 > a.txt && $NV snapshot . >/dev/null");
+    let out = sh(&dir, &format!("NV_PAUSE_AT=restore-placing $NV restore . k0 2>&1 & nv=$!; sleep 1; {op}; wait $nv"));
+    assert!(out.status.success(), "{op}: {}", text(&out));
+    assert_eq!(ok(&dir, "cat u"), "u1", "{op}: {}", text(&out));
+    assert!(!text(&out).contains("stopped tracking"), "{op}: {}", text(&out));
+  }
+}
+
+/// Seventy-first round: the same, where what Git started in the restore's window brings a change
+/// in and stops without moving HEAD (`merge --no-commit`, `merge --squash`). The restore noted what
+/// it wrote, and the look that found Git and nv in step took the note away: once the user concluded
+/// Git's merge, the next `nv commit` published the restore's file over it, a revert of the branch's
+/// change. The note stays while Git is in the middle of something.
+#[test]
+fn a_git_merge_stopped_while_a_restore_writes_is_not_reverted() {
+  for (n, op) in ["git merge -q --no-ff --no-commit side", "git merge -q --squash side"].iter().enumerate() {
+    let dir = adopted(&format!("restore-window-git-merge-{n}"));
+    ok(
+      &dir,
+      "git switch -qc side && echo side > d/x.txt && git commit -qam side && git switch -q main && echo m > m.txt && git add m.txt && git commit -qm main-m",
+    );
+    ok(
+      &dir,
+      "$NV status . >/dev/null 2>&1; $NV commit . >/dev/null 2>&1; echo kept > d/x.txt && $NV mark . k0 >/dev/null && git checkout -q -- d/x.txt",
+    );
+    let out = sh(&dir, &format!("NV_PAUSE_AT=restore-placing $NV restore . k0 2>&1 & nv=$!; sleep 1; {op} >/dev/null 2>&1; wait $nv"));
+    ok(&dir, "$NV status . >/dev/null 2>&1; git commit -q --no-edit -m merged");
+    assert_eq!(ok(&dir, "git show HEAD:d/x.txt"), "side", "{op}: {}", text(&out));
+    ok(&dir, "$NV commit . after >/dev/null 2>&1; true");
+    assert_eq!(
+      ok(&dir, "git show HEAD:d/x.txt"),
+      "side",
+      "{op}: the next commit reverted the branch's change:\n{}\n{}",
+      text(&out),
+      ok(&dir, "git log --stat -3")
+    );
+  }
+}
+
+/// Seventy-sixth round: what a writer saved over a file in the moment nv put it back as Git's
+/// commit has it was kept as a state, and the state was named nowhere: the save was off the disk,
+/// out of the commit, and nothing said where it was.
+#[test]
+fn a_save_made_as_a_file_is_put_back_as_gits_commit_has_it_is_kept_and_named() {
+  let dir = adopted("restore-window-put-back-save");
+  ok(
+    &dir,
+    "git switch -qc side && echo side > d/x.txt && git commit -qam side && git switch -q main && echo m > m.txt && git add m.txt && git commit -qm main-m",
+  );
+  ok(
+    &dir,
+    "$NV status . >/dev/null 2>&1; $NV commit . >/dev/null 2>&1; echo kept > d/x.txt && $NV mark . k0 >/dev/null && git checkout -q -- d/x.txt",
+  );
+  sh(
+    &dir,
+    "NV_PAUSE_AT=restore-placing $NV restore . k0 2>&1 & nv=$!; sleep 1; git merge -q --no-ff --no-commit side >/dev/null 2>&1; wait $nv",
+  );
+  ok(&dir, "$NV status . >/dev/null 2>&1; git commit -q --no-edit -m merged");
+  let out =
+    sh(&dir, "NV_PAUSE_AT=place-put $NV commit . after 2>&1 & nv=$!; sleep 1; echo SAVED > d/.x.tmp && mv -f d/.x.tmp d/x.txt; wait $nv");
+  let said = text(&out);
+  if ok(&dir, "cat d/x.txt") == "SAVED" {
+    return;
+  }
+  let state = said
+    .split(|c: char| !c.is_ascii_hexdigit())
+    .find(|word| word.len() == 64)
+    .unwrap_or_else(|| panic!("the save is off the disk and no state is named:\n{said}"));
+  assert_eq!(
+    ok(
+      &dir,
+      &format!("rm -rf ../put-back-save && $NV checkout .nv/store {state} ../put-back-save >/dev/null && cat ../put-back-save/d/x.txt")
+    ),
+    "SAVED",
+    "{said}"
+  );
+}
+
+/// Seventy-second round: kept while Git's merge stays stopped, the note named the files the
+/// restore wrote, and what a writer wrote over one of them since was put back as Git's commit has
+/// it once the merge was concluded: the writer's edit, recorded or not, was off the disk and not
+/// published. Only a file still as the restore wrote it is put back.
+#[test]
+fn a_later_edit_of_a_file_a_restore_wrote_in_a_merge_window_stays() {
+  for (n, how) in ["$NV snapshot . >/dev/null", "true"].iter().enumerate() {
+    let dir = adopted(&format!("restore-window-merge-later-{n}"));
+    ok(
+      &dir,
+      "git switch -qc side && echo side > d/x.txt && git commit -qam side && git switch -q main && echo m > m.txt && git add m.txt && git commit -qm main-m",
+    );
+    ok(
+      &dir,
+      "$NV status . >/dev/null 2>&1; $NV commit . >/dev/null 2>&1; echo kept > d/x.txt && $NV mark . k0 >/dev/null && git checkout -q -- d/x.txt",
+    );
+    let out = sh(
+      &dir,
+      "NV_PAUSE_AT=restore-placing $NV restore . k0 2>&1 & nv=$!; sleep 1; git merge -q --no-ff --no-commit side >/dev/null 2>&1; wait $nv",
+    );
+    ok(&dir, &format!("sleep 1; echo later > d/x.txt && {how} && git commit -q --no-edit -m merged"));
+    let said = ok(&dir, "$NV commit . after 2>&1; true");
+    assert_eq!(ok(&dir, "cat d/x.txt"), "later", "{how}: the writer's edit is gone from the disk:\n{}\n{said}", text(&out));
+    assert_eq!(ok(&dir, "git show HEAD:d/x.txt"), "later", "{how}: {said}");
+  }
+}
+
+/// Seventy-second round: in a restore's window Git ran a series of two (`git cherry-pick A B`,
+/// `git am -3` of two patches) whose first step moved HEAD and whose second stopped on another
+/// file, with the restore's file staged clean. The restore's end took the first step in and let
+/// the note of what it wrote go: concluded, Git's commit had the series' version and the disk the
+/// restore's, and the next `nv commit` published the restore's over it.
+#[test]
+fn a_series_of_git_s_stopped_in_a_restore_s_window_keeps_its_change_once_concluded() {
+  for (n, (run, go_on)) in
+    [("git cherry-pick side~1 side", "GIT_EDITOR=true git cherry-pick --continue"), ("git am -3 ../two-$N.patch", "git am --continue")]
+      .iter()
+      .enumerate()
+  {
+    let dir = adopted(&format!("restore-window-series-{n}"));
+    let (run, go_on) = (run.replace("$N", &n.to_string()), go_on.to_string());
+    ok(
+      &dir,
+      &format!(
+        "git switch -qc side && echo nS > n.txt && git add n.txt && git commit -qm side-n && echo side > a.txt && echo xS > d/x.txt && git commit -qam side-ax && git format-patch -q -2 --stdout side > ../two-{n}.patch && git switch -q main && echo xM > d/x.txt && git commit -qam main-x"
+      ),
+    );
+    ok(
+      &dir,
+      "$NV status . >/dev/null 2>&1; $NV commit . >/dev/null 2>&1; echo kept > a.txt && $NV mark . k0 >/dev/null && git checkout -q -- a.txt",
+    );
+    let out = sh(
+      &dir,
+      &format!(
+        "sleep 1; git update-index -q --refresh; NV_PAUSE_AT=restore-placing $NV restore . k0 2>&1 & nv=$!; sleep 1; {run} >/dev/null 2>&1; wait $nv"
+      ),
+    );
+    ok(&dir, &format!("echo xR > d/x.txt && git add d/x.txt && {go_on} >/dev/null 2>&1"));
+    assert_eq!(ok(&dir, "git show HEAD:a.txt"), "side", "{run}: Git's series did not conclude:\n{}", text(&out));
+    let said = ok(&dir, "$NV commit . after 2>&1; true");
+    assert_eq!(
+      ok(&dir, "git show HEAD:a.txt"),
+      "side",
+      "{run}: the restore's file was published over the series' change:\n{}\n{said}",
+      text(&out)
+    );
+    assert_eq!(ok(&dir, "git show HEAD:n.txt"), "nS", "{run}");
+  }
+}
+
+/// Seventy-second round: a restore killed in the window of a cherry-pick or a merge of Git's, after
+/// it wrote a file over the one Git's move had written and before it noted what it wrote. Given
+/// up once Git had moved, its file stayed over Git's, and the next `nv commit` published a revert
+/// of the change Git brought in, which neither order of the two gives.
+#[test]
+fn a_restore_killed_in_a_window_of_git_s_does_not_revert_what_git_brought_in() {
+  for (n, (run, conclude)) in
+    [("git cherry-pick side", "true"), ("git merge -q --no-ff --no-commit side", "git commit -q --no-edit")].iter().enumerate()
+  {
+    let dir = adopted(&format!("restore-killed-window-{n}"));
+    ok(
+      &dir,
+      "git switch -qc side && echo side > a.txt && echo side > d/x.txt && git commit -qam side && git switch -q main && echo m > m.txt && git add m.txt && git commit -qm main-m",
+    );
+    ok(
+      &dir,
+      "$NV status . >/dev/null 2>&1; $NV commit . >/dev/null 2>&1; echo kept > a.txt && echo kept > d/x.txt && $NV mark . k0 >/dev/null && git checkout -q -- a.txt d/x.txt",
+    );
+    let out = sh(
+      &dir,
+      &format!(
+        "sleep 1; git update-index -q --refresh; NV_PAUSE_AT=restore-placing NV_DIE_AT=restore-swapped $NV restore . k0 2>&1 & nv=$!; sleep 1; {run} >/dev/null 2>&1; wait $nv; true"
+      ),
+    );
+    ok(&dir, conclude);
+    let said = ok(&dir, "$NV commit . after 2>&1; true");
+    assert_eq!(
+      ok(&dir, "git show HEAD:a.txt; git show HEAD:d/x.txt"),
+      "side\nside",
+      "{run}: what Git brought in was reverted:\n{}\n{said}\n{}",
+      text(&out),
+      ok(&dir, "git log --stat -3")
+    );
+    assert_eq!(ok(&dir, "cat a.txt d/x.txt"), "side\nside", "{run}: {said}");
+  }
+}
+
+/// Sixty-ninth round: the user uncommitted Git's last commit (`git reset [--soft] HEAD~1`, which
+/// leaves the files alone) while `nv restore` wrote a state of that commit. The restore put its file
+/// back "as Git's commit has it", which was the commit reset to: neither the restore nor the user had
+/// written it, and the change the user meant to keep was gone from the files. A move back takes
+/// nothing to put back.
+#[test]
+fn a_git_reset_back_made_while_a_restore_writes_keeps_what_the_restore_wrote() {
+  for mode in ["--mixed", "--soft"] {
+    let dir = adopted(&format!("restore-window-reset-back{mode}"));
+    ok(&dir, "echo n2 > a.txt && $NV commit . c2 >/dev/null 2>&1 && git show HEAD:a.txt");
+    ok(&dir, "$NV mark . k0 >/dev/null && echo edited > a.txt && sleep 1 && git update-index -q --refresh; true");
+    let out =
+      sh(&dir, &format!("NV_PAUSE_AT=restore-placing $NV restore . k0 2>&1 & nv=$!; sleep 1; git reset -q {mode} HEAD~1; wait $nv"));
+    assert!(out.status.success(), "{mode}: {}", text(&out));
+    assert_eq!(ok(&dir, "cat a.txt"), "n2", "{mode}: the change kept by the reset is gone from the files:\n{}", text(&out));
+    ok(&dir, "git add -A && git commit -qm redo");
+    assert_eq!(ok(&dir, "git show HEAD:a.txt"), "n2", "{mode}");
+  }
+}
+
+/// Sixty-eighth round, the same with `git commit -a` on a file system that keeps whole seconds:
+/// a file the restore wrote in the tick its index was saved in had times in doubt, was taken for
+/// one changed since, and was left as the restore wrote it over Git's commit. Its times changed
+/// and its bytes not (here a `touch`), it is still what the restore wrote, and is put back.
+#[test]
+fn a_git_commit_of_every_file_made_while_a_restore_writes_is_not_reverted() {
+  let dir = adopted("restore-window-git-commit-all");
+  ok(&dir, "$NV mark . k0 >/dev/null && echo agent > a.txt && echo mine > d/x.txt");
+  let out = sh(
+    &dir,
+    "NV_PAUSE_AT=restore-placing $NV restore . k0 2>&1 & nv=$!; sleep 1; git commit -qam user-all; sleep 2; touch -m -d @1700000000 a.txt; wait $nv",
+  );
+  assert!(out.status.success(), "{}", text(&out));
+  assert_eq!(ok(&dir, "git show HEAD:a.txt; git show HEAD:d/x.txt"), "agent\nmine");
+  assert_eq!(ok(&dir, "cat a.txt d/x.txt"), "agent\nmine", "the user's commit is undone on disk:\n{}", text(&out));
+  ok(&dir, "$NV commit . after >/dev/null 2>&1; true");
+  assert_eq!(ok(&dir, "git show HEAD:a.txt; git show HEAD:d/x.txt"), "agent\nmine", "{}", ok(&dir, "git log --stat"));
 }
 
 /// Twenty-third round: a file whose name reads as pathspec magic (`:!notes`) stopped every
@@ -3700,4 +4471,662 @@ fn what_a_hook_staged_in_a_commit_of_some_paths_is_in_gits_index() {
   assert_eq!(ok(&dir, "git status --porcelain"), "", "the index is the commit, and so are the files");
   // So a commit with no hook after it has nothing of the formatting to take back.
   assert!(!sh(&dir, "git commit -q --no-verify -m later").status.success(), "nothing to commit");
+}
+
+/// Forty-eighth round: an agent's restore, while a merge the developer ran had stopped on a
+/// conflict, wrote the files the merge had brought back to what they were before it. Once the
+/// developer concluded the merge, nv's next commit undid the other branch's work, and nothing said
+/// so. While Git is in the middle of something, nothing is restored.
+#[test]
+fn a_restore_waits_for_a_merge_git_stopped_in() {
+  let dir = adopted("restore-in-merge");
+  ok(
+    &dir,
+    "git checkout -qb other && printf 'one\\nOTHER\\nthree\\n' > a.txt && echo added > new.txt && git add -A && git commit -qm other \
+     && git checkout -q main && printf 'one\\nMAIN\\nthree\\n' > a.txt && git commit -qam main \
+     && echo agent > ag.txt && $NV mark . before >/dev/null && (git merge other >/dev/null 2>&1; true)",
+  );
+  let out = sh(&dir, "$NV restore . before");
+  assert!(!out.status.success(), "{}", text(&out));
+  assert!(text(&out).contains("a merge"), "{}", text(&out));
+  assert_eq!(ok(&dir, "cat new.txt"), "added");
+  // Concluded with Git, the merge is the developer's, and nv's commit holds the agent's file only.
+  ok(
+    &dir,
+    "printf 'one\\nRESOLVED\\nthree\\n' > a.txt && git add a.txt && git commit -q --no-edit && $NV commit . 'agent work' >/dev/null",
+  );
+  assert_eq!(ok(&dir, "git show --name-only --format= HEAD"), "ag.txt");
+}
+
+#[test]
+// Forty-ninth round: Git brings work in without a MERGE_HEAD as well: a squash merge (stopped or
+// not), a `cherry-pick -n` or a `stash pop` that left a conflict. Written back to a state, that
+// work was undone by the next `nv commit`, unsaid.
+fn a_restore_waits_for_work_git_brought_in_without_a_merge() {
+  for (name, bring) in [
+    ("squash-stopped", "(git merge --squash other >/dev/null 2>&1; true)"),
+    ("squash-clean", "git merge --squash clean >/dev/null 2>&1"),
+    ("pick-n", "(git cherry-pick -n other >/dev/null 2>&1; true)"),
+    (
+      "stash-pop",
+      "printf 'one\\nSTASHED\\nthree\\n' > a.txt && git stash -q && git checkout -q other && (git stash pop >/dev/null 2>&1; true)",
+    ),
+  ] {
+    let dir = adopted(&format!("restore-brought-{name}"));
+    ok(
+      &dir,
+      "git checkout -qb other && printf 'one\\nOTHER\\nthree\\n' > a.txt && echo added > new.txt && git add -A && git commit -qm other \
+       && git checkout -q main && git checkout -qb clean && echo clean > clean.txt && git add clean.txt && git commit -qm clean \
+       && git checkout -q main && printf 'one\\nMAIN\\nthree\\n' > a.txt && git commit -qam main",
+    );
+    ok(&dir, &format!("echo agent > ag.txt && $NV mark . before >/dev/null && {bring}"));
+    let before = ok(&dir, "git status --porcelain | sort");
+    let out = sh(&dir, "$NV restore . before");
+    assert!(!out.status.success(), "{name}: {}", text(&out));
+    assert!(text(&out).contains("Git"), "{name}: {}", text(&out));
+    // Seventy-sixth round: none of these has an abort, and the way out named is one Git has.
+    assert!(!text(&out).contains("abort") && text(&out).contains("git reset"), "{name}: {}", text(&out));
+    assert_eq!(ok(&dir, "git status --porcelain | sort"), before, "{name}");
+  }
+}
+
+/// Forty-ninth round: a file the developer stopped tracking with Git (`git rm --cached` and a
+/// commit, or `git reset HEAD~1` of the commit that added it) stays on disk, untracked, as Git has
+/// it. `nv commit --recorded` and `--tracked` published it again with the agent's own edit.
+#[test]
+fn a_file_git_stopped_tracking_stays_out_of_every_look_and_every_commit() {
+  // Fiftieth round: a plain `nv commit` (a look at every file) took it for a new file and
+  // published it; so did `--recorded` where nv had recorded an edit of it before Git let go of it,
+  // also after `nv commit` had said to `git commit` the removal and the developer had.
+  for (case, before, untrack, look) in [
+    ("rm-everywhere", "", "git rm -q --cached f2.txt && git commit -qm 'stop tracking f2'", ""),
+    ("reset-everywhere", "", "git reset -q HEAD~1", ""),
+    (
+      "edited-recorded",
+      "echo edited > f2.txt && $NV record . f2.txt && $NV snapshot . --recorded >/dev/null",
+      "git rm -q --cached f2.txt && git commit -qm 'stop tracking f2'",
+      "--recorded",
+    ),
+    (
+      "edited-tracked",
+      "echo edited > f2.txt && $NV record . f2.txt && $NV snapshot . --recorded >/dev/null",
+      "git rm -q --cached f2.txt && git commit -qm 'stop tracking f2'",
+      "--tracked",
+    ),
+    (
+      "edited-everywhere",
+      "echo edited > f2.txt && $NV snapshot . >/dev/null",
+      "git rm -q --cached f2.txt && git commit -qm 'stop tracking f2'",
+      "",
+    ),
+    // Fifty-first round: written before nv looked at Git again, or removed in nv and put back by
+    // Git before Git let go of it, it was published again by every kind of commit.
+    (
+      "written-before-look-everywhere",
+      "",
+      "git rm -q --cached f2.txt && git commit -qm 'stop tracking f2' && echo written > f2.txt && $NV record . f2.txt",
+      "",
+    ),
+    (
+      "written-before-look-recorded",
+      "",
+      "git rm -q --cached f2.txt && git commit -qm 'stop tracking f2' && echo written > f2.txt && $NV record . f2.txt",
+      "--recorded",
+    ),
+    ("reset-written-tracked", "", "git reset -q HEAD~1 && echo written > f2.txt && $NV record . f2.txt", "--tracked"),
+    (
+      "removal-recorded",
+      "rm f2.txt && $NV snapshot . >/dev/null && git checkout -q -- f2.txt",
+      "git rm -q --cached f2.txt && git commit -qm 'stop tracking f2'",
+      "",
+    ),
+    (
+      "advised",
+      "echo edited > f2.txt && $NV record . f2.txt && $NV snapshot . --recorded >/dev/null && git rm -q --cached f2.txt && ! $NV commit . early --recorded 2>/dev/null",
+      "git commit -qm 'stop tracking f2'",
+      "--recorded",
+    ),
+  ] {
+    let dir = adopted(&format!("untracked-by-git-50-{case}"));
+    ok(&dir, "echo local-only > f2.txt && git add f2.txt && git commit -qm 'add f2' && $NV reconcile . >/dev/null");
+    ok(&dir, before);
+    ok(&dir, &format!("{untrack} && echo agent >> a.txt && $NV record . a.txt"));
+    let on_disk = ok(&dir, "cat f2.txt");
+    ok(&dir, &format!("$NV commit . agent {look} >/dev/null"));
+    assert_eq!(ok(&dir, "git show --name-only --format= HEAD"), "a.txt", "{case}");
+    assert_eq!(ok(&dir, "git ls-tree --name-only HEAD"), "a.txt\nd", "{case}");
+    assert_eq!(ok(&dir, "git status --porcelain"), "?? f2.txt", "{case}");
+    assert_eq!(ok(&dir, "$NV status . 2>/dev/null"), "", "{case}");
+    // A look at everything after, and a commit of another edit: still not published.
+    ok(&dir, "echo more >> a.txt && $NV snapshot . >/dev/null && $NV commit . more >/dev/null");
+    assert_eq!(ok(&dir, "git ls-tree --name-only HEAD"), "a.txt\nd", "{case}");
+    // Going back leaves it where it is, as it leaves every file Git does not track.
+    ok(&dir, "$NV restore . base >/dev/null 2>&1");
+    assert_eq!(ok(&dir, "cat f2.txt"), on_disk, "{case}");
+    // Added again with Git, it is tracked again, and an edit of it is published.
+    ok(&dir, "git add f2.txt && git commit -qm 'track f2 again' && echo again > f2.txt && $NV commit . again >/dev/null");
+    assert_eq!(ok(&dir, "git show HEAD:f2.txt"), "again", "{case}");
+  }
+}
+
+#[test]
+fn a_file_git_stopped_tracking_is_not_published_again() {
+  for (case, untrack) in [
+    ("rm-recorded", "git rm -q --cached f2.txt && git commit -qm 'stop tracking f2'"),
+    ("rm-tracked", "git rm -q --cached f2.txt && git commit -qm 'stop tracking f2'"),
+    ("reset-tracked", "git reset -q HEAD~1"),
+    ("reset-recorded", "git reset -q HEAD~1"),
+  ] {
+    let dir = adopted(&format!("untracked-by-git-{case}"));
+    ok(&dir, "echo local-only > f2.txt && git add f2.txt && git commit -qm 'add f2' && $NV reconcile . >/dev/null");
+    ok(&dir, &format!("{untrack} && echo agent >> a.txt && $NV record . a.txt"));
+    let look = if case.ends_with("recorded") { "--recorded" } else { "--tracked" };
+    ok(&dir, &format!("$NV commit . agent {look} >/dev/null"));
+    assert_eq!(ok(&dir, "git show --name-only --format= HEAD"), "a.txt", "{case}");
+    assert_eq!(ok(&dir, "git status --porcelain"), "?? f2.txt", "{case}");
+    assert_eq!(ok(&dir, "cat f2.txt"), "local-only", "{case}");
+  }
+}
+
+/// Sixty-sixth round: a file Git added and stopped tracking in two commits nv took in at once (a
+/// look between them, `nv status`, does not follow Git) was a file nv had never seen tracked, and
+/// the next `nv commit` published it again.
+#[test]
+fn a_file_git_added_and_stopped_tracking_since_nv_last_followed_stays_out() {
+  for (case, untrack) in [
+    ("rm-cached", "git rm -q --cached secret && git commit -qm 'stop tracking secret'"),
+    ("rm-cached-then-edited", "git rm -q --cached secret && git commit -qm 'stop tracking secret' && echo token2 > secret"),
+    (
+      "on-a-merge",
+      "git checkout -qb side && echo s > s.txt && git add s.txt && git commit -qm s && git checkout -q main && git rm -q --cached secret && git commit -qm 'stop tracking secret' && git merge -q --no-edit side",
+    ),
+  ] {
+    let dir = adopted(&format!("untracked-unseen-{case}"));
+    ok(&dir, "echo token > secret && git add secret && git commit -qm 'add config' && $NV status . >/dev/null");
+    ok(&dir, &format!("{untrack} && echo agent >> a.txt"));
+    let on_disk = ok(&dir, "cat secret");
+    ok(&dir, "$NV commit . agent >/dev/null");
+    assert_eq!(ok(&dir, "git show --name-only --format= HEAD"), "a.txt", "{case}");
+    assert_eq!(ok(&dir, "git ls-files secret; git status --porcelain"), "?? secret", "{case}");
+    assert_eq!(ok(&dir, "cat secret"), on_disk, "{case}");
+  }
+}
+
+/// Sixty-sixth round: a `.gitignore` line that says a file is not left out (`!keep.log`) outranked
+/// the note of files Git stopped tracking, and the file was published again by every commit after
+/// a write to it; and a plain commit after the hook reported a write to such a file stopped on "a
+/// commit says two things of one path", publishing nothing.
+#[test]
+fn a_file_git_stopped_tracking_stays_out_whatever_the_rules_say_of_it() {
+  for rules in ["*.log\\n!keep.log\\n", "!keep.log\\n", ""] {
+    for (how, look) in [("record", ""), ("record", "--recorded"), ("snapshot", ""), ("snapshot", "--recorded")] {
+      let case = format!("{}-{how}{look}", rules.len());
+      let dir = adopted(&format!("untracked-negated-{case}"));
+      ok(
+        &dir,
+        &format!("printf '{rules}' > .gitignore && echo k1 > keep.log && git add .gitignore && git add -f keep.log && git commit -qm keep"),
+      );
+      ok(&dir, "$NV reconcile . >/dev/null && git rm -q --cached keep.log && git commit -qm untrack && $NV reconcile . >/dev/null");
+      let report = if how == "record" { "$NV record . keep.log a.txt" } else { "$NV snapshot . >/dev/null" };
+      ok(&dir, &format!("echo k2 > keep.log && echo agent >> a.txt && {report}"));
+      ok(&dir, &format!("$NV commit . agent {look} >/dev/null"));
+      assert_eq!(ok(&dir, "git show --name-only --format= HEAD"), "a.txt", "{case}");
+      assert_eq!(ok(&dir, "git status --porcelain --untracked=all"), "?? keep.log", "{case}");
+      assert_eq!(ok(&dir, "cat keep.log"), "k2", "{case}");
+    }
+  }
+}
+
+/// Fifty-first round: a file Git's index has and its commit does not (`git add -f`, or a soft reset
+/// of the commit that added it), which a rule of what is left out matches, is tracked to Git, and
+/// `git commit -a` takes its edits. nv took it for ignored: an agent's reported write to it was in
+/// no state, `nv commit` said nothing to commit, and `git checkout -- <file>` lost it.
+#[test]
+fn a_file_only_gits_index_has_is_tracked_whatever_the_rules_say() {
+  for (case, look) in [("recorded", "--recorded"), ("tracked", "--tracked"), ("everywhere", "")] {
+    let dir = adopted(&format!("staged-ignored-{case}"));
+    ok(&dir, "echo '*.log' > .gitignore && echo 'out/' >> .gitignore && git add .gitignore && git commit -qm rules");
+    for path in ["build.log", "out/o.txt"] {
+      ok(&dir, &format!("mkdir -p out && echo dev > {path} && git add -f {path} && echo agent > {path} && $NV record . {path}"));
+      assert!(ok(&dir, "$NV status .").contains(path), "{case} {path}");
+      // Recorded, so the developer dropping the edit in Git does not lose it.
+      let state = ok(&dir, &format!("$NV snapshot . {look} | grep -o '[0-9a-f]\\{{64\\}}' | head -1"));
+      ok(&dir, &format!("git checkout -q -- {path}"));
+      assert_eq!(
+        ok(&dir, &format!("$NV checkout .nv/store {state} ../sic-{case} >/dev/null && cat ../sic-{case}/{path}; rm -rf ../sic-{case}")),
+        "agent",
+        "{case} {path}"
+      );
+      // Staged in full, it is published.
+      ok(
+        &dir,
+        &format!("echo agent2 > {path} && git add -f {path} && $NV record . {path} && $NV commit . 'agent {path}' {look} >/dev/null"),
+      );
+      assert_eq!(ok(&dir, &format!("git show HEAD:{path}; git status --porcelain")), "agent2", "{case} {path}");
+    }
+  }
+}
+
+/// Fifty-first round: during a squash merge that applied clean, Git waits for `git commit` with no
+/// `MERGE_HEAD`, and `nv commit` went ahead: it published the squash under the agent's message,
+/// and the developer's commit found nothing. It waits, as a restore does.
+#[test]
+fn a_commit_waits_for_a_squash_merge_that_applied_clean() {
+  let dir = adopted("commit-in-clean-squash");
+  ok(&dir, "git checkout -qb feature && echo s > s.txt && git add s.txt && git commit -qm 'feature work' && git checkout -q main");
+  ok(&dir, "git merge -q --squash feature && echo agent >> a.txt && $NV record . a.txt");
+  let out = sh(&dir, "$NV commit . 'agent work'");
+  assert!(!out.status.success(), "{}", text(&out));
+  assert!(text(&out).contains("a squash merge"), "{}", text(&out));
+  assert_eq!(ok(&dir, "git log -1 --format=%s; test -f .git/SQUASH_MSG && echo kept"), "base\nkept");
+  // Concluded by the developer, the squash is theirs, and nv's commit holds the agent's edit only.
+  ok(&dir, "git commit -q --no-edit && $NV commit . 'agent work' >/dev/null");
+  assert_eq!(ok(&dir, "git show --name-only --format= HEAD; git log --format=%s -2 | tail -1"), "a.txt\nSquashed commit of the following:");
+}
+
+/// Fifty-second round: a squash merge whose files were put back by hand (`git restore --staged
+/// --worktree .`) leaves `SQUASH_MSG`, and `nv commit` waits on it. What it said to do was to
+/// abort it with Git, which has no abort for a squash: it says what concludes it and what gives it
+/// up, and the second works.
+#[test]
+fn a_squash_merge_given_up_by_hand_says_how_to_be_done_with_it() {
+  let dir = adopted("squash-given-up");
+  ok(&dir, "git checkout -qb feature && echo s > s.txt && git add s.txt && git commit -qm 'feature work' && git checkout -q main");
+  ok(
+    &dir,
+    "git merge -q --squash feature && git restore -q --staged --worktree . && test ! -e s.txt && echo agent >> a.txt && $NV record . a.txt",
+  );
+  let out = sh(&dir, "$NV commit . 'agent work'");
+  assert!(!out.status.success(), "{}", text(&out));
+  assert!(text(&out).contains("`git commit` concludes it") && text(&out).contains("`git reset`"), "{}", text(&out));
+  assert!(!text(&out).contains("--abort"), "{}", text(&out));
+  ok(&dir, "git reset -q && $NV commit . 'agent work' >/dev/null");
+  assert_eq!(ok(&dir, "git show --name-only --format=%s HEAD"), "agent work\n\na.txt");
+}
+
+/// Fifty-second round: a file Git took off the disk (`git rm` and a commit, a switch to a branch
+/// without it) and a writer then wrote again, before nv followed Git's move, was taken for one Git
+/// stopped tracking: left out of every look, and its content in no state. A Git command that then
+/// wrote over it (`git reset --hard`, `git switch -f`) lost it. What it holds, where that is not
+/// what Git had, is kept as a state of its own and said, and it is still not published.
+#[test]
+fn a_file_git_removed_and_written_again_before_nv_looked_is_kept() {
+  for (case, remove, overwrite) in [
+    ("rm", "git rm -q f5 && git commit -qm 'drop f5'", "git reset -q --hard HEAD~1"),
+    ("switch", "git switch -q side", "git switch -q -f main"),
+  ] {
+    let dir = adopted(&format!("rewritten-after-git-rm-{case}"));
+    ok(
+      &dir,
+      "echo old > f5 && git add f5 && git commit -qm 'add f5' && git switch -qc side && git rm -q f5 && git commit -qm 'side drops f5' && git switch -q main && $NV reconcile . >/dev/null",
+    );
+    let said = ok(&dir, &format!("{remove} && echo 'agent work' > f5 && $NV record . f5 2>&1 && $NV snapshot . 2>&1"));
+    ok(&dir, overwrite);
+    assert_eq!(ok(&dir, "cat f5"), "old", "{case}");
+    // Somewhere nv can go back to.
+    let ids = ok(&dir, "$NV log . | awk '{print $NF}' | grep -E '^[0-9a-f]{64}$' | sort -u");
+    let kept = ids.lines().any(|id| {
+      let out = dir.join(format!("../kept-{case}-{}", &id[..12]));
+      let _ = std::fs::remove_dir_all(&out);
+      sh(&dir, &format!("$NV checkout .nv/store {id} {} >/dev/null 2>&1", out.display())).status.success()
+        && std::fs::read_to_string(out.join("f5")).is_ok_and(|text| text == "agent work\n")
+    });
+    assert!(kept, "{case}: the writer's f5 is in no state: {said}");
+    assert!(said.contains("f5"), "{case}: nothing said of f5: {said}");
+  }
+}
+
+/// Fifty-third round: a file Git took away and a writer wrote again was kept once, when nv
+/// followed Git, and every write reported after that was recorded nowhere: the path stays one Git
+/// does not track, and `git switch -f` took the second write. Each write reported to such a path
+/// is kept as a state of its own, never published, and the hook tells the session so.
+#[test]
+fn every_reported_write_to_a_file_git_took_away_is_kept() {
+  let dir = adopted("rewritten-twice-after-git-rm");
+  ok(
+    &dir,
+    "echo old > f && git add f && git commit -qm 'add f' && git switch -qc other && git switch -q main && git rm -q f && git commit -qm 'main drops f' && git switch -q other && $NV reconcile . >/dev/null",
+  );
+  ok(&dir, "git switch -q main && echo agent-one > f && $NV record . f && $NV snapshot . --recorded 2>&1");
+  let full = std::fs::canonicalize(&dir).unwrap();
+  std::fs::write(dir.join("f"), "agent-two\n").unwrap();
+  let event =
+    format!(r#"{{"hook_event_name":"PostToolUse","tool_name":"Edit","cwd":"{0}","tool_input":{{"file_path":"{0}/f"}}}}"#, full.display());
+  std::fs::write(dir.join("../twice-event.json"), event).unwrap();
+  let out = sh(&dir, "$NV hook claude < ../twice-event.json");
+  assert!(out.status.success(), "{}", text(&out));
+  let said = String::from_utf8_lossy(&out.stdout).into_owned();
+  assert!(said.contains("additionalContext") && said.contains("kept as"), "the session is told: {said}");
+  ok(&dir, "git switch -q -f other");
+  assert_eq!(ok(&dir, "cat f"), "old");
+  let ids = ok(&dir, "$NV log . | awk '{print $NF}' | grep -E '^[0-9a-f]{64}$' | sort -u");
+  let kept = ids.lines().any(|id| {
+    let out = dir.join(format!("../kept-twice-{}", &id[..12]));
+    let _ = std::fs::remove_dir_all(&out);
+    sh(&dir, &format!("$NV checkout .nv/store {id} {} >/dev/null 2>&1", out.display())).status.success()
+      && std::fs::read_to_string(out.join("f")).is_ok_and(|f| f == "agent-two\n")
+  });
+  assert!(kept, "agent-two is in some state");
+  // Never published.
+  assert!(!text(&sh(&dir, "for c in $(git log --all --format=%H); do git show $c:f 2>/dev/null; done")).contains("agent"));
+}
+
+/// Fifty-fourth round: a write to a file Git stopped tracking that no command names was in no
+/// state: one made by a shell command, which the hook takes in by looking at every file, and one
+/// made while the watcher was down, which its first look takes in. Both looks passed over files
+/// Git had let go of, and `git reset --hard ORIG_HEAD` took the write. A look at every file looks
+/// at those too, and keeps what they hold as last round's fix keeps a reported write.
+#[test]
+fn a_write_nobody_named_to_a_file_git_took_away_is_kept_by_a_look_at_every_file() {
+  for (name, how) in [("shell", "hook"), ("walk", "snapshot")] {
+    let dir = adopted(&format!("unnamed-write-after-git-reset-{name}"));
+    ok(&dir, "echo f1 > f.txt && git add f.txt && git commit -qm 'add f' && $NV reconcile . >/dev/null");
+    ok(&dir, "git reset -q HEAD~1 && $NV reconcile . >/dev/null && echo unnamed > f.txt");
+    if how == "hook" {
+      let full = std::fs::canonicalize(&dir).unwrap();
+      let event = format!(
+        r#"{{"hook_event_name":"PostToolUse","tool_name":"Bash","cwd":"{}","tool_input":{{"command":"echo unnamed > f.txt"}},"tool_response":{{"stdout":""}}}}"#,
+        full.display()
+      );
+      std::fs::write(dir.join(format!("../{name}-event.json")), event).unwrap();
+      let out = sh(&dir, &format!("$NV hook claude < ../{name}-event.json"));
+      assert!(out.status.success(), "{}", text(&out));
+      let said = String::from_utf8_lossy(&out.stdout).into_owned();
+      assert!(said.contains("kept as"), "{name}: the session is told: {said}");
+    } else {
+      ok(&dir, "$NV snapshot . >/dev/null");
+    }
+    ok(&dir, "git reset -q --hard ORIG_HEAD");
+    assert_eq!(ok(&dir, "cat f.txt"), "f1");
+    let ids = ok(&dir, "$NV log . | awk '{print $NF}' | grep -E '^[0-9a-f]{64}$' | sort -u");
+    let kept = ids.lines().any(|id| {
+      let out = dir.join(format!("../kept-unnamed-{name}-{}", &id[..12]));
+      let _ = std::fs::remove_dir_all(&out);
+      sh(&dir, &format!("$NV checkout .nv/store {id} {} >/dev/null 2>&1", out.display())).status.success()
+        && std::fs::read_to_string(out.join("f.txt")).is_ok_and(|f| f == "unnamed\n")
+    });
+    assert!(kept, "{name}: the write is in some state");
+    // Looked at again with nothing new, nothing more is kept.
+    let before = ok(&dir, "$NV log . | wc -l");
+    ok(&dir, "git reset -q HEAD~1 && $NV reconcile . >/dev/null && $NV snapshot . >/dev/null && $NV snapshot . >/dev/null");
+    let after: usize = ok(&dir, "$NV log . | grep -c 'kept, not published' || true").parse().unwrap_or(0);
+    assert!(after <= before.parse::<usize>().unwrap(), "{name}");
+  }
+}
+
+/// A file Git stopped tracking, left on disk, and then made a directory: what is written in the
+/// directory is not the file Git let go of. The rule nv keeps for the file (`/util`) matched the
+/// directory too, and every file in it was left out: no snapshot, no status, nothing to commit,
+/// and the next write lost the first (fifty-sixth round).
+#[test]
+fn a_directory_where_git_let_go_of_a_file_is_not_left_out() {
+  let dir = adopted("dir-where-git-let-go-of-a-file");
+  ok(&dir, "echo v1 > util && git add util && git commit -qm 'add util' && $NV reconcile . >/dev/null");
+  ok(&dir, "git reset -q HEAD~1 && $NV snapshot . >/dev/null 2>&1; rm util && mkdir util && echo precious > util/mod.py");
+  assert!(ok(&dir, "$NV status .").contains("util/mod.py"), "status lists it");
+  ok(&dir, "$NV snapshot . >/dev/null");
+  ok(&dir, "$NV commit . 'add util/' >/dev/null");
+  assert_eq!(ok(&dir, "git show HEAD:util/mod.py"), "precious");
+}
+
+/// Fifty-sixth round: an edit that keeps a file's size and its time of writing (as `cp -p`,
+/// `rsync -a` or `touch -r` leave it) is a change nv sees, by the time the file last changed in
+/// any way, and Git does not, where it compares that time to the second or not at all
+/// (`core.trustctime`). `nv commit` said "nothing to commit" and took Git's word for the file from
+/// then on; with another file changed, it published that one and left the edit out unsaid. The
+/// edit is committed with the rest.
+#[test]
+fn an_edit_that_keeps_size_and_time_is_committed_beside_git() {
+  // Alone, with another edit, and with something the user staged (the commit is `--only` its paths).
+  for (other, staged) in [(false, false), (true, false), (false, true)] {
+    let dir = adopted(&format!("same-size-same-time-{other}-{staged}"));
+    ok(&dir, "git config core.trustctime false && touch -t 202001010000 a.txt && git update-index -q --refresh");
+    ok(&dir, "printf 'ONE\\ntwo\\nthree\\n' | dd of=a.txt conv=notrunc status=none && touch -t 202001010000 a.txt");
+    if other {
+      ok(&dir, "echo y > d/x.txt");
+    }
+    if staged {
+      ok(&dir, "git update-index --chmod=+x d/x.txt");
+    }
+    let fooled = if other {
+      " M d/x.txt"
+    } else if staged {
+      "MM d/x.txt"
+    } else {
+      ""
+    };
+    assert_eq!(String::from_utf8_lossy(&sh(&dir, "git status --porcelain").stdout).trim_end(), fooled, "Git is fooled");
+    let said = ok(&dir, "$NV commit . 'edit a' 2>&1");
+    assert_eq!(ok(&dir, "git show HEAD:a.txt"), "ONE\ntwo\nthree", "{said}");
+    assert_eq!(
+      String::from_utf8_lossy(&sh(&dir, "git status --porcelain").stdout).trim_end(),
+      if staged { "MM d/x.txt" } else { "" },
+      "{said}"
+    );
+    assert!(!ok(&dir, "$NV status . 2>&1").contains("a.txt"), "{said}");
+  }
+}
+
+/// Fifty-sixth round: a tracked file outside a sparse checkout's definition, written on disk.
+/// Git leaves it out of what it stages (`git add` refuses it, `git commit -a` passes over it), and
+/// `nv commit` published the rest without it and said nothing; alone, Git made no commit. nv does
+/// not leave a recorded edit out unsaid: it refuses, names the file and says how to commit it.
+#[test]
+fn an_edit_outside_the_sparse_definition_is_not_left_out_unsaid() {
+  let dir = adopted("sparse-outside");
+  ok(&dir, "git sparse-checkout set --no-cone /d/ && test ! -e a.txt");
+  // Git takes the bit that keeps it out off a file it finds present.
+  ok(&dir, "echo written > a.txt && echo y > d/x.txt && git status >/dev/null && git ls-files -t a.txt | grep -q '^H '");
+  let head = ok(&dir, "git rev-parse HEAD");
+  let out = sh(&dir, "$NV commit . both");
+  let said = text(&out);
+  assert!(!out.status.success(), "{said}");
+  assert!(said.contains("a.txt") && said.contains("sparse"), "{said}");
+  assert_eq!(ok(&dir, "git rev-parse HEAD"), head, "{said}");
+  assert_eq!(ok(&dir, "cat a.txt"), "written");
+  // Committed with Git, the rest is nv's to publish.
+  ok(&dir, "git add --sparse a.txt && git commit -qm a");
+  ok(&dir, "$NV commit . rest >/dev/null");
+  assert_eq!(ok(&dir, "git show HEAD:d/x.txt; git show HEAD:a.txt"), "y\nwritten");
+}
+
+/// Fifty-sixth round: a linked worktree of the repository made inside the adopted directory
+/// (`git worktree add wt`) is a repository of its own to Git (`?? wt/`), and its files are not
+/// this one's. nv took them for this one's: `nv status` listed them, `nv commit` failed with
+/// "Git did not make the commit", and a restore to before the worktree removed one of its files.
+/// The `.git` file of a linked worktree names a directory with no objects of its own: they are
+/// where its `commondir` says.
+#[test]
+fn a_linked_worktree_inside_the_directory_is_not_its_files() {
+  let dir = adopted("worktree-inside");
+  ok(&dir, "$NV mark . before >/dev/null && git branch b1 && git worktree add -q wt b1 && echo x > wt/a.txt");
+  assert!(!ok(&dir, "$NV status . 2>&1").contains("wt/"), "status lists the worktree's files");
+  ok(&dir, "echo edited > a.txt && $NV commit . edit >/dev/null");
+  assert_eq!(ok(&dir, "git ls-tree -r --name-only HEAD"), "a.txt\nd/x.txt");
+  ok(&dir, "$NV restore . before >/dev/null");
+  assert_eq!(ok(&dir, "cat wt/a.txt; cd wt && git status --porcelain"), "x\n M a.txt");
+}
+
+/// Fifty-sixth round: `nv adopt` in a linked worktree (its `.git` a file) said the directory was
+/// "not the top of a Git repository". It is the top of one; nv does not adopt it, and says so.
+#[test]
+fn adopting_a_linked_worktree_says_why_it_is_not_done() {
+  let dir = adopted("adopt-linked-worktree");
+  let _ = std::fs::remove_dir_all(dir.join("../adopt-linked-worktree-lw"));
+  ok(&dir, "git branch b1 && git worktree add -q ../adopt-linked-worktree-lw b1");
+  let out = sh(&dir.join("../adopt-linked-worktree-lw"), "$NV adopt .");
+  let said = text(&out);
+  assert!(!out.status.success(), "{said}");
+  assert!(said.contains("linked worktree") && !said.contains("not the top"), "{said}");
+  assert_eq!(ok(&dir.join("../adopt-linked-worktree-lw"), "ls -A"), ".git\na.txt\nd");
+  ok(&dir, "git worktree remove --force ../adopt-linked-worktree-lw");
+}
+
+/// Fifty-sixth round: `nv rebuild` beside Git took in Git's commits before it refused: a command
+/// that is not done here does nothing.
+#[test]
+fn a_rebuild_beside_git_is_refused_before_anything_is_done() {
+  let dir = adopted("rebuild-refused");
+  ok(&dir, "echo two > a.txt && git commit -qam two");
+  let out = sh(&dir, "$NV rebuild . 1 again");
+  let said = text(&out);
+  assert!(!out.status.success() && said.contains("not done beside Git"), "{said}");
+  assert!(!said.contains("took in"), "{said}");
+}
+
+/// Fifty-seventh round: a change to the user's file of patterns (`core.excludesFile`, or the
+/// default one where the user's configuration is kept), or to the setting that names it, was not
+/// a reason to look at everything for a command that trusts reported writes: a file it had left
+/// out, written and reported while it was, was not committed once it was not left out.
+#[test]
+fn a_change_to_the_users_patterns_is_a_reason_to_look() {
+  for how in ["content", "unset"] {
+    let dir = adopted(&format!("users-patterns-{how}"));
+    let patterns = dir.join(format!("../colocated-users-patterns-{how}.ignore"));
+    std::fs::write(&patterns, "*.tmp\n").unwrap();
+    ok(&dir, &format!("git config core.excludesFile '{}'", patterns.display()));
+    ok(&dir, "echo x1 > x.tmp && $NV record . -- x.tmp && $NV snapshot . --recorded >/dev/null");
+    match how {
+      "content" => std::fs::write(&patterns, "").unwrap(),
+      _ => drop(ok(&dir, "git config --unset core.excludesFile")),
+    }
+    ok(&dir, "$NV commit . 'with x.tmp' --recorded >/dev/null");
+    assert_eq!(ok(&dir, "git show --name-only --format= HEAD"), "x.tmp", "{how}");
+    let _ = std::fs::remove_file(&patterns);
+  }
+}
+
+/// Fifty-seventh round: a file Git let go of, added back with `git add -N` (or `git add`) without
+/// a commit, is tracked to Git again: `git commit -a` commits a write to it. nv still left it out
+/// as untracked until Git's HEAD moved: `nv mark` left the write out, `nv status` showed nothing,
+/// `nv commit` had nothing to commit, and a restore removed it from disk.
+#[test]
+fn a_file_git_tracks_again_without_a_commit_is_tracked_again() {
+  for (case, add, look) in [
+    ("intent-recorded", "git add -N f2.txt && echo agent > f2.txt", "--recorded"),
+    ("intent-everywhere", "git add -N f2.txt && echo agent > f2.txt", ""),
+    ("intent-tracked", "git add -N f2.txt && echo agent > f2.txt", "--tracked"),
+    ("added-recorded", "echo agent > f2.txt && git add f2.txt", "--recorded"),
+  ] {
+    let dir = adopted(&format!("untracked-by-git-again-{case}"));
+    ok(&dir, "echo local-only > f2.txt && git add f2.txt && git commit -qm 'add f2' && $NV reconcile . >/dev/null");
+    ok(&dir, "git rm -q --cached f2.txt && git commit -qm 'stop tracking f2' && $NV snapshot . >/dev/null 2>&1");
+    ok(&dir, &format!("{add} && $NV record . f2.txt"));
+    assert!(ok(&dir, "$NV status . 2>/dev/null").contains("f2.txt"), "{case}");
+    let state = ok(&dir, &format!("$NV mark . m2 {look} 2>/dev/null | grep -o '[0-9a-f]\\{{64\\}}' | head -1"));
+    assert_eq!(
+      ok(&dir, &format!("$NV checkout .nv/store {state} ../ga-{case} >/dev/null && cat ../ga-{case}/f2.txt; rm -rf ../ga-{case}")),
+      "agent",
+      "{case}"
+    );
+    ok(&dir, &format!("$NV commit . 'agent f2' {look} >/dev/null"));
+    assert_eq!(ok(&dir, "git show HEAD:f2.txt; git status --porcelain"), "agent", "{case}");
+  }
+}
+
+/// Fifty-seventh round: a tree Git holds and would not write today (a name twice, names out of
+/// order, a mode with a zero before it, as old histories have) was taken in by following Git or by
+/// adopting a history that had it: its commit had a Git id no tree of nv's gives back, and from
+/// then on `nv verify` failed and every `nv export` was refused, whatever Git did next. It is a
+/// commit nv cannot take in: stood on, nothing of it stored.
+#[test]
+fn a_tree_git_would_not_write_today_is_stood_on_not_taken_in() {
+  for (case, entries) in [
+    ("twice", "100644 a.txt A1;100644 a.txt B1"),
+    ("unsorted", "100644 b.txt B1;100644 a.txt A1"),
+    ("zero-padded", "100644 a.txt A1;0100644 b.txt B1"),
+  ] {
+    for how in ["follow", "adopt"] {
+      let name = format!("odd-tree-{case}-{how}");
+      let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("colocated-{name}"));
+      let _ = std::fs::remove_dir_all(&dir);
+      std::fs::create_dir_all(&dir).unwrap();
+      ok(&dir, "git init -q -b main . && echo a > a.txt && git add -A && git commit -qm base");
+      if how == "follow" {
+        ok(&dir, "$NV adopt . >/dev/null");
+      }
+      let script = format!(
+        "A1=$(git rev-parse HEAD:a.txt) && B1=$(echo b | git hash-object -w --stdin) && \
+         t=$(python3 -I -c 'import sys\nout=b\"\"\nfor e in sys.argv[1].split(\";\"):\n  m,n,h=e.split(\" \")\n  out+=m.encode()+b\" \"+n.encode()+b\"\\0\"+bytes.fromhex(h)\nsys.stdout.buffer.write(out)' \"$(echo '{entries}' | sed \"s/A1/$A1/g; s/B1/$B1/g\")\" | git hash-object -t tree -w --stdin --literally) && \
+         c=$(printf \"tree $t\\nparent $(git rev-parse HEAD)\\nauthor A <a@x> 1700000000 +0000\\ncommitter A <a@x> 1700000000 +0000\\n\\nodd\\n\" | git hash-object -t commit -w --stdin --literally) && \
+         git reset -q --hard $c && echo next >> a.txt && git commit -qam next"
+      );
+      ok(&dir, &script);
+      let said = if how == "adopt" { ok(&dir, "$NV adopt . 2>&1") } else { ok(&dir, "$NV reconcile . 2>&1") };
+      assert!(said.contains("cannot take in"), "{name}: {said}");
+      assert!(ok(&dir, "$NV verify .nv/store; echo rc=$?").ends_with("rc=0"), "{name}");
+      // Git moved back before it, nv takes in the rest, and exports it.
+      ok(&dir, "git reset -q --hard HEAD~2 && $NV reconcile . >/dev/null 2>&1 && git init -q --bare ../exp-$(basename $PWD)");
+      assert!(
+        ok(&dir, "$NV export . ../exp-$(basename $PWD) main >/dev/null 2>&1; echo rc=$?; rm -rf ../exp-$(basename $PWD)").ends_with("rc=0"),
+        "{name}"
+      );
+      assert!(ok(&dir, "$NV verify .nv/store; echo rc=$?").ends_with("rc=0"), "{name}");
+    }
+  }
+}
+
+/// Sixty-fifth round: the workspace was moved while the pre-commit hook of `nv commit` ran. Git
+/// reads the index again after its hook, by the name it was handed; under the old path there was
+/// none, and Git committed an empty tree, which removed every file, and nv published it.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_commit_whose_workspace_is_moved_while_its_hook_runs_holds_every_file() {
+  let dir = adopted("moved-in-hook");
+  let moved = dir.with_file_name("colocated-moved-in-hook-moved");
+  let _ = std::fs::remove_dir_all(&moved);
+  ok(&dir, &format!("printf '#!/bin/sh\\nmv \"$PWD\" {}\\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit", moved.display()));
+  let said = text(&sh(&dir, "echo four >> a.txt && $NV commit . 'moved meanwhile'"));
+  assert!(moved.join(".git").exists(), "the hook did not move the workspace");
+  assert_eq!(ok(&moved, "git ls-tree -r --name-only HEAD"), "a.txt\nd/x.txt", "{}", ok(&moved, "git log --stat --format=%s"));
+  // Sixty-sixth round: Git made the commit where the workspace went, and nv said it had not, and
+  // that Git's index was as it was, where it was at the commit before: a `git commit` the user
+  // made on that word took back the commit's files.
+  assert_eq!(ok(&moved, "git log -1 --format=%s"), "moved meanwhile");
+  assert!(!said.contains("did not make the commit"), "{said}");
+  assert!(said.contains("was moved") && said.contains("nv check"), "{said}");
+}
+
+/// Sixty-fifth round: with a blob replaced (`git replace`), nv took the replacement in as the
+/// commit's content: it published `fake` under a commit whose Git id says `real`, and the ref got
+/// another Git id for it. A replacement is a way for a person to look at history; what a commit holds
+/// is what its tree names, as `git push` sends it.
+#[test]
+fn a_replaced_object_is_not_what_a_commit_holds() {
+  let dir = adopted("replaced");
+  ok(
+    &dir,
+    "echo real > r && git add r && git commit -q -m real && git replace $(git rev-parse HEAD:r) $(echo fake | git hash-object -w --stdin)",
+  );
+  ok(&dir, "$NV reconcile .");
+  let out = dir.with_file_name("colocated-replaced-out");
+  let _ = std::fs::remove_dir_all(&out);
+  ok(&dir, &format!("$NV checkout .nv/store $(sed -n 's/^base //p' .nv/workspace) {}", out.display()));
+  assert_eq!(std::fs::read_to_string(out.join("r")).unwrap(), "real\n");
+  assert_eq!(ok(&dir, "$NV git rev-parse HEAD"), ok(&dir, "git rev-parse HEAD"));
+}
+
+/// Seventy-eighth round: a state named wrongly (`nosuch`, too short an id, a name `mark` cannot
+/// give) is refused before Git's moves are taken in: given wrongly, the command does nothing.
+#[test]
+fn a_state_named_wrongly_is_refused_before_git_is_followed() {
+  let dir = adopted("named-wrongly");
+  ok(&dir, "echo two > a.txt && git commit -qam raw");
+  let before = ok(&dir, "cat .nv/workspace; git for-each-ref; git rev-parse HEAD");
+  for (command, says) in [
+    ("since . nosuch", "is not a name"),
+    ("restore . nosuch", "is not a name"),
+    ("restore . abc", "too short"),
+    ("since . ~01", "is not a name"),
+    ("mark . base", "cannot be a name"),
+    ("mark . ../x", "cannot be a name"),
+  ] {
+    let out = sh(&dir, &format!("$NV {command}"));
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{command}: {said}");
+    assert!(said.contains(says) && !said.contains("took in"), "{command}: {said}");
+    assert_eq!(ok(&dir, "cat .nv/workspace; git for-each-ref; git rev-parse HEAD"), before, "{command}");
+  }
+  // Named rightly, it goes on, and takes Git's commit in first.
+  assert!(text(&sh(&dir, "$NV since . base")).contains("took in"));
 }

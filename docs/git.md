@@ -654,6 +654,54 @@ all of Git has it by keeping Git in the directory.
 well: the history of the commit Git is on is imported, the files are left
 alone, and one line (`.nv/`) is added to `.git/info/exclude`. Nothing else
 of Git's is touched, and `nv adopt <dir> --undo` takes nv out again.
+An undo refuses, naming each path and every state that holds it, if
+any version of a file that a state of the workspace recorded (a snapshot,
+a mark, what a restore kept, what was set aside, a commit) is neither in
+the files nor anything Git can reach: a commit, a stash, a reflog or the
+index. An object Git has and nothing of Git's names does not count, as
+`git gc` removes it. Whether a version was a step the writer went past or
+work Git wrote over is not something the bytes say, so an edit recorded
+and then edited again before Git's commit is named too. `nv checkout
+.nv/store <state> <new dir>` writes a named state out beside the files;
+`--undo --drop` takes nv out all the same. Git is asked about the paths
+alone first (`git log --all --reflog -- <paths>` and the index), and only
+what is still unanswered by a walk of every object Git keeps.
+
+An undo moves `.nv` into Git's directory (`.git/nv-undoing`) first, in one
+rename, then puts `.git/info/exclude` back as it was found and removes what
+nv recorded. Killed after the rename, nothing of nv's is in the files Git
+sees, and the next `nv adopt <dir>` or `nv adopt <dir> --undo` finishes
+the undo; until then the exclude file may still have nv's line.
+
+An undo also refuses, `--drop` or not, and touches nothing:
+
+- while another workspace stands on the store in `.nv` (one made by
+  `nv checkout .nv/store <state> <dir>`, as the refusal above advises, or by
+  `nv fork`): the undo names it, and goes ahead once it is removed. A
+  workspace made by a build older than this one is not on the list the
+  store keeps, and is not found by it;
+- while a command of nv's was cut short in the middle of writing files (a
+  restore, a sync): the next command of nv's finishes it, and the undo
+  then goes ahead. A commit cut short with nv's `index.lock` left behind is
+  finished by the undo itself, which removes the lock;
+- where `.git` is on another file system than the files, as `.nv` cannot
+  be moved into it in one rename; the refusal says how to take nv out by
+  hand.
+
+Nor does the list follow a workspace that was moved or copied. So the
+undo also asks about every commit in the store that Git has no id for
+and that the workspace here did not record: one another workspace made.
+What such a commit holds that neither Git nor the files here have is
+named as what only nv holds is, and the refusal says another workspace
+made it; `--drop` takes it with the store. A workspace removed as
+advised leaves its commits in the store, and nv cannot tell it from one
+moved: after removing one that had committed, `--drop` is the way out.
+A refused undo writes nothing, in `.nv` or elsewhere in the directory.
+
+`nv adopt` refuses a directory that already has a `.nv` of its own, one
+Git tracks or has staged, one with names nv does not give or with no
+store of nv's in it, and a workspace of nv's own that Git was put beside
+and that was never adopted: taking nv out removes that directory whole.
 
 `.nv/` holds an empty Git repository of its own (`.nv/.git`: a `HEAD`, no
 commit), made by `nv adopt` and, for a directory adopted before nv did
@@ -688,7 +736,9 @@ There Git is Git:
   first compares that with Git's `HEAD`, which is two small files read,
   and if Git has moved takes the new commits in with their ids. On oxc,
   after a raw `git commit`, that costs 15 ms once. `nv check <dir>` says
-  how the two stand without changing anything.
+  how the two stand without changing anything, and exits 0 only when they
+  are in step and nothing is waiting to be finished: with a command cut
+  short (a restore, a sync), it says so first, and exits 1.
 - **`nv commit` is a commit by Git.** The paths that differ between the
   last commit and the recorded state are staged with `git add` and
   committed with `git commit`, from the files. So what
@@ -722,7 +772,11 @@ There Git is Git:
   the other one was left unread. nv's own look at the files reads the same exclude files,
   `core.autocrlf` and `core.fileMode` (where it is false, a file's
   executable bit is not a change, and a new file is not executable, as
-  Git has it). What nv records of a file is the file: one Git stores
+  Git has it). A tree from Git may hold a file of mode `100664`, which
+  older Git wrote and Git still reads as `100644`: nv reads it the same
+  way, so such a file is not a change until it is made executable, and
+  its mode is kept as it was in what nv writes back (sixty-first round:
+  every such file was listed as changed). What nv records of a file is the file: one Git stores
   through a clean filter (a token replaced, outputs stripped) is recorded
   with the bytes on disk, and going back to a state gives them back. Where
   a filter may be configured (a `[filter` section in the repository's, the
@@ -794,7 +848,74 @@ There Git is Git:
   it with Git. A
   commit made around a stopped merge would lose what the index says is
   settled; a reviewer showed the merge then concluding without the other
-  side's files. Recording (`snapshot`, `mark`, `restore`) goes on working.
+  side's files. Recording (`snapshot`, `mark`) goes on working; `restore`
+  refuses too, since the files it would write back are what Git brought in,
+  and the commit that concludes it would undo them (forty-eighth round).
+  The same holds where Git brought work in and left no `MERGE_HEAD`: a
+  squash merge, stopped or not, until it is committed or reset, and a
+  conflict Git's index holds unsettled after a `cherry-pick -n` or a
+  `stash pop` (forty-ninth round). A `cherry-pick -n` that applied cleanly
+  is only staging, which Git does not tell apart from the user's, and is
+  not refused.
+- **A file Git stopped tracking stays untracked.** After `git rm --cached`
+  and a commit, or `git reset HEAD~1` of the commit that added a file, the
+  file is on disk and in no commit or index of Git's; nv takes it for
+  untracked too, and `nv commit` (with `--recorded` and `--tracked` as
+  well) does not publish it again (forty-ninth round). nv notes it
+  (`.nv/git-untracked`, one anchored rule a line, read beside
+  `.nv/exclude`), so that a look at every file leaves it out too, as
+  does a state that had an edit of it recorded before Git let go of it,
+  and `status` and `restore` treat it as the untracked file it is
+  (fiftieth round: a plain `nv commit`, or a `--recorded` one after such
+  an edit, published it again, also after `nv commit` had said to
+  `git commit` its removal and the developer had). Once Git's index has
+  it again (`git add`), it is out of the note at the next move of Git's
+  that nv follows, and tracked like any other file. A change to the note
+  is a change to the rules of what is left out: the next `--recorded`
+  command looks at every file once. A file is taken for one Git stopped
+  tracking when Git had it where the two last agreed, whatever it holds
+  now: written again before nv looked, or removed in nv and put back by
+  Git (fifty-first round: those were published again). Where what the
+  file holds then is not what Git had, nobody but nv has it: Git let go
+  of it, or took it away (`git rm`, a switch to a branch without it) and
+  a writer wrote it again before nv followed, and the next `git reset
+  --hard` or `git switch -f` writes over it. nv keeps it, as a state of
+  its own on the one the workspace stands on, never published, and says
+  so with the state's id and the `nv checkout` that writes it out
+  (fifty-second round: it was in no state, and a reset took it). So is
+  every later write a writer reports to it (the hook, the watcher,
+  `nv record`), where it is not what was last kept, and the hook tells
+  the session so (fifty-third round: the second write was in no state,
+  and `git switch -f` took it). A look at every file (`nv snapshot`
+  with nothing reported, a shell command's hook, a watcher's first look)
+  reads and hashes each such file too and keeps it the same way, so a
+  write nobody named is found by the next such look (fifty-fourth round:
+  a shell command's write, and one made while the watcher was down,
+  were in no state, and `git reset --hard` took them). A `--recorded`
+  command does not look at files nobody reported. The note outranks the
+  `.gitignore` files: a `!` rule for the file does not make Git track it
+  again, and does not make nv publish it (sixty-sixth round: `*.log` and
+  `!keep.log`, or `!keep.log` alone, and `keep.log` was published by
+  every commit after a write to it). A file Git added and stopped
+  tracking in commits nv takes in at once (no command of nv's that
+  follows Git ran between them; `nv status` only looks) is one too:
+  the commits on Git's first-parent line since the two last agreed are
+  read, 256 at most, for the files they set (sixty-sixth round: it was
+  taken for a new file, and published again). What nv does not see is a
+  commit made and undone with Git between two nv commands, or one on a
+  line HEAD is no longer on (`git reset HEAD~2` and a commit): the file
+  is then a new file like any other. Nor can a name with a newline be
+  noted.
+- **A file Git's index has is tracked, whatever the rules say.** One that
+  `git add -f` put there, or a soft reset left there, and that a rule of
+  what is left out matches, is looked at as Git's `commit -a` would: a
+  reported write to it is recorded, and published as staged (fifty-first
+  round: such a write was in no state, and `git checkout` lost it). Git
+  is asked only where something is staged, and only about such paths.
+- **No publishing during a squash merge either.** `git merge --squash`
+  leaves no `MERGE_HEAD`, applied clean or not; `nv commit` waits until
+  Git's commit or a reset ends it, as `restore` does (fifty-first round:
+  it published the squash under the agent's message).
 - **What nv recorded survives whatever Git does.** After
   `git reset --hard`, `nv restore <dir> '~0'` brings back the state
   recorded before it; a mark made before a rebase still names its state.
@@ -834,7 +955,23 @@ There Git is Git:
 
 The one way nv moves first is `nv sync`, which brings commits from a
 server; Git's branch, and its index for the paths that changed, are then
-brought along in the same command.
+brought along in the same command. Git's index lock is held from the look
+at what Git has staged to the move of Git's branch, which is longer than
+`git pull` holds it (Git lets go of its index before its branch moves): a
+`git add` or `git commit` meanwhile is refused by Git, and its version
+stays on disk. A Git command that takes no index lock (`git reset
+--soft`, `git update-ref`, a commit with another `GIT_INDEX_FILE`) is not
+held off: the move of Git's branch is then refused, with Git's own
+"cannot lock ref" message, and the next command takes Git's move in. The branch moves only from where it was when the
+lock was taken; a commit of Git's made before is taken in by the next
+command, and Git brought along then (ninetieth round: a `git add` in the
+gap was replaced by nv's version, and a `git commit` was left on no
+branch). A commit of Git's made while a push catches up, before the lock,
+on top of what the push handed to Git and named `refs/nv/mirroring`, is
+the user's on what the workspace published, not a revert of the ref's
+change: the next push or sync keeps the ref's change under it
+(ninety-first round: the next push took the ref's change back, also after
+a push killed holding the lock, whose lock the user removed).
 
 A workspace publishes from one branch: the one Git is on when it is
 joined to its ref (`nv remote`), noted in `.nv/publishes-from` (with Git
@@ -860,6 +997,18 @@ round's review (mizchi/newvcs#94), `nv push` from a local branch
 `experiment` put its commit on the shared `main`, and `nv pending` had
 said nothing was waiting; reading the branch costs two small files read,
 and only where the workspace has a ref.
+
+A commit Git makes while `nv restore` writes the files (after the restore
+last looked at Git, before its last file is in place: `git commit`, an
+amend, `commit -a`) is the later word. The restore notes the files it wrote
+(`.nv/git-restored-over`) before it says it is done, and the follow that
+takes Git's commit in puts back, as Git's commit has them, those of them
+Git's commit changed that are still as the restore wrote them; it says
+which. The state restored to still has them as it had them, and what was
+on disk before the restore is kept as always (sixty-eighth round: the
+restore left its files over the commit, and the next `nv commit` published
+a revert of the user's commit that nobody asked for). A Git move found
+before the first file is written refuses the restore, as before.
 
 A commit the step makes after the command that started it was killed is
 the workspace's own: the step notes which commit it made, on which
@@ -894,12 +1043,31 @@ own index and not committed; Git's index is not changed by it.
 
 On oxc: `nv adopt` takes 20 s, nearly all of it importing 20,876 commits,
 and adds a 252 MB store beside a 283 MB `.git`. That is the price of
-admission and it is paid once; `--undo` takes 10 ms.
+admission and it is paid once; `--undo` took 10 ms (measured before it
+looked for what only nv holds, which reads the workspace's log and asks Git
+up to three times, the last of them a walk of every object Git keeps where
+a recorded version is in Git but not at its path).
 
 Not done here: a Git worktree or submodule (`.git` as a file) is not
 recognised. A file marked `skip-worktree` or `assume-unchanged` that nv
 recorded an edit of stops `nv commit`, which names it (Git would not
-commit it, and nv does not leave it out unsaid); files a sparse checkout keeps out of
+commit it, and nv does not leave it out unsaid), and a sync whose ref
+changed such a file while it holds an edit Git does not see is refused
+with nothing touched, as Git's `pull` is (sixtieth round: the sync
+merged the edit, took the flag off, and the next commit, made for another
+file, published the edit). A sync keeps the two flags on the files it writes; one killed between
+writing Git's index and setting them again leaves the flags off, which
+`git ls-files -v` shows. Too late to refuse is a push that lands on a
+newer tip which changed such a file: it catches up as any push does, the
+file is merged on disk and Git is still told to leave it, so the merged
+edit is in no commit until the flag is taken off (sixty-first round,
+where it was found; refusing the push after it landed would leave the
+ref ahead of the workspace). A sync that finds Git on another branch
+than the one the workspace publishes from, because Git was switched
+while it wrote, does not bring Git along: the workspace stands on the
+ref's commit, Git's branches are left as they were, and switching back
+lets any command of nv's bring Git along there (sixty-first round: the
+branch switched to was moved to the ref's commit). Files a sparse checkout keeps out of
 the tree are not taken for files removed. An adoption that was cut short
 is finished by running `nv adopt` again, and Git is told to ignore `.nv/`
 before anything is imported. `nv status` and `nv pending` do not

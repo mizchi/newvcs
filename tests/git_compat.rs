@@ -359,6 +359,70 @@ fn a_commit_all_killed_before_its_commit_leaves_the_staging_as_it_was() {
   assert!(!dir.join(".nv").join("git-commit-all").exists(), "the note of it is gone");
 }
 
+/// Killed once the commit was the head and its index written, and before it let go of what it
+/// committed (ninety-third round): what was staged stayed staged, a `switch` carried it to another
+/// branch and the next commit there put this branch's edits on it; a merge's note stayed, and the
+/// next commit was a second, empty merge. Both are the commit's, as Git's index would have them.
+#[test]
+fn a_commit_killed_after_it_was_made_leaves_nothing_staged_and_no_merge() {
+  let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("killed-commit-let-go");
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  let sh = |script: &str| {
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(script).current_dir(&dir).env("NV", env!("CARGO_BIN_EXE_nv"));
+    for (key, value) in [
+      ("GIT_AUTHOR_NAME", "a"),
+      ("GIT_AUTHOR_EMAIL", "a@example.com"),
+      ("GIT_COMMITTER_NAME", "c"),
+      ("GIT_COMMITTER_EMAIL", "c@example.com"),
+      ("GIT_CONFIG_GLOBAL", "/dev/null"),
+    ] {
+      command.env(key, value);
+    }
+    let out = common::bounded(&mut command);
+    use std::os::unix::process::ExitStatusExt;
+    let code = out.status.code().or(out.status.signal().map(|signal| 128 + signal));
+    (code, String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+  };
+  let ok = |script: &str| {
+    let (code, out, err) = sh(script);
+    assert_eq!(code, Some(0), "{script}\n{out}{err}");
+    out
+  };
+  ok("$NV git init -q -b main && echo a > a && echo b > b && $NV git add -A && $NV git commit -qm c1 && $NV git branch o");
+  ok("echo b2 > b && echo e > e && $NV git add b e");
+  let (code, ..) = sh("NV_DIE_AT=commit-all-made $NV git commit -qm g2");
+  assert_eq!(code, Some(137), "the commit was killed");
+  // And a command that records in between (ninety-fourth round: it let go of the commit's note,
+  // and what the commit took was staged again).
+  ok("echo t > t && $NV snapshot . >/dev/null && rm t");
+  assert_eq!(ok("$NV git log --format=%s"), "g2\nc1\n");
+  assert_eq!(ok("$NV git status --short"), "");
+  ok("$NV git switch -q o");
+  assert_eq!(ok("$NV git status --short"), "", "the staging of main's commit is carried to o");
+  let (code, out, _) = sh("$NV git commit -qm x");
+  assert_eq!(code, Some(1), "a commit made on o of what nobody staged there: {out}");
+  assert_eq!(ok("$NV git ls-tree -r --name-only HEAD"), "a\nb\n");
+
+  // A merge that stopped, settled and committed, killed once its commit is made.
+  ok("echo ao > a && $NV git commit -qam co && $NV git switch -q main && echo am > a && $NV git commit -qam cm");
+  let (code, ..) = sh("$NV git merge -q o");
+  assert_eq!(code, Some(1), "the merge stops");
+  ok("echo resolved > a && $NV git add a");
+  let (code, ..) = sh("NV_DIE_AT=commit-all-made $NV git commit -qm m");
+  assert_eq!(code, Some(137), "the commit was killed");
+  ok("echo t > t && $NV snapshot . >/dev/null && rm t");
+  assert_eq!(ok("$NV git log -1 --format=%s%n%p | wc -w").trim(), "3", "the merge commit, with its two parents");
+  assert!(!ok("$NV git status").contains("merging"), "the merge is concluded");
+  let (code, out, err) = sh("$NV git merge o");
+  assert_eq!(code, Some(0), "{out}{err}");
+  assert_eq!(out, "Already up to date.\n");
+  let (code, out, _) = sh("$NV git commit -qm again");
+  assert_eq!(code, Some(1), "a second, empty merge: {out}");
+  assert_eq!(ok("$NV git log --format=%s"), "m\ncm\nco\ng2\nc1\n");
+}
+
 /// A move killed after it removed a file and before it removed the directory that file left
 /// empty: the command that finishes it finds the file gone, and the directory goes too
 /// (seventeenth round, C6: an empty `d2/` stayed, which the move it was meant to be leaves no

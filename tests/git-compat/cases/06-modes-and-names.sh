@@ -14,3 +14,9 @@ echo "--- a blob: $(git cat-file -t "$(git ls-tree HEAD run.sh | cut -c13-52)")"
 git cat-file -p "$(git ls-tree HEAD run.sh | cut -c13-52)"
 chmod -x run.sh
 echo "--- mode change"; git status --porcelain
+# Fifty-third round: Git looks at the owner's execute bit alone.
+echo o > others-run && chmod 0655 others-run && echo u > owner-runs && chmod 0744 owner-runs
+git add others-run owner-runs && git commit -q -m bits
+echo "--- only others may run"; git ls-tree HEAD others-run; git ls-tree HEAD owner-runs; git rev-parse HEAD
+chmod 0755 others-run && git commit -qam exec && chmod 0655 others-run
+echo "--- the owner's bit taken away"; git status --porcelain

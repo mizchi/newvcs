@@ -287,7 +287,7 @@ fn on_disk_as_is(root: &Path, path: &[u8]) -> Option<(u32, std::sync::Arc<Vec<u8
   if !meta.is_file() {
     return None;
   }
-  let mode = if meta.permissions().mode() & 0o111 != 0 { 0o100755 } else { 0o100644 };
+  let mode = if meta.permissions().mode() & crate::manifest::OWNER_RUNS != 0 { 0o100755 } else { 0o100644 };
   Some((mode, std::sync::Arc::new(std::fs::read(&full).ok()?)))
 }
 
@@ -645,8 +645,12 @@ impl Repo {
   /// held out of the commit it stopped at, until each is added (eighth pass: one settled to the
   /// other writer's version was taken as added, and `commit` ended the stop with nothing added).
   fn unmerged(&self) -> std::collections::BTreeSet<Vec<u8>> {
-    let mut paths: std::collections::BTreeSet<Vec<u8>> =
-      std::fs::read_to_string(self.meta("git-unmerged")).unwrap_or_default().lines().filter_map(unhex).collect();
+    // A commit killed once it was the head was made with nothing unmerged, whatever note it left.
+    let mut paths: std::collections::BTreeSet<Vec<u8>> = if self.ws.index_ahead() {
+      Default::default()
+    } else {
+      std::fs::read_to_string(self.meta("git-unmerged")).unwrap_or_default().lines().filter_map(unhex).collect()
+    };
     if let Some((id, held)) = workspace::stopped_at(&self.ws.root) {
       let settled = self.settled(&id);
       paths.extend(held.into_iter().filter(|path| !settled.contains(path)));
@@ -765,7 +769,7 @@ impl Repo {
   /// again for its first CRLF).
   fn reads_as(&self, path: &[u8], entry: Entry, eols: &mut Option<crate::eol::Eols>) -> bool {
     match on_disk_as_is(&self.ws.root, path) {
-      Some((mode, bytes)) if mode == entry.mode => {
+      Some((mode, bytes)) if crate::manifest::same_mode(mode, entry.mode) => {
         let stored = match mode {
           MODE_LINK => None,
           _ => eols.get_or_insert_with(|| crate::eol::Eols::of_workspace(&self.ws.root, &self.store.dir)).to_store_at(
@@ -886,8 +890,31 @@ impl Repo {
     self.merging().is_some() || self.meta("git-unmerged").exists()
   }
 
+  /// The commit whose Git id is `oid`, deriving the Git ids of what this workspace stands on and
+  /// what it last saw of the ref where they are not known yet: commits a fetch or a sync brought
+  /// have none until something asks (fifty-ninth round: a commit fetched was "not a valid object
+  /// name" by its id until `origin/main` had been named once).
+  fn of_git_derived(&mut self, oid: &crate::store::GitOid) -> Option<Id> {
+    if let Some(id) = self.store.of_git(oid) {
+      return Some(id);
+    }
+    let tips: Vec<Id> = [self.ws.head, self.ws.base, self.ws.pushed, workspace::ref_as_seen(&self.ws)].into_iter().flatten().collect();
+    for tip in tips {
+      if crate::git::git_id_of(&mut self.store, &tip).is_ok()
+        && let Some(id) = self.store.of_git(oid)
+      {
+        return Some(id);
+      }
+    }
+    crate::git::by_git_id(&mut self.store, oid)
+  }
+
   /// The merge under way, if one stopped for conflicts: the commit being merged in, and the message its commit will carry.
   fn merging(&self) -> Option<(Id, String)> {
+    // A commit killed once it was the head concluded the merge, whatever note it left.
+    if self.ws.index_ahead() {
+      return None;
+    }
     let text = std::fs::read_to_string(self.meta("git-merge")).ok()?;
     let (id, message) = text.split_once('\n')?;
     Some((unhex(id).and_then(|b| Id::try_from(b).ok())?, message.to_string()))
@@ -896,6 +923,94 @@ impl Repo {
   fn end_merge(&self) {
     let _ = std::fs::remove_file(self.meta("git-merge"));
     let _ = std::fs::remove_file(self.meta("git-unmerged"));
+  }
+
+  /// What a `git reset` that leaves the files (`mode`: `soft` or `mixed`) is to make of HEAD and
+  /// the staging, written before it writes either (`workspace::resetting`).
+  fn note_reset(&self, mode: &str, was: Option<Id>, target: Option<Id>, staged: &Staged) -> Res<()> {
+    let id = |at: Option<Id>| at.map_or("-".to_string(), |at| hex(&at));
+    let branch = self.branch().map_or("-".to_string(), |name| hex(name.as_bytes()));
+    let (_, staging) = Repo::staged_noted(staged);
+    let mut text = format!("{mode}\n{}\n{}\n{branch}\n", id(was), id(target)).into_bytes();
+    text.extend(staging.unwrap_or_default());
+    crate::write_whole(&workspace::resetting(&self.ws), text)?;
+    crate::limits::die_at("reset-noted");
+    Ok(())
+  }
+
+  /// The `git reset` noted, as its mode (`soft`, `mixed`), the commit it left and the one it goes to.
+  fn noted_reset(&self) -> Option<(String, Option<Id>, Option<Id>)> {
+    let text = std::fs::read_to_string(workspace::resetting(&self.ws)).ok()?;
+    let mut lines = text.splitn(4, '\n');
+    let mode = lines.next()?.to_string();
+    let id = |line: Option<&str>| line.filter(|l| *l != "-").and_then(unhex).and_then(|b| Id::try_from(b).ok());
+    Some((mode, id(lines.next()), id(lines.next())))
+  }
+
+  /// Whether `git reset <args>` is the reset noted and cut short before HEAD moved: the same mode,
+  /// and from where HEAD still is, to the same commit. Finishing that one is all of it (ninety-
+  /// seventh round: run again, as a killed command is, it finished the one cut short and then
+  /// went back as far again).
+  fn is_noted_reset(&mut self, args: &[&str]) -> bool {
+    let Some((mode, was, target)) = self.noted_reset() else { return false };
+    let asked = args.iter().rev().find(|a| ["--hard", "--soft", "--mixed"].contains(a)).copied().unwrap_or("--mixed");
+    if asked.trim_start_matches("--") != mode || self.ws.head != was || args.contains(&"--") {
+      return false;
+    }
+    let given = positional("reset", args);
+    let to = match given.as_slice() {
+      [] => self.ws.head,
+      [spec] => self.resolve(spec).ok(),
+      _ => return false,
+    };
+    to.is_some() && to == target
+  }
+
+  /// Make the `git reset` noted, from where it was cut short or from its start: whatever of it was
+  /// written is written again as it was meant. `false` where none is noted. A note HEAD has moved
+  /// on from since (to neither the commit it left nor the one it went to) is given up.
+  fn finish_reset(&mut self) -> Res<bool> {
+    let noted = workspace::resetting(&self.ws);
+    let Ok(text) = std::fs::read_to_string(&noted) else { return Ok(false) };
+    let mut lines = text.splitn(5, '\n');
+    let mode = lines.next().unwrap_or_default().to_string();
+    let id = |line: Option<&str>| line.filter(|l| *l != "-").and_then(unhex).and_then(|b| Id::try_from(b).ok());
+    let (was, target) = (id(lines.next()), id(lines.next()));
+    let branch = lines.next().filter(|l| *l != "-").and_then(unhex).and_then(|b| String::from_utf8(b).ok());
+    let staging = lines.next().unwrap_or_default().as_bytes().to_vec();
+    if self.ws.head != was && self.ws.head != target {
+      let _ = std::fs::remove_file(&noted);
+      eprintln!("nv: a `git reset` cut short here was given up: HEAD has moved since, and what is staged is as it left it");
+      return Ok(true);
+    }
+    let staged_at = self.meta("git-staged");
+    if mode == "soft" {
+      // The index first, as the files do not move: killed before HEAD moved, what is staged is
+      // HEAD's own, and nothing is lost of it (ninetieth round: HEAD moved first, and killed then,
+      // the reset was a mixed one, and the commit made again left out the files it added).
+      crate::write_whole(&staged_at, &staging)?;
+      crate::limits::die_at("soft-reset-between");
+      if self.ws.head != target {
+        workspace::move_head(&mut self.store, &mut self.ws, target)?;
+      }
+    } else {
+      if self.ws.head != target {
+        workspace::move_head(&mut self.store, &mut self.ws, target)?;
+      }
+      crate::limits::die_at("mixed-reset-between");
+      crate::write_whole(&staged_at, &staging)?;
+      // The index is the commit's again: nothing is unmerged, and no merge is under way.
+      self.end_merge();
+    }
+    if let (Some(name), Some(target)) = (branch, target) {
+      let tip = self.branch_tip(&name);
+      if tip == was || tip == Some(target) {
+        self.store.set_ref(&format!("heads/{name}"), target)?;
+      }
+    }
+    crate::limits::die_at("reset-written");
+    let _ = std::fs::remove_file(&noted);
+    Ok(true)
   }
 
   fn set_staged(&self, staged: &Staged) -> Res<()> {
@@ -985,15 +1100,23 @@ impl Repo {
   /// it, and no part of it is empty or `.` (twenty-second round: `HEAD:d//a` was found as `d/a`).
   fn tree_path(&self, rev: &str, given: &str) -> Res<Vec<u8>> {
     let missing = || Fail { code: 128, message: format!("fatal: path '{given}' does not exist in '{rev}'") };
+    // Git asks the file system of the path as written, from the top: one that begins with `/` is
+    // looked for where it says (seventy-ninth round: a file `/a.txt` left at the root of the
+    // machine changed what Git said, and nv said otherwise).
+    let on_disk = || std::fs::symlink_metadata(self.ws.root.join(given)).is_ok();
     if given.starts_with('/') {
-      return Err(missing());
+      return Err(if on_disk() {
+        Fail { code: 128, message: format!("fatal: path '{given}' exists on disk, but not in '{rev}'") }
+      } else {
+        missing()
+      });
     }
     if given.starts_with("./") || given.starts_with("../") {
       self.inside(given).map_err(|f| if f.code == 128 { self.outside(given, false) } else { f })?;
     } else {
       let parts = given.strip_suffix('/').unwrap_or(given);
       if !parts.is_empty() && parts.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
-        return if std::fs::symlink_metadata(self.ws.root.join(given)).is_ok() {
+        return if on_disk() {
           Err(Fail { code: 128, message: format!("fatal: path '{given}' exists on disk, but not in '{rev}'") })
         } else {
           Err(missing())
@@ -1242,7 +1365,7 @@ impl Repo {
       if !self.all_named(name).is_empty() && ambiguous(name) {
         eprintln!("{REF_NAMED_AS_AN_ID}");
       }
-      unhex(name).and_then(|b| <[u8; 20]>::try_from(b).ok()).and_then(|oid| self.store.of_git(&oid))
+      unhex(name).and_then(|b| <[u8; 20]>::try_from(b).ok()).and_then(|oid| self.of_git_derived(&oid))
     } else if let Some((_, tip)) = self.named(name) {
       // A ref whose name is also the start of one object's id is the ref, and Git warns.
       if (4..40).contains(&name.len()) && hex && self.store.of_git_beginning(&name.to_ascii_lowercase()).len() == 1 {
@@ -1386,7 +1509,7 @@ impl Repo {
       let same = match (&new, in_index) {
         (Some((mode, bytes)), Some(entry)) => {
           let staged_here = staged.get(&path) == Some(&Some(entry));
-          if *mode == entry.mode && crate::store::object_id(Kind::Blob, bytes) == entry.id {
+          if crate::manifest::same_mode(*mode, entry.mode) && crate::store::object_id(Kind::Blob, bytes) == entry.id {
             // As staged, by its content under the rules as they are: Git's index takes the file's
             // stat data anew, and a rule changed later does not make it modified (thirtieth
             // round: nv read it again under the changed rule, and `commit -a` stored other bytes).
@@ -2929,6 +3052,8 @@ fn answered(args: &[String]) -> i32 {
   let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
   // An undo of a catching-up cut short has left files half written: nothing that writes goes on
   // from them until it is finished (third pass).
+  // The reset given is the one cut short, and finishing that is all of it.
+  let reset_finished = std::cell::Cell::new(false);
   let open = || {
     let mut repo = Repo::open(&at)?;
     let writes = WRITES.contains(&command.as_str());
@@ -2944,11 +3069,41 @@ fn answered(args: &[String]) -> i32 {
         );
       }
     }
+    // An abort of a merge cut short is finished by the abort again; nothing else that writes goes
+    // on from its half (ninety-first round: a commit concluded the merge with none of its changes).
+    if workspace::aborting(&repo.ws).exists() {
+      let again = command.as_str() == "merge" && rest.contains(&"--abort");
+      if !writes {
+        eprintln!("nv: {}; what is shown is half of it", workspace::ABORT_CUT_SHORT);
+      } else if !again {
+        return fatal(128, format!("fatal: {}", workspace::ABORT_CUT_SHORT));
+      }
+    }
+    // A reset killed between moving HEAD and what is staged is finished by a command that writes,
+    // and said by one that only looks (ninety-first round).
+    // `branch` and `tag` that make, move or remove a ref read HEAD as the reset left it: it is
+    // finished first (ninety-second round: a branch was made at the commit the reset left).
+    let names = matches!(command.as_str(), "branch" | "tag")
+      && rest.iter().any(|a| !a.starts_with('-') || matches!(*a, "-d" | "-D" | "-m" | "-M" | "-c" | "-C" | "-f" | "--delete" | "--force"))
+      && !rest.iter().any(|a| matches!(*a, "-l" | "--list" | "--contains" | "--merged" | "--no-merged" | "--points-at" | "--show-current"));
+    if workspace::resetting(&repo.ws).exists() {
+      if writes || names {
+        reset_finished.set(command.as_str() == "reset" && repo.is_noted_reset(&rest));
+        repo.finish_reset()?;
+        eprintln!("nv: finished the `git reset` that was cut short here");
+      } else {
+        eprintln!("nv: {}; what is shown is half of it", workspace::RESET_CUT_SHORT);
+      }
+    }
     // A commit killed once it was the head left what it staged noted as staged: a command that
     // writes lets go of it before it moves anything, as the commit would have (eighteenth round:
     // a `switch` carried it to another branch).
     if writes && repo.ws.index_ahead() {
       repo.set_staged(&repo.staged())?;
+      // And the merge it concluded (ninety-third round: its note stayed, and the next commit
+      // was a second, empty merge); then the commit's note goes, its entries in the index.
+      repo.end_merge();
+      workspace::ahead_kept(&repo.ws)?;
     }
     if workspace::undoing(&repo.ws).exists() {
       if writes {
@@ -3004,7 +3159,13 @@ fn answered(args: &[String]) -> i32 {
       "rm" => rm(open()?, &rest),
       "mv" => mv(open()?, &rest),
       "restore" => restore(open()?, &rest),
-      "reset" => reset(open()?, &rest),
+      "reset" => {
+        let repo = open()?;
+        if reset_finished.get() {
+          return Ok(0);
+        }
+        reset(repo, &rest)
+      }
       "commit" => commit(open()?, &rest),
       "status" => status(open()?, &rest),
       "log" => log(open()?, &rest),
@@ -4961,7 +5122,7 @@ fn mv(repo: Repo, args: &[&str]) -> Res<i32> {
         read_as.insert(moved.clone(), known);
         repo.noted_now.borrow_mut().insert(moved.clone());
       } else if let Some((mode, bytes)) = on_disk_as_is(&repo.ws.root, &moved)
-        && mode == entry.mode
+        && crate::manifest::same_mode(mode, entry.mode)
       {
         let stored = match mode {
           MODE_LINK => None,
@@ -5113,13 +5274,18 @@ fn put_back(repo: &mut Repo, given: &[&str], paths: &[Vec<u8>], verb: &str) -> R
   }
   // What is on disk and goes, recorded first as a state beside the commit (twenty-first round:
   // an edit put back was had back from nowhere).
-  let edited: Vec<(Vec<u8>, workspace::Kept)> = wanted
-    .iter()
-    .filter_map(|(path, _)| Some((path.clone(), states.get(path)?.disk.as_ref()?)))
-    .map(|(path, (mode, bytes))| (path, workspace::Kept::Bytes(*mode, bytes.clone())))
-    .collect();
+  let edited: Vec<(Vec<u8>, workspace::Kept)> =
+    wanted.iter().filter_map(|(path, _)| Some((path.clone(), kept(states.get(path)?)?))).collect();
+  // What each path held when it was looked at: what reaches it after that is kept as it is written over.
+  let looked = |states: &std::collections::BTreeMap<Vec<u8>, State>, path: &[u8]| {
+    states.get(path).and_then(|state| match &state.disk {
+      _ if state.disk_is_index => state.index,
+      Some((mode, bytes)) => Some(Entry { mode: *mode, id: crate::store::object_id(Kind::Blob, bytes) }),
+      None => None,
+    })
+  };
   workspace::keep_aside(&mut repo.store, &repo.ws, edited, crate::AUTHOR, &format!("what was on disk before `git {verb}`"))?;
-  workspace::write_entries(&mut repo.store, &repo.ws, &wanted)?;
+  workspace::write_entries(&mut repo.store, &repo.ws, &wanted, |path| looked(&states, path), verb)?;
   // An attributes file put back says anew what the others are: Git writes it before the files
   // after it and judges them by it (thirty-eighth round: a file the replaced rules called clean
   // was left as it was, and nv's own status then called it modified). Looked at again, once.
@@ -5133,21 +5299,28 @@ fn put_back(repo: &mut Repo, given: &[&str], paths: &[Vec<u8>], verb: &str) -> R
     .filter(|(path, state)| under(paths, path) && !state.disk_is_index && !wanted.iter().any(|(done, _)| done == *path))
     .filter_map(|(path, state)| Some((path.clone(), state.index?)))
     .collect();
-  let edited: Vec<(Vec<u8>, workspace::Kept)> = again
-    .iter()
-    .filter_map(|(path, _)| Some((path.clone(), states.get(path)?.disk.as_ref()?)))
-    .map(|(path, (mode, bytes))| (path, workspace::Kept::Bytes(*mode, bytes.clone())))
-    .collect();
+  let edited: Vec<(Vec<u8>, workspace::Kept)> =
+    again.iter().filter_map(|(path, _)| Some((path.clone(), kept(states.get(path)?)?))).collect();
   if !again.is_empty() {
     workspace::keep_aside(&mut repo.store, &repo.ws, edited, crate::AUTHOR, &format!("what was on disk before `git {verb}`"))?;
-    workspace::write_entries(&mut repo.store, &repo.ws, &again)?;
+    workspace::write_entries(&mut repo.store, &repo.ws, &again, |path| looked(&states, path), verb)?;
   }
   Ok(wanted.len() + again.len())
 }
 
-/// Of the tracked files, what is on disk and is not what the index has, and what the index has
-/// and the last commit does not: what a command that puts files back as committed discards. A
-/// file the index let go of is not among them, nor one gone from the disk.
+/// What a file put back as the index has loses of what the disk had: its bytes, or that it is
+/// gone (sixtieth round: the state kept had the edits and brought the removed files back).
+fn kept(state: &State) -> Option<workspace::Kept> {
+  match &state.disk {
+    Some((mode, bytes)) => Some(workspace::Kept::Bytes(*mode, bytes.clone())),
+    None if !state.disk_is_index && state.index.is_some() => Some(workspace::Kept::Gone),
+    None => None,
+  }
+}
+
+/// Of the tracked files, what is on disk and is not what the index has, what is gone from the
+/// disk, and what the index has and the last commit does not: what a command that puts files
+/// back as committed discards. A file the index let go of is not among them.
 fn discarded(states: &std::collections::BTreeMap<Vec<u8>, State>) -> Vec<(Vec<u8>, workspace::Kept)> {
   states
     .iter()
@@ -5155,9 +5328,48 @@ fn discarded(states: &std::collections::BTreeMap<Vec<u8>, State>) -> Vec<(Vec<u8
     .filter_map(|(path, state)| match (&state.disk, state.index) {
       (Some((mode, bytes)), _) => Some((path.clone(), workspace::Kept::Bytes(*mode, bytes.clone()))),
       (None, Some(index)) if state.disk_is_index && state.head != Some(index) => Some((path.clone(), workspace::Kept::Stored(index))),
+      (None, Some(_)) if !state.disk_is_index => Some((path.clone(), workspace::Kept::Gone)),
       _ => None,
     })
     .collect()
+}
+
+/// Of the commits a move to `tip` would make this workspace's own, not yet pushed, those it did
+/// not make: another workspace of the store made them, or took them in from the ref. Gone to, a
+/// push, a rebuild or a sync would take them for this workspace's work (fifty-seventh round, by
+/// `switch`; fifty-ninth, by `reset --hard origin/main` and by `merge` of another's branch).
+fn made_elsewhere(repo: &mut Repo, tip: Id) -> Res<Vec<String>> {
+  if repo.ws.remote.is_none() || Some(tip) == repo.ws.base {
+    return Ok(Vec::new());
+  }
+  // In a fork, the commits its parent made before the fork are the parent's: none of them is on
+  // the fork's line and not pushed (a fork of such a line is outside the safe range), so one
+  // that a move would make so is one the parent kept on another branch, set aside or reset away
+  // (sixty-second round: the fork went to it, and its amend put back what the parent took off
+  // the ref).
+  let operations = repo.ws.operations();
+  let forked_at = operations.iter().rposition(|(_, what, _)| what == "fork").map_or(0, |at| at + 1);
+  let made: std::collections::HashSet<String> =
+    operations[forked_at..].iter().filter(|(_, what, _)| what == "commit").map(|(_, _, id)| id.clone()).collect();
+  // Nor are those the workspace stands on now as its own, not yet pushed: the move makes them
+  // nothing they were not (seventy-fifth round: on a ref not there yet, going back to its own
+  // commit was refused for the commit the clone began at).
+  let already: std::collections::HashSet<Id> =
+    workspace::pending_of(&mut repo.store, repo.ws.base, repo.ws.pushed, repo.ws.start)?.into_iter().map(|(id, _)| id).collect();
+  Ok(
+    workspace::pending_of(&mut repo.store, Some(tip), repo.ws.pushed, repo.ws.start)?
+      .into_iter()
+      .filter(|(id, _)| !made.contains(&hex(id)) && !already.contains(id))
+      .map(|(id, _)| hex(&id)[..12].to_string())
+      .collect(),
+  )
+}
+
+fn made_elsewhere_said(name: &str, others: &[String]) -> String {
+  format!(
+    "fatal: '{name}' is at commits this workspace did not make ({}): another workspace of this store made them, or took them in from the ref. Gone to, they would be taken for this workspace's own, not yet pushed.\n`nv sync` takes in what the ref has, as this workspace's own sync.",
+    others.join(", ")
+  )
 }
 
 fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
@@ -5180,6 +5392,7 @@ fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
   {
     return Err(refusal);
   }
+  let given_name: Option<&str> = given.first().filter(|_| before_dashes > 0).copied();
   let target = match given.first().filter(|_| before_dashes > 0) {
     // With no `--` it must not be a file's name too.
     Some(spec) if explicit.is_none() && repo.resolve(spec).is_ok() && repo.names_on_disk(spec) => {
@@ -5213,6 +5426,13 @@ fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
   }
   let before = repo.ws.head;
   let target = target.or(before);
+  if let Some(to) = target {
+    let others = made_elsewhere(&mut repo, to)?;
+    if !others.is_empty() {
+      let name = given_name.unwrap_or("HEAD");
+      return fatal(128, made_elsewhere_said(name, &others));
+    }
+  }
   let root = |store: &mut Store, id: Option<Id>| id.map_or(Ok(None), |id| root_of(store, &id));
   // In a view, what is outside it is on no disk: a reset that keeps the files keeps no file there
   // to hold what the commit moved from had, and the commit after it would take that back, or
@@ -5243,6 +5463,7 @@ fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
       // none it is left as it is, and where the commit has another, nv does not write over it.
       let target_root = root(&mut repo.store, target)?;
       let mut let_go: Vec<(Vec<u8>, u32, std::sync::Arc<Vec<u8>>)> = Vec::new();
+      let mut let_go_under_a_file: Vec<(Vec<u8>, u32, std::sync::Arc<Vec<u8>>)> = Vec::new();
       let (mut checkout_eols, mut written_again): (Option<crate::eol::Eols>, Vec<(Vec<u8>, Entry)>) = (None, Vec::new());
       for (path, state) in &states {
         let (Some(_), None) = (state.head, state.index) else { continue };
@@ -5250,11 +5471,33 @@ fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
         // (seventeenth round: it was removed). Files let go of are few.
         let Some((mode, bytes)) = state.disk.clone().or_else(|| on_disk_as_is(&repo.ws.root, path)) else { continue };
         let path = path.clone();
-        let at = match target_root {
-          Some(root) => lookup(&mut repo.store, root, &path)?.filter(|e| !e.is_dir()),
+        let in_target = match target_root {
+          Some(root) => lookup(&mut repo.store, root, &path)?,
           None => None,
         };
+        let at = in_target.filter(|e| !e.is_dir());
+        // One whose directory the commit has as a file goes, as Git removes it to write that file
+        // (eighty-seventh round: nv wrote half the commit and stopped at the directory). It is
+        // kept first, with what else the reset discards.
+        let under_a_file = match target_root {
+          Some(root) => {
+            let mut under = false;
+            for (at, _) in path.iter().enumerate().filter(|(_, b)| **b == b'/') {
+              if lookup(&mut repo.store, root, &path[..at])?.is_some_and(|e| !e.is_dir()) {
+                under = true;
+                break;
+              }
+            }
+            under
+          }
+          None => false,
+        };
+        // So does one where the commit has a directory, as Git removes an untracked file in the way
+        // of a tracked one (ninety-second round: it was left in the way, the reset stopped at it,
+        // and the next command that wrote carried out the reset that had been refused).
+        let over_a_directory = in_target.is_some_and(|e| e.is_dir());
         match at {
+          None if under_a_file || over_a_directory => let_go_under_a_file.push((path, mode, bytes)),
           None => let_go.push((path, mode, bytes)),
           // The commit's content: Git checks it out all the same, by the rules as they are, which
           // may write it otherwise (fortieth round: nv left it with LF where Git writes CRLF).
@@ -5305,6 +5548,11 @@ fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
           (path, was)
         })
         .collect();
+      let mut going = going;
+      for (path, mode, bytes) in let_go_under_a_file {
+        going.push((path.clone(), Some((mode, crate::store::object_id(Kind::Blob, &bytes)))));
+        discarded.push((path, workspace::Kept::Bytes(mode, bytes)));
+      }
       let let_go: Vec<Vec<u8>> = let_go.into_iter().map(|(path, ..)| path).collect();
       let mut planned = workspace::reset_plan(&mut repo.store, &repo.ws, target.filter(|t| Some(*t) != before), &going, &let_go, &found)?;
       for (path, entry) in written_again {
@@ -5334,20 +5582,34 @@ fn reset(mut repo: Repo, args: &[&str]) -> Res<i32> {
       // Only HEAD moves. The index keeps saying what it said, which is now a difference from HEAD.
       let mut staged = repo.staged();
       let (from, to) = (root(&mut repo.store, target)?, root(&mut repo.store, before)?);
+      let mut moving = std::collections::BTreeSet::new();
       for (path, entry) in diff(&mut repo.store, from, to)? {
+        moving.insert(path.clone());
         staged.entry(path).or_insert(entry);
       }
-      workspace::move_head(&mut repo.store, &mut repo.ws, target)?;
-      // An entry the new HEAD agrees with is no longer a difference.
+      // An entry the new HEAD agrees with is no longer a difference: what the new HEAD has where
+      // it moves, what the index has elsewhere.
       let now = repo.ws.load_index();
-      staged.retain(|path, entry| now.get(path).map(|known| known.entry) != *entry);
-      repo.set_staged(&staged)?;
+      let mut agreed = Vec::new();
+      for (path, entry) in &staged {
+        let at_head = match moving.contains(path) {
+          true => from.map_or(Ok(None), |at| crate::manifest::lookup(&mut repo.store, at, path))?,
+          false => now.get(path).map(|known| known.entry),
+        };
+        if at_head == *entry {
+          agreed.push(path.clone());
+        }
+      }
+      for path in agreed {
+        staged.remove(&path);
+      }
+      let staged = repo.one_kind_per_name(&staged);
+      repo.note_reset("soft", before, target, &staged)?;
+      repo.finish_reset()?;
     }
     _ => {
-      workspace::move_head(&mut repo.store, &mut repo.ws, target)?;
-      repo.set_staged(&Staged::new())?;
-      // The index is the commit's again: nothing is unmerged, and no merge is under way.
-      repo.end_merge();
+      repo.note_reset("mixed", before, target, &Staged::new())?;
+      repo.finish_reset()?;
     }
   }
   if let (Some(name), Some(target)) = (repo.branch(), target) {
@@ -5710,8 +5972,28 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
   // A ref only goes forward: a commit it has is not made again. After a sync that could not
   // merge, that is someone else's commit, with this workspace's work on top as changes to commit;
   // after a push, this workspace's own, which the next push could not put anywhere.
-  if amend && repo.ws.head.is_some() && repo.ws.pushed == repo.ws.head {
+  // Nor below its tip, gone back to by a reset: a commit of the ref's that is not one of this
+  // workspace's not pushed (fifty-seventh round: the ref's first commit was amended after a reset,
+  // and every push and sync after was refused).
+  if amend
+    && let Some(head) = repo.ws.head
+    && repo.ws.pushed.is_some()
+    && (repo.ws.pushed == Some(head)
+      || repo
+        .ws
+        .base
+        .is_some_and(|base| !workspace::pending(&mut repo.store, &repo.ws).is_ok_and(|chain| chain.iter().any(|(id, _)| *id == base))))
+  {
     return fatal(128, "fatal: HEAD is on the ref -- cannot amend: the ref only goes forward.\nCommit the change as a new commit on top.");
+  }
+  // Nor is the commit the workspace was made at (a checkout of a store, a clone): other
+  // workspaces have it, and it may be on a ref this one has not heard from yet (fifty-second
+  // round: a checkout amended the ref's first commit, and stood on a history no ref reaches).
+  if amend && repo.ws.head.is_some() && repo.ws.start == repo.ws.head {
+    return fatal(
+      128,
+      "fatal: HEAD is the commit this workspace was made at, which other workspaces have and a ref may have -- cannot amend.\nCommit the change as a new commit on top.",
+    );
   }
   // And a commit a push carried may be on the ref without this workspace having heard.
   if amend && workspace::unheard_push(&repo.ws).is_some() {
@@ -5783,6 +6065,57 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
     out(said.as_bytes());
     return Ok(1);
   }
+  // An amend whose commit would change nothing against its parent is refused as Git refuses it,
+  // a merge's aside (eighty-seventh round: nv made the empty commit). What status then says is
+  // of the index against that parent, which is nothing staged.
+  if amend
+    && !allow_empty
+    && merging.is_none()
+    && let Some(previous) = previous.as_ref().filter(|previous| previous.parents.len() < 2)
+    && amended_to_nothing(&mut repo, previous, &changes)?
+  {
+    let (lines, mut untracked) = status_lines(&mut repo)?;
+    let mut lines: Vec<Line> = lines
+      .into_iter()
+      .filter(|l| l.unstaged != ' ')
+      .map(|mut l| {
+        l.staged = ' ';
+        l.path = repo.shown(&l.path);
+        l.from = None;
+        l
+      })
+      .collect();
+    lines.retain(|l| l.unstaged != 'U');
+    for path in &mut untracked {
+      *path = repo.shown(path);
+    }
+    let said = as_commit_says(long_status(&mut repo, &lines, &untracked)?);
+    // Its last line is what there is to commit, which is "No changes" to an amend; a root commit
+    // amended is an initial one.
+    let mut said: Vec<&str> = said.lines().collect();
+    said.pop();
+    let mut said = said.iter().map(|line| format!("{line}\n")).collect::<String>();
+    if previous.parents.is_empty()
+      && let Some(at) = said.find('\n')
+    {
+      said.insert_str(at + 1, "\nInitial commit\n\n");
+    }
+    said.push_str("No changes\n");
+    repo.set_staged(&staged_before)?;
+    notes_back(&notes_before)?;
+    if all {
+      repo.noted_now.take();
+      repo.refreshed.take();
+      repo.found_as_indexed.take();
+    } else {
+      repo.index_written(false)?;
+    }
+    eprint!(
+      "You asked to amend the most recent commit, but doing so would make\nit empty. You can repeat your command with --allow-empty, or you can\nremove the commit entirely with \"git reset HEAD^\".\n"
+    );
+    out(said.as_bytes());
+    return Ok(1);
+  }
   if let Some(refusal) = message_refused(&message) {
     repo.set_staged(&staged_before)?;
     notes_back(&notes_before)?;
@@ -5803,6 +6136,15 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
   // still what was staged (thirty-first round: nv carried the note of a file added in the second it
   // was written as one not believed, and an attribute changed after the commit made it modified,
   // where Git had it as committed).
+  // A name that is not UTF-8: Git commits it, and the server refuses every push of the commit
+  // and of those after it (fifty-sixth round). Refused, and left staged, as `nv commit` leaves it
+  // recorded.
+  if let Some((path, _)) = changes.iter().find(|(path, entry)| entry.is_some() && std::str::from_utf8(path).is_err()) {
+    return unsupported(format!(
+      "commit` of {}, a name that is not UTF-8: the server refuses a commit that has it",
+      String::from_utf8_lossy(&quoted(path, false))
+    ));
+  }
   let began = workspace::now_nanos();
   let notes = repo.notes();
   let mut eols = None;
@@ -5849,6 +6191,8 @@ fn commit(mut repo: Repo, args: &[&str]) -> Res<i32> {
   crate::limits::die_at("commit-all-made");
   repo.set_staged(&Staged::new())?;
   repo.advance(before, id)?;
+  crate::limits::die_at("commit-staging-spent");
+  workspace::ahead_let_go(&repo.ws);
   repo.index_written(false)?;
   let oid = repo.git_oid(&id)?;
   if !silent {
@@ -6110,6 +6454,28 @@ fn branch_line(repo: &mut Repo) -> Res<String> {
       format!("## {branch}...{name}{apart}\n")
     }
   })
+}
+
+/// Whether HEAD amended with `changes` (the index against HEAD) would have the tree of HEAD's
+/// first parent, or none where it has no parent: every path HEAD changed taken back, and nothing
+/// else changed.
+fn amended_to_nothing(repo: &mut Repo, head: &Commit, changes: &[Change]) -> Res<bool> {
+  let root = |store: &mut Store, id: Option<Id>| id.map_or(Ok(None), |id| root_of(store, &id));
+  let parent = root(&mut repo.store, head.parents.first().copied())?;
+  let at = root(&mut repo.store, repo.ws.head)?;
+  let in_parent = |store: &mut Store, path: &[u8]| -> Res<Option<Entry>> {
+    Ok(match parent {
+      Some(root) => lookup(store, root, path)?.filter(|e| !e.is_dir()),
+      None => None,
+    })
+  };
+  for (path, entry) in changes {
+    if in_parent(&mut repo.store, path)? != *entry {
+      return Ok(false);
+    }
+  }
+  let changed: std::collections::HashSet<&[u8]> = changes.iter().map(|(path, _)| path.as_slice()).collect();
+  Ok(diff(&mut repo.store, parent, at)?.iter().all(|(path, _)| changed.contains(path.as_slice())))
 }
 
 /// What `status` says, as a commit that finds nothing to commit says it: of a branch that has
@@ -9229,6 +9595,17 @@ fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> 
     if repo.branch_tip(name).is_some() {
       return fatal(128, format!("fatal: a branch named '{name}' already exists"));
     }
+    // Made at commits another workspace made or took in from the ref, a branch would make them
+    // this workspace's own, not yet pushed, as a reset to them would (sixtieth round: `switch -c
+    // t origin/main` after a fetch, and its commits rebuilt and pushed as this workspace's).
+    if let (Some(at), [from]) = (start, &plain[..])
+      && Some(at) != repo.ws.head
+    {
+      let others = made_elsewhere(&mut repo, at)?;
+      if !others.is_empty() {
+        return fatal(128, made_elsewhere_said(from, &others));
+      }
+    }
     crate::limits::pause_at("branch-looked");
     // Made from one of origin's branches, it follows that branch, as Git sets it up, whatever
     // its own name (second pass: it followed nothing, and `pull` was refused on it).
@@ -9338,6 +9715,15 @@ fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> 
     };
   };
   let already = repo.branch().as_deref() == Some(name);
+  // A branch another workspace of the store moved, to commits it made or took in from the ref:
+  // gone to, they would be this workspace's commits not pushed, and its own to rebuild, take
+  // back and push (fifty-seventh round: another writer's file, taken in by the other workspace,
+  // was taken off the ref by this one's commits, and nothing said whose it was). Git does not
+  // check out a branch another worktree has; nor is this one gone to.
+  let others = made_elsewhere(&mut repo, tip)?;
+  if !others.is_empty() {
+    return fatal(128, made_elsewhere_said(name, &others));
+  }
   let mut planned = switch_planned(&mut repo, tip, command)?;
   merge_left(&mut planned);
   planned.meta.push(Repo::branch_noted(name));
@@ -9361,7 +9747,7 @@ fn merge(repo: Repo, args: &[&str]) -> Res<i32> {
     if args.len() != 1 {
       return unsupported(format_args!("merge {}` (--abort with anything beside it, which Git refuses)", args.join(" ")));
     }
-    if repo.merging().is_none() {
+    if repo.merging().is_none() && !workspace::aborting(&repo.ws).exists() {
       return fatal(128, "fatal: There is no merge to abort (MERGE_HEAD missing).");
     }
     return abort_merge(repo);
@@ -9426,6 +9812,50 @@ fn merge_in(repo: &mut Repo, args: &[&str]) -> Res<i32> {
     return Ok(0);
   }
   let ahead = ancestors(&mut repo.store, theirs)?;
+  // Commits of the ref this workspace has not taken in are not merged in here: to its sync,
+  // push and rebuild they would be its own, not yet pushed, and made again on the ref's tip
+  // (fifty-eighth round: `merge origin/main`, then a sync, took back another writer's removal
+  // pushed since). A sync is how the ref's commits come in, as the ref's.
+  if repo.ws.remote.is_some()
+    && let Some(seen) = workspace::ref_as_seen(&repo.ws)
+    && Some(seen) != repo.ws.pushed
+  {
+    let taken = match repo.ws.pushed.or(repo.ws.start) {
+      Some(id) => ancestors(&mut repo.store, id)?,
+      None => Default::default(),
+    };
+    let refs = ancestors(&mut repo.store, seen)?;
+    if refs.iter().any(|id| ahead.contains(id) && !behind.contains(id) && !taken.contains(id)) {
+      return unsupported(format_args!(
+        "merge {name}` (it brings in commits of the ref this workspace has not taken in, which would be taken for its own; `nv sync` takes them in as the ref's)"
+      ));
+    }
+  }
+  // Nor commits another workspace of the store made or took in from the ref (fifty-ninth round:
+  // `merge main` of a checkout's branch whose `main` another workspace had synced; its commits
+  // were this one's to rebuild, and another writer's removal came back with them).
+  if repo.ws.remote.is_some() {
+    let taken = match repo.ws.pushed.or(repo.ws.start) {
+      Some(id) => ancestors(&mut repo.store, id)?,
+      None => Default::default(),
+    };
+    // In a fork, what the parent committed before the fork is the parent's, as for `made_elsewhere`
+    // (sixty-third round: a fork's `merge` of the parent's branch took the parent's commit for the
+    // fork's own, and the fork's amend put back what the parent had taken off the ref).
+    let operations = repo.ws.operations();
+    let forked_at = operations.iter().rposition(|(_, what, _)| what == "fork").map_or(0, |at| at + 1);
+    let made: std::collections::HashSet<String> =
+      operations[forked_at..].iter().filter(|(_, what, _)| what == "commit").map(|(_, _, id)| id.clone()).collect();
+    let mut others: Vec<String> = ahead
+      .iter()
+      .filter(|id| !behind.contains(*id) && !taken.contains(*id) && !made.contains(&hex(id.as_slice())))
+      .map(|id| hex(id.as_slice())[..12].to_string())
+      .collect();
+    if !others.is_empty() {
+      others.sort();
+      return fatal(128, made_elsewhere_said(name, &others));
+    }
+  }
   let root = |store: &mut Store, id: Option<Id>| id.map_or(Ok(None), |id| root_of(store, &id));
   // The base is the best common ancestor: one both have that no other they both have comes after
   // (twenty-third round: the first met walking back from theirs was taken, the root where the
@@ -9537,7 +9967,7 @@ fn merge_in(repo: &mut Repo, args: &[&str]) -> Res<i32> {
       .collect();
     let changes: Vec<Change> = back.iter().map(|(path, entry)| (path.clone(), Some(*entry))).collect();
     if !back.is_empty() && workspace::blocked(&mut repo.store, &repo.ws, &changes)?.is_empty() {
-      workspace::write_entries(&mut repo.store, &repo.ws, &back)?;
+      workspace::write_entries(&mut repo.store, &repo.ws, &back, |_| None, "merge")?;
     }
     // Named as the changes to the index are, a rename by where it went (thirty-second round: by
     // both of its paths).
@@ -9586,6 +10016,24 @@ fn merge_in(repo: &mut Repo, args: &[&str]) -> Res<i32> {
         if !quiet(args) {
           println!("Updating {}..{}", &repo.git_oid(&ours)?[..abbrev()], &repo.git_oid(&theirs)?[..abbrev()]);
         }
+        // In merge's words, which a checkout's are written in (seventy-first round).
+        let untracked = (
+          "The following untracked working tree files would be overwritten by checkout:",
+          "\nPlease move or remove them before you switch branches.",
+        );
+        let refusal = if let Some(paths) =
+          refusal.strip_prefix("Your local changes to the following files would be overwritten by checkout:")
+        {
+          format!(
+            "Your local changes to the following files would be overwritten by merge:{paths}\nPlease commit your changes or stash them before you merge."
+          )
+        } else if let Some(paths) = refusal.strip_prefix(untracked.0).and_then(|rest| rest.strip_suffix(untracked.1)) {
+          format!(
+            "The following untracked working tree files would be overwritten by merge:{paths}\nPlease move or remove them before you merge."
+          )
+        } else {
+          refusal
+        };
         return fatal(1, format!("error: {refusal}\nAborting"));
       }
     };
@@ -9955,10 +10403,13 @@ fn merge_in(repo: &mut Repo, args: &[&str]) -> Res<i32> {
   // A tracked file the merge has to write that was changed here and not committed: Git will not
   // start. An untracked one in the way is the next check's.
   let states = repo.states_of_tracked()?;
+  // And one that may not be read, that the file system says was changed (fifty-seventh round: it
+  // was left out of the look and written over).
+  let index = repo.ws.load_index();
   let in_the_way: Vec<String> = their_changes
     .iter()
     .map(|(p, _)| p)
-    .filter(|p| overwrites_in(&repo.ws.root, &states, p))
+    .filter(|p| overwrites_in(&repo.ws.root, &states, p) || workspace::unreadable_and_changed(&repo.ws, &index, p))
     .map(|p| String::from_utf8_lossy(p).into_owned())
     .collect();
   if !in_the_way.is_empty() {
@@ -10011,6 +10462,9 @@ fn merge_in(repo: &mut Repo, args: &[&str]) -> Res<i32> {
   utf8_warning(false);
   root_of(&mut repo.store, &id)?;
   repo.store.flush()?;
+  // This workspace's own, as every commit it makes is said to be before anything names it
+  // (fifty-eighth round: going back to the branch was refused as at a commit it did not make).
+  repo.ws.log_commits(&mut repo.store, &[id])?;
   // The commit is stored before the move that names it is noted.
   planned.head = Some(id);
   planned.refs.extend(repo.advance_noted(Some(ours), id)?);
@@ -10043,7 +10497,11 @@ fn stopped_merge(repo: &mut Repo, their_changes: &[Change]) -> Res<workspace::Mo
 /// added: the merge would not have started over an edit to a file it had to write.
 fn abort_merge(mut repo: Repo) -> Res<i32> {
   let staged = repo.staged();
-  let mut paths: Vec<Vec<u8>> = staged.keys().cloned().chain(repo.unmerged()).collect();
+  // An abort cut short is finished: what it was putting back, and what it was removing, are
+  // what it noted, whatever of the merge's state it had let go of (ninety-first round).
+  let noted = std::fs::read_to_string(workspace::aborting(&repo.ws)).unwrap_or_default();
+  let noted_as = |kind: &str| -> Vec<Vec<u8>> { noted.lines().filter_map(|line| line.strip_prefix(kind)).filter_map(unhex).collect() };
+  let mut paths: Vec<Vec<u8>> = staged.keys().cloned().chain(repo.unmerged()).chain(noted_as("p ")).collect();
   paths.sort();
   paths.dedup();
   let (found, _) = workspace::status(&repo.ws, workspace::Look::Everywhere)?;
@@ -10077,8 +10535,11 @@ fn abort_merge(mut repo: Repo) -> Res<i32> {
       ),
     );
   }
-  let going: Vec<Vec<u8>> =
+  let mut going: Vec<Vec<u8>> =
     paths.iter().filter(|path| states.get(*path).is_some_and(|state| state.head.is_none() && state.staged().is_some())).cloned().collect();
+  going.extend(noted_as("g ").into_iter().filter(|path| states.get(path).is_some_and(|state| state.head.is_none())));
+  going.sort();
+  going.dedup();
   // Only what the abort puts back is written: a file the merge did not touch is left as it is on
   // disk, gone or not (twenty-seventh round: a directory of one, made a file, was taken to be in
   // the way of writing it back).
@@ -10111,14 +10572,21 @@ fn abort_merge(mut repo: Repo) -> Res<i32> {
     })
     .collect();
   workspace::keep_aside(&mut repo.store, &repo.ws, kept, crate::AUTHOR, "what was on disk before `git merge --abort`")?;
+  let note: String =
+    paths.iter().map(|path| format!("p {}\n", hex(path))).chain(going.iter().map(|path| format!("g {}\n", hex(path)))).collect();
+  crate::write_whole(&workspace::aborting(&repo.ws), note)?;
+  crate::limits::die_at("abort-noted");
   for path in &going {
     workspace::unplace(&repo.ws.root, path);
   }
   repo.set_staged(&Staged::new())?;
+  crate::limits::die_at("abort-staging-let-go");
   repo.end_merge();
+  crate::limits::die_at("abort-merge-ended");
   if !paths.is_empty() {
     workspace::restore(&mut repo.store, &repo.ws, &paths)?;
   }
+  let _ = std::fs::remove_file(workspace::aborting(&repo.ws));
   Ok(0)
 }
 

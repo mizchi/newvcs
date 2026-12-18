@@ -739,7 +739,7 @@ mod tests {
     attributes.dedup();
 
     let verdicts = |name: &str, cases: &[Vec<u8>]| -> Vec<bool> {
-      let dir = std::env::temp_dir().join(format!("nv-fsck-cases-{}-{name}", std::process::id()));
+      let dir = crate::test_dir(&format!("nv-fsck-cases-{name}"));
       let _ = std::fs::remove_dir_all(&dir);
       let git = |args: &[&str], input: Option<&[u8]>| {
         use std::io::Write;

@@ -182,6 +182,51 @@ function counted<T>(r: object, run: () => T): { out: T; total: number; by: Map<s
   }
 }
 
+/// The plans SQLite makes for the statements `run` asks of the tables of what changed on a ref.
+function plansOf<T>(r: object, run: () => T): { out: T; plans: string[] } {
+  const inner = (r as { inner: object }).inner;
+  const sql = (inner as { ctx: { storage: { sql: { exec: (...a: unknown[]) => unknown } } } }).ctx.storage.sql;
+  const db = dbs.get(inner)!;
+  const exec = sql.exec;
+  const plans: string[] = [];
+  sql.exec = (...args: unknown[]) => {
+    const query = String(args[0]);
+    if (/^\s*SELECT/i.test(query) && /\bchanged(_folded)?\b/.test(query)) {
+      const values = args.slice(1).map((v) => (v instanceof ArrayBuffer ? new Uint8Array(v) : v));
+      for (const row of db.prepare(`EXPLAIN QUERY PLAN ${query}`).all(...(values as never[])) as { detail: string }[]) plans.push(row.detail);
+    }
+    return exec.apply(sql, args);
+  };
+  try {
+    return { out: run(), plans };
+  } finally {
+    sql.exec = exec;
+  }
+}
+
+test("a push from behind that clashes on many paths asks of each path by its own key", () => {
+  // Eighty-eighth round: the clash of a path and of the directories on its way under another
+  // spelling was one statement with an OR of them, which SQLite answered by reading every row the
+  // ref had changed: 8,000 clashing paths behind 8,000 changes took 11 s, and every other
+  // repository waited for it.
+  const r = repo();
+  const id = new Uint8Array(32).fill(7);
+  const placed = { id, pack: new Uint8Array(32).fill(200), at: 0, length: 10 };
+  const paths = Array.from({ length: 200 }, (_, i) => `d${i % 20}/f${i}`);
+  const commit = (parent: Uint8Array | null, message: string, mode = 0o100644) =>
+    encode({ parents: parent ? [parent] : [], rest: said(message), changes: paths.map((p) => ({ path: text(p), entry: { mode, id } })) });
+  const c1 = commit(null, "c1");
+  assert.equal(r.push("main", [c1], null, [placed]).status, "updated");
+  const c2 = commit(idOf(c1), "c2", 0o100755);
+  assert.equal(r.push("main", [c2], 0, [placed]).status, "updated");
+  const behind = encode({ parents: [idOf(c1)], rest: said("b"), changes: paths.map((p) => ({ path: text(p), entry: { mode: 0o100644, id: new Uint8Array(32).fill(9) } })) });
+  const placed9 = { ...placed, id: new Uint8Array(32).fill(9) };
+  const { out, plans } = plansOf(r, () => r.push("main", [behind], 0, [placed9]));
+  assert.equal(out.status, "conflict");
+  const byRefAlone = plans.filter((p) => (/^SCAN/.test(p) && p !== "SCAN CONSTANT ROW") || /\(ref=\?\)$/.test(p));
+  assert.deepEqual(byRefAlone, [], plans.join("\n"));
+});
+
 test("a push of one file to a ref with nothing set whole asks only what it needs", () => {
   const r = repo();
   const content = (n: number) => {
@@ -213,6 +258,33 @@ test("a push of one file to a ref with nothing set whole asks only what it needs
   assert.ok(behind.total <= 23, `${behind.total} statements:\n${say(behind)}`);
 });
 
+// Eighty-seventh round: a commit whose parent has `README` and that adds `readme` is no tree a
+// file system that folds case can hold, and was checked only on the tip it was put on. Where the
+// ref had removed `README` since, it landed rebased. The same for a directory. The commit is
+// checked against what changed since its parent too: a spelling of one of those is the same
+// file there, and the push is refused as one that touched it, for its sync to merge.
+test("a commit beside a spelling its parent has is refused, wherever the tip has gone since", () => {
+  for (const [held, twin] of [["README", "readme"], ["D/f", "d/f"], ["D/f", "d/g"], ["D", "d/g"]] as const) {
+    const r = repo();
+    const id = new Uint8Array(32).fill(5);
+    const placed = { id, pack: new Uint8Array(32).fill(205), at: 0, length: 10 };
+    const c0 = encode({ parents: [], rest: said("c0"), changes: [{ path: text(held), entry: { mode: 0o100644, id } }, { path: text("x"), entry: { mode: 0o100644, id } }] });
+    assert.equal(r.push("main", [c0], null, [placed]).status, "updated");
+    // On the tip: refused as it always was.
+    const onTip = encode({ parents: [idOf(c0)], rest: said("twin"), changes: [{ path: text(twin), entry: { mode: 0o100644, id } }] });
+    assert.throws(() => r.push("main", [onTip], null, []), /macOS and Windows take for/, `${held} ${twin} on the tip`);
+    // The ref removes what the parent had; the twin, on that parent, is not put on the new tip.
+    const gone = encode({ parents: [idOf(c0)], rest: said("gone"), changes: [{ path: text(held), entry: null }] });
+    assert.equal(r.push("main", [gone], null, []).status, "updated");
+    const behind = encode({ parents: [idOf(c0)], rest: said("twin behind"), changes: [{ path: text(twin), entry: { mode: 0o100644, id } }] });
+    const result = r.push("main", [behind], null, []);
+    assert.equal(result.status, "conflict", `${held} ${twin}: ${JSON.stringify(result)}`);
+    // A path that touches nothing the ref changed since lands as before.
+    const other = encode({ parents: [idOf(c0)], rest: said("other"), changes: [{ path: text("x"), entry: { mode: 0o100755, id } }] });
+    assert.equal(r.push("main", [other], null, []).status, "rebased", `${held} ${twin}`);
+  }
+});
+
 // Thirty-first round: one push of 2,000 paths 500 directories deep held the server for 98 s,
 // every other request waiting: each directory of each path was folded again from the root and
 // asked of SQLite again, though the paths shared them all. And one push of 50,000 paths that name
@@ -240,6 +312,51 @@ test("a push costs each path and each directory on their way once, however deep 
   // And what is spelled is what a push of each path by itself would have spelled.
   const twin = encode({ parents: [idOf(bytes)], rest: said("twin"), changes: [{ path: text(`${"d/".repeat(120)}D/x`), entry: { mode: 0o100644, id } }] });
   assert.throws(() => r.push("main", [twin], null, []), /macOS and Windows take for/);
+});
+
+// Sixtieth round: the same push put on a tip that moved since its base asked SQLite of every
+// directory of every path whether it had moved, and a union push asked it again, twice: 1,000
+// union paths 500 directories deep held every repository for 13 s, a plain push of 1,990 such
+// paths 9 s where on the tip it took 2.
+test("a push put on a moved tip, and its merge by union, cost each directory on their way once", () => {
+  const r = repo();
+  const id = (n: number) => new Uint8Array(32).fill(n);
+  const placed = (n: number) => ({ id: id(n), pack: new Uint8Array(32).fill(203), at: n * 10, length: 10 });
+  const deep = "d/".repeat(200);
+  const paths = Array.from({ length: 500 }, (_, i) => `${deep}f${i}`);
+  const rulesId = id(9);
+  const base = encode({
+    parents: [],
+    rest: said("base"),
+    changes: [{ path: text(".gitattributes"), entry: { mode: 0o100644, id: rulesId } }, ...paths.map((path) => ({ path: text(path), entry: { mode: 0o100644, id: id(1) } }))],
+  });
+  assert.equal(r.push("main", [base], null, [placed(1), placed(9)]).status, "updated");
+  // Another writer's push lands first: elsewhere, and then on the same paths.
+  const other = encode({ parents: [idOf(base)], rest: said("other"), changes: [{ path: text("o"), entry: { mode: 0o100644, id: id(2) } }] });
+  assert.equal(r.push("main", [other], null, [placed(2)]).status, "updated");
+  const mine = encode({ parents: [idOf(base)], rest: said("mine"), changes: paths.map((path) => ({ path: text(path), entry: { mode: 0o100644, id: id(3) } })) });
+  // A few statements for each path and each directory (it replaces what each path was), not one
+  // for each directory of each path: 102,055 before.
+  const pushed = counted(r, () => r.push("main", [mine], null, [placed(3)]));
+  assert.equal(pushed.out.status, "rebased");
+  assert.ok(pushed.total <= 5 * (500 + 200), `${pushed.total} statements:\n${most(pushed)}`);
+  // The same paths again, on a tip that changed them: refused, and then planned as a union merge.
+  const landed = Uint8Array.from((pushed.out as { commit: string }).commit.match(/../g)!.map((b) => parseInt(b, 16)));
+  const theirs = encode({ parents: [landed], rest: said("theirs"), changes: paths.map((path) => ({ path: text(path), entry: { mode: 0o100644, id: id(4) } })) });
+  assert.equal(r.push("main", [theirs], null, [placed(4)]).status, "updated");
+  const again = encode({ parents: [landed], rest: said("again"), changes: paths.map((path) => ({ path: text(path), entry: { mode: 0o100644, id: id(5) } })) });
+  const refused = counted(r, () => r.push("main", [again], null, [placed(5)]));
+  assert.equal(refused.out.status, "conflict");
+  assert.ok(refused.total <= 5 * (500 + 200), `${refused.total} statements:\n${most(refused)}`);
+  const hexed = (b: Uint8Array) => [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
+  const dirs = Array.from({ length: 200 }, (_, k) => "d/".repeat(k + 1).slice(0, -1));
+  const attested = {
+    union: paths.map((path) => ({ path, base: { mode: 0o100644, id: hexed(id(3)) } })),
+    attributes: [{ path: ".gitattributes", entry: { mode: 0o100644, id: hexed(rulesId) } }, ...dirs.map((d) => ({ path: `${d}/.gitattributes`, entry: null }))],
+  };
+  const planned = counted(r, () => r.unionPlan("main", [again], attested));
+  assert.ok(!("why" in planned.out), JSON.stringify(planned.out).slice(0, 200));
+  assert.ok(planned.total <= 5 * (500 + 200), `${planned.total} statements:\n${most(planned)}`);
 });
 
 test("a push of many paths runs fewer statements than it has paths", () => {

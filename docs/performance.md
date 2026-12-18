@@ -616,6 +616,56 @@ before the syncs, which add about 15 ms on this VM (see
 place of a sync for each file would cost what other processes have left
 unwritten, not what the restore wrote, and is not used.
 
+Since the fifty-ninth round a restore and a sync hold each file they are
+about to write over open from before they look at it to after they have
+put the new one in its place, so that a write made in between is kept
+rather than lost (see [Limitations](limitations.md)): one more open and
+`fstat` for each file written. On the same VM, the same 2,000 files
+restored to `base` (each run makes them afresh, so the files are in the
+page cache and the syncs are the cost), medians of eight runs interleaved
+with the binary from before the change: 196.5 ms before, 193.5 ms after.
+The extra open is within the noise.
+
+Since the sixtieth round they put each file in place by exchanging it
+with what is at the path (`renameat2` with `RENAME_EXCHANGE` on Linux),
+look at what came out, and remove it, so that a file renamed over the path
+in that window is kept too. On a 4-core Linux VM (ext4), 2,000 files of
+20 lines in 40 directories, each edited and snapshotted and then restored
+to `base`, medians of sixteen runs interleaved with the binary from before
+the change: 396.9 ms before, 400.2 ms after. Removing what came out at
+once, between one file's write and the next one's sync, cost 11% (411 ms
+before, 458 ms after): each removal went into what the next sync waited
+for. What comes out is removed once all the files are written, and a kill
+before that leaves it under `.nv/writing`, which the next command clears.
+
+Since the sixty-first round, while they exchange, they look at every
+directory of every file they put in place for a link, not once per
+directory: a directory made a link between two files was written through.
+The same 2,000 files on the same VM, this time busy with four other
+processes (load 7.7 on 4 cores), medians of sixteen runs interleaved with
+the binary from before the change: 672.6 ms before, 634.3 ms after. The
+extra `lstat`s are within the noise of a busy machine.
+
+Since the sixty-fifth round, each file is put in place from its directory
+opened one name at a time from the workspace's top (`openat` with
+`O_NOFOLLOW`), never through a path a link could stand in: a link made
+where a directory was, between the look and the write, was written through.
+2,000 files in 20 directories, each edited and restored to the first
+commit five times, on the 4-core Linux VM (load 0.9), two runs of each
+interleaved with the binary from before the change: 324 ms before and
+334 ms after, the mean of ten restores each (3%).
+
+Since the ninety-ninth round, each file put in place is read back and
+looked at twice before it is vouched for, and dated by the file system's
+own clock: an edit made just after nv put a file in place, its size kept
+and its time put back, was taken for nv's. 5,000 files in 50
+directories, restored to each of two states six times, on the 4-core
+Linux VM (ext4), two runs of each interleaved with the binary from
+before the change: medians of 1,018 and 1,028 ms before, 975 and 1,048
+ms after, within the noise. A checkout of 1,000 of them under ten
+directories took 19 to 21 ms with each (the first run of the old binary,
+30 ms, aside).
+
 ## Diffs as Git chooses them
 
 `nv git show`, `diff`, `log -p` and `blame` used a Myers diff of nv's own for

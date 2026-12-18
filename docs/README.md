@@ -10,6 +10,7 @@ The [README](../README.md) says what nv is, and [CONTRIBUTING](../CONTRIBUTING.m
 | [Writers that change files all day](agents.md) | recording as an agent writes: the hook, the watcher, checkpoints |
 | [Architecture](architecture.md) | diagrams of the parts and the code; the model (commits as changes, trees per directory, the store, workspaces); recording, pushing and catching up; one namespace and linked directories; why these choices |
 | [Performance](performance.md) | what was measured against Git and Jujutsu, on which machines, and the tuning on Linux |
+| [nv and Jujutsu](jj.md) | following changes without being told, many writers, conflicts and sharing a directory with Git, side by side |
 | [The server](server.md) | pushing at once, who may read and write, where contents are kept |
 | [Kills, crashes and waits](safety.md) | how long nv waits, what a machine that goes down keeps, the models checked against nv |
 | [Not done](limitations.md) | what is missing or known to differ |

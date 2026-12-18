@@ -7,7 +7,7 @@ import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import { zstdCompressSync } from "node:zlib";
 import { blake3 } from "@noble/hashes/blake3.js";
-import { blobIdOf, encode, hex, idOf, type Commit } from "../src/commit.ts";
+import { blobIdOf, encode, hex, idOf, type Commit, unhex } from "../src/commit.ts";
 import { bucket, crossing, registerWorkerd, storage, stub } from "./durable.ts";
 
 registerWorkerd();
@@ -475,7 +475,14 @@ test("a log is answered as it is read, from pages of the history", async () => {
     if (ids.length - from > 8192) assert.ok((calls.get("log") ?? 0) >= 2, "the history is asked for a page at a time");
     assert.ok((returned.get("log") ?? 0) < 1024 * 1024, `log handed back ${returned.get("log")} bytes in one call`);
   }
-  assert.deepEqual(await (await ask("/o/r/log/nothing")).json(), []);
+  // Sixty-seventh round: a ref that does not exist answered 200 `[]` whatever `after` said, where
+  // `since` said 404 and a position past a ref's end is 400.
+  // Sixty-eighth round: `divergent` answered 200 `[]` for those too.
+  for (const asked of ["log/nothing", "log/nothing?after=5", "log/MAIN", "log/main%2Fx?after=7", "divergent/nothing", "divergent/MAIN", "divergent/a..b"]) {
+    const answer = await ask(`/o/r/${asked}`);
+    assert.equal(answer.status, 404, asked);
+    assert.match(String(((await answer.json()) as { error: string }).error), /no such ref/);
+  }
 });
 
 test("an adoption of one large directory holds a few times its bytes, not an object for each entry", async () => {
@@ -699,6 +706,27 @@ test("a file below an adopted directory whose id is a directory's is refused, no
   assert.match(((await answer.json()) as { error: string }).error, /directory/);
 });
 
+test("an adoption names the files below a directory handed over before that the repository still lacks, and takes them over", async () => {
+  // Ninetieth round: a directory holding one handed over in an earlier adoption was answered with
+  // nothing missing, and a push setting it whole was then refused for a file below it.
+  const { ask } = server();
+  const lacking = text("never sent\n");
+  const inner = tree([["n.txt", 0o100644, blobIdOf(lacking)]]);
+  const outer = tree([["u", 0o040000, treeId(inner)]]);
+  const missingOf = async (path: string, body: Uint8Array) => {
+    const answer = await ask(path, { method: "POST", body });
+    assert.equal(answer.status, 200, await answer.clone().text());
+    return (await answer.json()) as { adopted: number; missing: string[] };
+  };
+  assert.deepEqual((await missingOf("/o/t/adopt/trees", frame(inner))).missing, [hex(blobIdOf(lacking))]);
+  assert.deepEqual((await missingOf("/o/t/adopt/trees", frame(outer))).missing, [hex(blobIdOf(lacking))]);
+  // And taken over from a repository that has it, as it would be with the directory below handed over too.
+  const first = commit(null, [["n.txt", lacking]]);
+  assert.equal((await ask("/o/s/push/main?after=0", { method: "POST", body: frame(first, lacking) })).status, 200);
+  assert.deepEqual(await missingOf("/o/t/adopt/trees?from=/o/s", frame(outer)), { adopted: 1, missing: [] });
+  assert.deepEqual((await missingOf("/o/t/adopt/trees", frame(outer))).missing, []);
+});
+
 test("a repository is named in lowercase letters, digits, `.`, `_` and `-`, and nothing is made under any other name", async () => {
   // Round 30: a repository was made under a name with a NUL, a line end, a space, a zero-width
   // space, a quote, a backslash or 3,000 letters in it, and `qé` and `qe` with a combining accent
@@ -780,4 +808,438 @@ test("a parameter is said once, and a push carries as many commits as it says", 
   assert.equal(short.status, 400);
   assert.match(((await short.json()) as { error: string }).error, /commits=4096.*1/);
   assert.equal((await (await ask("/o/r/refs/main")).json() as { seq: number }).seq, 1);
+});
+
+test("a union merge reads each content it needs once, and a pack a span at a time, however many paths have it", async () => {
+  // Fifty-seventh round: a merge of 1,000 paths read the bucket once for every path's every side,
+  // the same few contents thousands of times, and held every repository's requests for seconds.
+  const { ask, reads } = server();
+  const rules = text("* merge=union\n");
+  const [x, a, b] = [text("x\n"), text("x\nA\n"), text("x\nB\n")];
+  const names = Array.from({ length: 300 }, (_, i) => `f${String(i).padStart(4, "0")}`);
+  const base = commit(null, [[".gitattributes", rules], ...names.map((n): [string, Uint8Array] => [n, x])]);
+  assert.equal((await ask("/o/r/push/main", { method: "POST", body: frame(base, rules, x) })).status, 200);
+  assert.equal((await ask("/o/r/push/main", { method: "POST", body: frame(commit(idOf(base), names.map((n): [string, Uint8Array] => [n, a])), a) })).status, 200);
+  const stated = {
+    attributes: [{ path: ".gitattributes", entry: { mode: 0o100644, id: hex(blobIdOf(rules)) } }],
+    union: names.map((path) => ({ path, base: { mode: 0o100644, id: hex(blobIdOf(x)) } })),
+  };
+  const before = reads();
+  const pushed = await ask("/o/r/push/main?stated=1", { method: "POST", body: frame(commit(idOf(base), names.map((n): [string, Uint8Array] => [n, b])), text(JSON.stringify(stated)), b) });
+  const answer = (await pushed.json()) as { status?: string };
+  assert.equal(pushed.status, 200, JSON.stringify(answer));
+  assert.equal(answer.status, "rebased", JSON.stringify(answer));
+  assert.ok(reads() - before <= 8, `${reads() - before} reads of the bucket for a merge of 300 paths of 4 contents`);
+});
+
+test("the same push merged by union, sent eight times at once, lands once and each is told that landing", async () => {
+  // Fifty-ninth round: a writer that sent its push again before it heard back had it merged and
+  // landed eight times, each told another commit, and the list had its line eight times.
+  const { ask } = server();
+  const rules = text("list merge=union\n");
+  const [start, a, m] = [text("start\n"), text("start\na\n"), text("start\nm\n")];
+  const base = commit(null, [[".gitattributes", rules], ["list", start]]);
+  assert.equal((await ask("/o/r/push/main", { method: "POST", body: frame(base, rules, start) })).status, 200);
+  assert.equal((await ask("/o/r/push/main", { method: "POST", body: frame(commit(idOf(base), [["list", a]]), a) })).status, 200);
+  const stated = {
+    attributes: [{ path: ".gitattributes", entry: { mode: 0o100644, id: hex(blobIdOf(rules)) } }],
+    union: [{ path: "list", base: { mode: 0o100644, id: hex(blobIdOf(start)) } }],
+  };
+  const body = frame(commit(idOf(base), [["list", m]]), text(JSON.stringify(stated)), m);
+  const answers = await Promise.all(
+    Array.from({ length: 8 }, async () => {
+      const pushed = await ask("/o/r/push/main?stated=1", { method: "POST", body });
+      return { status: pushed.status, answer: (await pushed.json()) as { commit?: string } };
+    }),
+  );
+  assert.deepEqual(answers.map((a) => a.status), Array(8).fill(200), JSON.stringify(answers));
+  const landed = new Set(answers.map((a) => a.answer.commit));
+  assert.equal(landed.size, 1, `landed as ${[...landed].join(", ")}`);
+  const refs = (await (await ask("/o/r/refs/main")).json()) as { seq: number };
+  assert.equal(refs.seq, 3, "the same push landed more than once");
+});
+
+test("a push refused once the server has merged it by union is not kept aside", async () => {
+  // Seventy-fourth round: a chain that clashed only on a union path was kept aside as a conflict
+  // there, then merged, and refused as it landed (a name beside one the ref has in another case,
+  // or the key taken back meanwhile): the answer said refused, and the push stayed kept aside,
+  // its commits and contents readable, as a conflict on a path the server merges.
+  for (const how of ["folded name", "key taken back"]) {
+    const { ask, calls, watch, object } = server();
+    const rules = text("list merge=union\n");
+    const [start, a, m, r] = [text("start\n"), text("start\na\n"), text("start\nm\n"), text("r\n")];
+    const base = commit(null, [[".gitattributes", rules], ["list", start], ["README", r]]);
+    assert.equal((await ask("/o/r/push/main", { method: "POST", body: frame(base, rules, start, r) })).status, 200);
+    assert.equal((await ask("/o/r/push/main", { method: "POST", body: frame(commit(idOf(base), [["list", a]]), a) })).status, 200);
+    const { key } = (await (await ask("/o/r/keys/w?may=write", { method: "POST" })).json()) as { key: string };
+    const stated = {
+      attributes: [{ path: ".gitattributes", entry: { mode: 0o100644, id: hex(blobIdOf(rules)) } }],
+      union: [{ path: "list", base: { mode: 0o100644, id: hex(blobIdOf(start)) } }],
+    };
+    const u = commit(idOf(base), [["list", m]], "u");
+    const chain = how === "folded name" ? [u, commit(idOf(u), [["readme", r]], "b")] : [u];
+    // Taken back as the merge is about to land: after the push was kept aside as a conflict.
+    let revoked = false;
+    if (how === "key taken back") {
+      watch.crossing = () => {
+        if (revoked || calls.get("landMerged") !== 1) return;
+        revoked = true;
+        void object("o/r").revoke("w");
+      };
+    }
+    const pushed = await ask(`/o/r/push/main?stated=1&commits=${chain.length}`, { method: "POST", body: frame(...chain, text(JSON.stringify(stated)), m, ...(chain.length > 1 ? [r] : [])), key });
+    watch.crossing = null;
+    assert.equal(revoked, how === "key taken back");
+    assert.equal(pushed.status, how === "folded name" ? 400 : 403, `${how}: ${await pushed.clone().text()}`);
+    const aside = (await (await ask("/o/r/divergent/main")).json()) as unknown[];
+    assert.deepEqual(aside, [], `${how}: a refused push is kept aside: ${JSON.stringify(aside)}`);
+  }
+});
+
+test("a push not heard back from is withdrawn: landed, it says so, and not landed, it never lands", async () => {
+  // Seventy-fourth round: a push killed before it was heard back from, and its commit taken back
+  // since (a reset past it), was sent again as it was noted: the commit taken back landed on the
+  // ref. The workspace asks instead whether it landed, and where it did not, that it never does,
+  // the first sending still on its way included.
+  // Seventy-fifth round: by the sending, not by the commit alone. Withdrawn by its commit, the
+  // same commit pushed again, by the workspace or by another of the store's, or by anybody with a
+  // key that writes, was refused for ever; a key that writes could withdraw a push of somebody
+  // else's it had seen the id of; and what a withdrawn sending carried was put in the repository.
+  const { ask, calls, watch, object } = server();
+  const rules = text("list merge=union\n");
+  const [start, a, m] = [text("start\n"), text("start\na\n"), text("start\nm\n")];
+  const base = commit(null, [[".gitattributes", rules], ["list", start]]);
+  assert.equal((await ask("/o/r/push/main", { method: "POST", body: frame(base, rules, start) })).status, 200);
+  const sending = (n: number) => n.toString(16).padStart(32, "0");
+  const withdraw = async (id: Uint8Array, by: string, key?: string, more = "") => {
+    const answer = await ask(`/o/r/withdraw/main?sent=${hex(id)}&sending=${by}${more}`, { method: "POST", ...(key ? { key } : {}) });
+    return { status: answer.status, body: (await answer.json()) as { landed?: boolean; withdrawn?: boolean; onRef?: boolean; error?: string } };
+  };
+  // Landed: it says so, and the push sent again gets the answer it got.
+  const landed = commit(idOf(base), [["list", a]], "landed");
+  const first = await ask(`/o/r/push/main?after=1&sending=${sending(1)}`, { method: "POST", body: frame(landed, a) });
+  assert.equal(first.status, 200);
+  const firstSaid = (await first.json()) as { commit: string; seq: number };
+  assert.deepEqual(await withdraw(idOf(landed), sending(1)), { status: 200, body: { landed: true } });
+  const again = await ask(`/o/r/push/main?after=1&sending=${sending(1)}`, { method: "POST", body: frame(landed, a) });
+  assert.equal(again.status, 200);
+  const againSaid = (await again.json()) as { commit: string; seq: number };
+  assert.deepEqual([againSaid.commit, againSaid.seq], [firstSaid.commit, firstSaid.seq]);
+  // Not landed: withdrawn, and the sending, arriving after, is refused, and the ref is as it was;
+  // nor is what it carried the repository's to read.
+  const tip = async () => ((await (await ask("/o/r/refs/main")).json()) as { tip: string }).tip;
+  const before = await tip();
+  const secret = text("never\n");
+  const never = commit(idOf(landed), [["other", secret]], "never");
+  assert.deepEqual(await withdraw(idOf(never), sending(2)), { status: 200, body: { withdrawn: true } });
+  assert.deepEqual(await withdraw(idOf(never), sending(2)), { status: 200, body: { withdrawn: true } }, "asked twice, the same answer");
+  const late = await ask(`/o/r/push/main?after=2&sending=${sending(2)}`, { method: "POST", body: frame(never, secret) });
+  assert.equal(late.status, 409);
+  assert.equal(((await late.json()) as { status: string }).status, "withdrawn");
+  assert.equal(await tip(), before);
+  assert.equal((await ask(`/o/r/objects/${hex(blobIdOf(secret))}`)).status, 404, "what a withdrawn sending carried is not the repository's");
+  // Another sending of the same commit is not that sending: it lands.
+  const other = await ask(`/o/r/push/main?after=2&sending=${sending(3)}`, { method: "POST", body: frame(never, secret) });
+  assert.equal(other.status, 200, await other.clone().text());
+  // Asked of a commit the ref has that no push ended with: landed, not withdrawn, by the sending
+  // that carried it. By another, the commit is on the ref and that sending never lands, and the
+  // answer says both (ninety-sixth round: two writers made one commit object; the one whose
+  // sending never came was told it had landed, and took the other's change off the ref).
+  const [x1, x2] = [text("x1\n"), text("x2\n")];
+  const mid = commit(idOf(never), [["x", x1]], "mid");
+  const end = commit(idOf(mid), [["x", x2]], "end");
+  assert.equal((await ask(`/o/r/push/main?after=3&commits=2&sending=${sending(4)}`, { method: "POST", body: frame(mid, end, x1, x2) })).status, 200);
+  assert.deepEqual(await withdraw(idOf(mid), sending(4)), { status: 200, body: { landed: true } });
+  assert.deepEqual(await withdraw(idOf(mid), sending(5)), { status: 200, body: { withdrawn: true, onRef: true } });
+  assert.deepEqual(await withdraw(idOf(end), sending(5)), { status: 200, body: { withdrawn: true, onRef: true } });
+  assert.deepEqual(await withdraw(idOf(end), sending(4)), { status: 200, body: { landed: true } });
+  // Pushed again, by the sending that landed it and by another: the same answer, and to the other
+  // that the commits on the ref are another sending's (ninety-eighth round: the other writer was
+  // told its push landed them, and took them back off the ref as its own).
+  const pushedAgain = async (by: string) =>
+    (await (await ask(`/o/r/push/main?after=3&commits=2&sending=${by}`, { method: "POST", body: frame(mid, end, x1, x2) })).json()) as {
+      status: string;
+      commit: string;
+      theirs?: boolean;
+    };
+  const [own, twin] = [await pushedAgain(sending(4)), await pushedAgain(sending(6))];
+  assert.deepEqual([own.status, own.commit, own.theirs], ["updated", hex(idOf(end)), undefined]);
+  assert.deepEqual([twin.status, twin.commit, twin.theirs], ["updated", hex(idOf(end)), true]);
+  assert.equal(againSaid.commit && (againSaid as { theirs?: boolean }).theirs, undefined, "a sending's own push again is its own");
+  // Landed with no sending named (a client before sendings): landed, whoever asks.
+  const [y1] = [text("y1\n")];
+  const plain = commit(idOf(end), [["y", y1]], "plain");
+  assert.equal((await ask(`/o/r/push/main?after=5`, { method: "POST", body: frame(plain, y1) })).status, 200);
+  assert.deepEqual(await withdraw(idOf(plain), sending(8)), { status: 200, body: { landed: true } });
+  // A ref started on a commit of another: the parent its first commit brings along was never
+  // landed on it, by any sending (ninety-seventh round: asked by a sending that sent nothing, the
+  // start's parent was answered landed, and a workspace would take it back as its own).
+  const on = async (ref: string, id: Uint8Array, by: string) => {
+    const answer = await ask(`/o/r/withdraw/${ref}?sent=${hex(id)}&sending=${by}`, { method: "POST" });
+    return { status: answer.status, body: await answer.json() };
+  };
+  const z = text("z\n");
+  const n = commit(idOf(plain), [["z", z]], "n");
+  assert.equal((await ask(`/o/r/push/dev?after=0&sending=${sending(9)}`, { method: "POST", body: frame(n, z) })).status, 200);
+  assert.deepEqual(await on("dev", idOf(n), sending(9)), { status: 200, body: { landed: true } });
+  assert.deepEqual(await on("dev", idOf(n), sending(10)), { status: 200, body: { withdrawn: true, onRef: true } });
+  assert.deepEqual(await on("dev", idOf(plain), sending(10)), { status: 200, body: { withdrawn: true } });
+  assert.equal((await ask(`/o/r/push/dev2?after=0&sending=${sending(11)}`, { method: "POST", body: frame(plain) })).status, 200);
+  assert.deepEqual(await on("dev2", idOf(end), sending(12)), { status: 200, body: { withdrawn: true } });
+  const now = await tip();
+  // Withdrawn while the server merges it by union: not landed either, and not kept aside.
+  const stated = {
+    attributes: [{ path: ".gitattributes", entry: { mode: 0o100644, id: hex(blobIdOf(rules)) } }],
+    union: [{ path: "list", base: { mode: 0o100644, id: hex(blobIdOf(start)) } }],
+  };
+  const merging = commit(idOf(base), [["list", m]], "merging");
+  let withdrawn = false;
+  watch.crossing = () => {
+    if (withdrawn || calls.get("landMerged") !== 1) return;
+    withdrawn = true;
+    void object("o/r").withdraw(null, "main", idOf(merging), unhex(sending(6)));
+  };
+  const merged = await ask(`/o/r/push/main?after=1&stated=1&sending=${sending(6)}`, { method: "POST", body: frame(merging, text(JSON.stringify(stated)), m) });
+  watch.crossing = null;
+  assert.ok(withdrawn);
+  assert.equal(merged.status, 409, await merged.clone().text());
+  assert.equal(((await merged.json()) as { status: string }).status, "withdrawn");
+  assert.equal(await tip(), now);
+  assert.deepEqual(await (await ask("/o/r/divergent/main")).json(), []);
+  // Only a key that may push may withdraw a push, and the id is a commit's, the sending 16 bytes.
+  const { key } = (await (await ask("/o/r/keys/r?may=read", { method: "POST" })).json()) as { key: string };
+  const x = idOf(commit(idOf(base), [["x", m]], "x"));
+  assert.equal((await withdraw(x, sending(7), key)).status, 403);
+  assert.equal((await ask("/o/r/withdraw/main?sent=zz&sending=" + sending(7), { method: "POST" })).status, 400);
+  assert.equal((await ask(`/o/r/withdraw/main?sent=${hex(x)}`, { method: "POST" })).status, 400, "no sending");
+  assert.equal((await ask(`/o/r/withdraw/main?sent=${hex(x)}&sending=zz`, { method: "POST" })).status, 400);
+  assert.equal((await withdraw(x, sending(7), undefined, "&other=1")).status, 400, "a parameter it does not take");
+  assert.equal((await ask(`/o/r/withdraw/main?sent=${hex(x)}&sending=${sending(7)}`, { method: "POST", body: "x" })).status, 400, "a body");
+  assert.equal((await ask(`/o/r/withdraw/MAIN?sent=${hex(x)}&sending=${sending(7)}`, { method: "POST" })).status, 400, "a ref no push may begin");
+  assert.equal((await ask(`/o/r/withdraw/main?sent=${hex(x)}&sending=${sending(7)}`)).status, 405);
+});
+
+test("which commits on a ref a workspace's sendings landed, asked of the server; a push sent again gets the commits it got", async () => {
+  // Ninety-ninth round: a push of [d1, d2], d1 landed already by another writer's push of the same
+  // commit object, was answered with d2 alone, and sent again with both, as if it had landed d1;
+  // and a workspace that took the ids it sent for its own took d1 back off the ref, the other
+  // writer's change with it. Which of the commits on a ref were landed there by one of its own
+  // sendings is the server's to say: it knows each sending by the name the workspace gave it, and
+  // the workspace keeps the names of its own.
+  const { ask } = server();
+  const sending = (n: number) => n.toString(16).padStart(32, "0");
+  const [y, z, o, w] = [text("y\n"), text("z\n"), text("o\n"), text("w\n")];
+  const base = commit(null, [["a", text("a\n")]]);
+  assert.equal((await ask("/o/r/push/main", { method: "POST", body: frame(base, text("a\n")) })).status, 200);
+  const own = async (ref: string, sendings: string[], ids: Uint8Array[], key?: string) => {
+    const answer = await ask(`/o/r/own/${ref}`, { method: "POST", body: [...sendings, ...ids.map(hex)].join("\n") + "\n", ...(key ? { key } : {}) });
+    return { status: answer.status, body: (await answer.json()) as { own?: string[]; error?: string } };
+  };
+  const d1 = commit(idOf(base), [["y", y]], "d1");
+  const d2 = commit(idOf(d1), [["z", z]], "d2");
+  assert.equal((await ask(`/o/r/push/main?after=1&sending=${sending(1)}`, { method: "POST", body: frame(d1, y) })).status, 200);
+  const pushed = async () =>
+    (await (await ask(`/o/r/push/main?after=1&commits=2&sending=${sending(2)}`, { method: "POST", body: frame(d1, d2, y, z) })).json()) as { status: string; commits: string[] };
+  const [first, again] = [await pushed(), await pushed()];
+  assert.deepEqual(first.commits, [hex(idOf(d2))]);
+  assert.deepEqual(again.commits, first.commits, "sent again, the answer it got");
+  assert.deepEqual(await own("main", [sending(2)], [idOf(d1), idOf(d2)]), { status: 200, body: { own: [hex(idOf(d2))] } });
+  assert.deepEqual(await own("main", [sending(1)], [idOf(d1), idOf(d2)]), { status: 200, body: { own: [hex(idOf(d1))] } });
+  assert.deepEqual(await own("main", [sending(1), sending(2)], [idOf(d2), idOf(d1)]), { status: 200, body: { own: [hex(idOf(d2)), hex(idOf(d1))] } });
+  assert.deepEqual(await own("main", [sending(3)], [idOf(d1), idOf(d2)]), { status: 200, body: { own: [] } });
+  // A sending that landed is not withdrawn, by whichever of its commits it is asked after: by the
+  // first, another writer's, it was answered withdrawn, and was then refused when sent again.
+  const withdrawn = async (id: Uint8Array, by: string) => (await ask(`/o/r/withdraw/main?sent=${hex(id)}&sending=${by}`, { method: "POST" })).json();
+  assert.deepEqual(await withdrawn(idOf(d1), sending(2)), { landed: true });
+  assert.deepEqual((await pushed()).commits, first.commits, "sent again after, the answer it got");
+  // On another ref, nothing of this one's: a sending is asked after on the ref it went to.
+  assert.equal((await ask(`/o/r/push/dev?after=0&commits=2&sending=${sending(4)}`, { method: "POST", body: frame(d1, d2) })).status, 200);
+  assert.deepEqual(await own("dev", [sending(2)], [idOf(d1), idOf(d2)]), { status: 200, body: { own: [] } });
+  assert.deepEqual(await own("dev", [sending(4)], [idOf(d1), idOf(d2)]), { status: 200, body: { own: [hex(idOf(d1)), hex(idOf(d2))] } });
+  assert.deepEqual(await own("main", [sending(4)], [idOf(d1), idOf(d2)]), { status: 200, body: { own: [] } });
+  // Landed on a newer tip, under ids of the server's making: those are its own.
+  const other = commit(idOf(d2), [["o", o]], "other");
+  assert.equal((await ask(`/o/r/push/main?after=3&sending=${sending(5)}`, { method: "POST", body: frame(other, o) })).status, 200);
+  const late = commit(idOf(d2), [["w", w]], "late");
+  const moved = (await (await ask(`/o/r/push/main?after=3&sending=${sending(6)}`, { method: "POST", body: frame(late, w) })).json()) as { status: string; commit: string };
+  assert.equal(moved.status, "rebased");
+  assert.deepEqual(await own("main", [sending(6)], [unhex(moved.commit), idOf(other)]), { status: 200, body: { own: [moved.commit] } });
+  // Withdrawn, a sending landed nothing.
+  const never = commit(unhex(moved.commit), [["n", text("n\n")]], "never");
+  assert.equal((await ask(`/o/r/withdraw/main?sent=${hex(idOf(never))}&sending=${sending(7)}`, { method: "POST" })).status, 200);
+  assert.deepEqual(await own("main", [sending(7)], [idOf(never)]), { status: 200, body: { own: [] } });
+  // A key that reads may ask; what is asked is held to the form of sendings and ids.
+  const { key } = (await (await ask("/o/r/keys/r?may=read", { method: "POST" })).json()) as { key: string };
+  assert.equal((await own("main", [sending(2)], [idOf(d2)], key)).status, 200);
+  assert.equal((await ask("/o/r/own/main", { method: "POST", body: "zz\n" })).status, 400);
+  assert.equal((await ask("/o/r/own/main", { method: "GET" })).status, 405);
+  assert.equal((await ask("/o/r/own/a..b", { method: "POST", body: "" })).status, 400);
+  assert.deepEqual(await own("MAIN", [sending(2)], [idOf(d2)]), { status: 200, body: { own: [] } });
+  assert.equal((await ask("/o/r/own/main?x=1", { method: "POST", body: "" })).status, 400);
+});
+
+test("a sending is withdrawn whole, whichever of its commits names it, and landed on a newer tip is landed", async () => {
+  // Seventy-sixth round: withdrawn by a commit in its middle, a sending still landed, its first
+  // commit on the ref under a 200; and a push made again on a newer tip, asked after by a commit
+  // of it as it was sent, was answered withdrawn and its sending refused nothing after.
+  const { ask } = server();
+  const sending = (n: number) => n.toString(16).padStart(32, "0");
+  const withdraw = async (id: Uint8Array, by: string) => {
+    const answer = await ask(`/o/r/withdraw/main?sent=${hex(id)}&sending=${by}`, { method: "POST" });
+    return { status: answer.status, body: (await answer.json()) as { landed?: boolean; withdrawn?: boolean } };
+  };
+  const tip = async () => ((await (await ask("/o/r/refs/main")).json()) as { tip: string }).tip;
+  const start = text("start\n");
+  const base = commit(null, [["a", start]]);
+  assert.equal((await ask("/o/r/push/main", { method: "POST", body: frame(base, start) })).status, 200);
+  // Withdrawn by its first commit before it came: none of it lands.
+  const [n1, n2] = [text("n1\n"), text("n2\n")];
+  const m1 = commit(idOf(base), [["n", n1]], "m1");
+  const m2 = commit(idOf(m1), [["n", n2]], "m2");
+  assert.deepEqual(await withdraw(idOf(m1), sending(1)), { status: 200, body: { withdrawn: true } });
+  const late = await ask(`/o/r/push/main?after=1&commits=2&sending=${sending(1)}`, { method: "POST", body: frame(m1, m2, n1, n2) });
+  assert.equal(late.status, 409, await late.clone().text());
+  assert.equal(((await late.json()) as { status: string }).status, "withdrawn");
+  assert.equal(await tip(), hex(idOf(base)));
+  // Another writer moves the ref; a push of two commits lands on its tip, made again.
+  const q = text("q\n");
+  assert.equal((await ask(`/o/r/push/main?after=1&sending=${sending(2)}`, { method: "POST", body: frame(commit(idOf(base), [["q", q]], "q"), q) })).status, 200);
+  const [p1, p2] = [text("p1\n"), text("p2\n")];
+  const k1 = commit(idOf(base), [["p", p1]], "k1");
+  const k2 = commit(idOf(k1), [["p", p2]], "k2");
+  const moved = await ask(`/o/r/push/main?after=1&commits=2&sending=${sending(3)}`, { method: "POST", body: frame(k1, k2, p1, p2) });
+  assert.equal(moved.status, 200, await moved.clone().text());
+  assert.equal(((await moved.json()) as { status: string }).status, "rebased");
+  const now = await tip();
+  for (const sent of [k1, k2]) assert.deepEqual(await withdraw(idOf(sent), sending(3)), { status: 200, body: { landed: true } }, "landed on a newer tip");
+  const again = await ask(`/o/r/push/main?after=1&commits=2&sending=${sending(3)}`, { method: "POST", body: frame(k1, k2, p1, p2) });
+  assert.equal(again.status, 200, "the same sending again gets the answer it got");
+  assert.equal(await tip(), now);
+  // Refused as a conflict and kept aside, then withdrawn: not kept aside any more.
+  const clash = commit(idOf(base), [["q", text("mine\n")]], "clash");
+  const refused = await ask(`/o/r/push/main?after=1&sending=${sending(4)}`, { method: "POST", body: frame(clash, text("mine\n")) });
+  assert.equal(refused.status, 409, await refused.clone().text());
+  assert.equal(((await (await ask("/o/r/divergent/main")).json()) as unknown[]).length, 1);
+  assert.deepEqual(await withdraw(idOf(clash), sending(4)), { status: 200, body: { withdrawn: true } });
+  assert.deepEqual(await (await ask("/o/r/divergent/main")).json(), []);
+  assert.equal((await ask(`/o/r/commits/${hex(idOf(clash))}`)).status, 404);
+});
+
+test("an answer to since with contents inline lets other requests go between its commits", async () => {
+  // Seventy-fourth round: one `since?after=0&inline=1` over commits of 100,000 paths held every
+  // repository's requests for 2.2 s in one stretch, where the same without `inline` let them go
+  // between its pages: each commit was decoded, and each of its changes looked at, at a go.
+  const { ask } = server();
+  const contents = Array.from({ length: 50 }, (_, i) => text(`${i}\n`));
+  let parent: Uint8Array | null = null;
+  for (let k = 0; k < 3; k++) {
+    const files = Array.from({ length: 30_000 }, (_, i): [string, Uint8Array] => [`d${i % 300}/f${k}_${i}`, contents[i % 50]!]);
+    const c = commit(parent, files, `many${k}`);
+    const pushed = await ask(`/o/r/push/main?after=${k}`, { method: "POST", body: frame(c, ...(k === 0 ? contents : [])) });
+    assert.equal(pushed.status, 200, await pushed.clone().text());
+    parent = idOf(c);
+  }
+  let ticks = 0;
+  let ticking = true;
+  const tick = () => {
+    if (!ticking) return;
+    ticks++;
+    setTimeout(tick, 0);
+  };
+  setTimeout(tick, 0);
+  let before: number;
+  try {
+    const asked = await ask("/o/r/since/main?after=0&inline=1048576");
+    assert.equal(asked.status, 200);
+    before = ticks;
+    const answer = new Uint8Array(await asked.arrayBuffer());
+    // The answer reads the commits as they were kept, all of them.
+    const length = new DataView(answer.buffer).getUint32(0, true);
+    const said = JSON.parse(new TextDecoder().decode(answer.subarray(4, 4 + length))) as { since: { seq: number }[] };
+    assert.deepEqual(said.since.map((s) => s.seq), [1, 2, 3]);
+    // And the contents the commits name come after it, the fifty of them.
+    assert.ok(answer.length > 4 + length);
+  } finally {
+    ticking = false;
+  }
+  assert.ok(before >= 4, `other work had ${before} turns while the answer was worked out`);
+});
+
+test("a push of many directories set whole reads what the ref holds set whole by its index, not all of it for each", async () => {
+  // Eightieth round: each directory a push set took out what the ref held set whole at and below
+  // its path in one statement whose `OR` SQLite could not answer by the table's key: it read every
+  // directory the ref held set whole, for each one the push set. 20,000 such directories took
+  // 17 s, 40,000 took 62 s, every other repository waiting, and a push of 1,000 on a ref holding
+  // 20,000 took three times what it took on a ref holding none.
+  const { ask, object } = server();
+  const file = text("c\n");
+  const first = commit(null, [["readme", file]]);
+  assert.equal((await ask("/o/r/push/main?after=0", { method: "POST", body: frame(first, file) })).status, 200);
+  const directory = tree([["c.txt", 0o100644, blobIdOf(file)]]);
+  assert.deepEqual(await (await ask("/o/r/adopt/trees", { method: "POST", body: frame(directory) })).json(), { adopted: 0, missing: [] });
+  const linking = (parent: Uint8Array, from: number) =>
+    encode({ parents: [parent], rest: said(`links ${from}`), changes: Array.from({ length: 200 }, (_, i) => ({ path: text(`l${from + i}`), entry: { mode: 0o40000, id: treeId(directory) } })) });
+  const one = linking(idOf(first), 0);
+  assert.equal((await ask("/o/r/push/main?after=1", { method: "POST", body: frame(one) })).status, 200);
+  // How SQLite answers each statement of the second push.
+  const held = (object("o/r") as unknown as { inner: { ctx: { storage: ReturnType<typeof storage> } } }).inner.ctx.storage;
+  const exec = held.sql.exec;
+  // Each statement that reads every directory the ref holds set whole (a scan, or a search by the
+  // ref alone), and how many times it ran.
+  const whole = new Map<string, number>();
+  held.sql.exec = <T>(query: string, ...args: unknown[]) => {
+    if (/^\s*(SELECT|DELETE|UPDATE|INSERT)/i.test(query) && !query.includes(";")) {
+      for (const row of held.db.prepare(`EXPLAIN QUERY PLAN ${query}`).all(...(args.map((a) => (a instanceof ArrayBuffer ? new Uint8Array(a) : a)) as never[])) as { detail: string }[]) {
+        if (/^SCAN ref_dirs\b|^SEARCH ref_dirs USING PRIMARY KEY \(ref=\?\)$/.test(row.detail)) {
+          const key = query.replace(/\s+/g, " ");
+          whole.set(key, (whole.get(key) ?? 0) + 1);
+        }
+      }
+    }
+    return exec.call(held.sql, query, ...args) as never;
+  };
+  try {
+    const two = linking(idOf(one), 200);
+    assert.equal((await ask("/o/r/push/main?after=2", { method: "POST", body: frame(two) })).status, 200);
+  } finally {
+    held.sql.exec = exec;
+  }
+  // Once a push, where the push asks what the ref holds in all, and never once for each directory.
+  assert.deepEqual(
+    [...whole].filter(([, n]) => n > 1),
+    [],
+  );
+});
+
+test("a push that sets a directory whole carries only the files of it, by name, refused before any is hashed", async () => {
+  // Eighty-ninth round: what a push may carry beside what its commits name was counted as the
+  // files below each directory it sets, once per path, and not held to their names: one link to
+  // a tree of 3,000 directories, each the same tree of 64 files, made room for 192,000 contents
+  // nothing named; 190,000 of them were hashed and kept, readable by id, while every other
+  // repository waited 4 s.
+  const { ask } = server();
+  const files = Array.from({ length: 4 }, (_, i) => text(`file ${i}\n`));
+  const leaf = tree(files.map((f, i) => [`f${i}`, 0o100644, blobIdOf(f)] as [string, number, Uint8Array]));
+  const top = tree(Array.from({ length: 50 }, (_, i) => [`d${i}`, 0o40000, treeId(leaf)] as [string, number, Uint8Array]));
+  assert.equal((await ask("/o/w/adopt/trees", { method: "POST", body: frame(top, leaf) })).status, 200);
+  const setting = (extra: [string, Uint8Array][] = []) =>
+    encode({
+      parents: [],
+      rest: said("set"),
+      changes: [{ path: text("lib"), entry: { mode: 0o40000, id: treeId(top) } }, ...extra.map(([path, bytes]) => ({ path: text(path), entry: { mode: 0o100644, id: blobIdOf(bytes) } }))],
+    } satisfies Commit);
+  // Many nothing names, past the four files the directory holds: refused by count, unread.
+  const strays = Array.from({ length: 150 }, (_, i) => text(`stray ${i}\n`));
+  const many = await ask("/o/w/push/main?after=0", { method: "POST", body: frame(setting(), ...files, ...strays) });
+  assert.equal(many.status, 413, await many.clone().text());
+  assert.match(((await many.json()) as { error: string }).error, /contents its commits name/);
+  // One, within the count of what the push may carry: refused by name.
+  const one = await ask("/o/w/push/main?after=0", { method: "POST", body: frame(setting([["a", text("a\n")]]), text("a\n"), files[0]!, text("stray\n")) });
+  assert.equal(one.status, 400, await one.clone().text());
+  assert.match(((await one.json()) as { error: string }).error, /no commit of the push names/);
+  assert.equal((await ask(`/o/w/objects/${hex(blobIdOf(text("stray\n")))}`)).status, 404);
+  assert.equal((await ask("/o/w/refs/main")).status, 404);
+  // The files of the directory, and what the commit names: taken.
+  const taken = await ask("/o/w/push/main?after=0", { method: "POST", body: frame(setting([["a", text("a\n")]]), text("a\n"), ...files) });
+  assert.equal(taken.status, 200, await taken.clone().text());
 });

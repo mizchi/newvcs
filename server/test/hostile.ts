@@ -142,7 +142,7 @@ const names: [string, Uint8Array][] = [
 for (const [what, name] of names) {
   const bad = tree([0o100755, name, blobIdOf(payload)]);
   assert.equal((await adopt(bad)).status, 400, `a tree naming an entry that is ${what} was taken`);
-  const refused = await push("main", commit(before.tip, [{ path: text("d"), entry: { mode: 0o40000, id: treeId(bad) } }]), payload);
+  const refused = await push("main", commit(before.tip, [{ path: text("d"), entry: { mode: 0o40000, id: treeId(bad) } }]));
   assert.equal(refused.status, 400, `a commit setting a directory named ${what} was taken`);
 }
 // Two entries of one name, entries out of order, and modes no file has.
@@ -153,10 +153,14 @@ assert.equal((await adopt(tree([0o104755, text("m"), blobIdOf(payload)]))).statu
 assert.deepEqual(await tip(), (await tip()));
 // A directory's id given to a file, and a file's to a directory: refused, and the ref can still be synced.
 const ok = tree([0o100644, text("in.txt"), blobIdOf(good)]);
+// One directory named twice: refused as that, not as a circle (eighty-fifth round).
+const named2 = await adopt(ok, ok);
+assert.equal(named2.status, 400);
+assert.match(((await named2.json()) as { error: string }).error, /more than once/);
 assert.equal((await adopt(ok)).status, 200);
 const now = await tip();
 assert.equal((await push("main", commit(now.tip, [{ path: text("f.txt"), entry: { mode: 0o100644, id: treeId(ok) } }]))).status, 400);
-assert.equal((await push("main", commit(now.tip, [{ path: text("g"), entry: { mode: 0o40000, id: blobIdOf(payload) } }]), payload)).status, 400);
+assert.equal((await push("main", commit(now.tip, [{ path: text("g"), entry: { mode: 0o40000, id: blobIdOf(payload) } }]))).status, 400);
 assert.deepEqual(await tip(), now);
 const honest = (await (await push("main", commit(now.tip, [{ path: text("d"), entry: { mode: 0o40000, id: treeId(ok) } }]))).json()) as { status: string };
 assert.equal(honest.status, "updated");

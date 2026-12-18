@@ -139,6 +139,33 @@ export function decode(bytes: Uint8Array): Commit {
   return { parents, rest, changes };
 }
 
+/// The changes of a commit the server checked with `decode` when it came in and has kept since:
+/// read and nothing more. An answer reads every commit it sends, and checking each again would
+/// hold the one thread all requests share (seventy-fourth round: 165 ms for 30,000 changes).
+export function changesOf(bytes: Uint8Array): Change[] {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let at = 0;
+  const u32 = () => {
+    if (at + 4 > bytes.length) throw new Error("a commit object is cut short");
+    at += 4;
+    return view.getUint32(at - 4, true);
+  };
+  const parents = u32();
+  at += 32 * parents;
+  const rest = u32();
+  at += rest;
+  const changes: Change[] = [];
+  for (let n = u32(); n > 0; n--) {
+    const length = u32();
+    const path = bytes.subarray(at, (at += length));
+    const kind = bytes[at++];
+    const entry = kind === 1 ? { mode: u32(), id: bytes.subarray(at, (at += 32)) } : null;
+    changes.push({ path, entry });
+  }
+  if (at !== bytes.length) throw new Error("a commit object is not as it was kept");
+  return changes;
+}
+
 /// What follows a commit's tree and parents in Git's commit (`commit::rest_ok` on the other side):
 /// an author line first, and in the header, up to the first empty line, no `tree` or `parent` line
 /// and no NUL. What else Git's header may hold (a committer, an encoding, a signature) is kept.
@@ -167,7 +194,9 @@ export function headerAsGitTakes(rest: Uint8Array): boolean {
       break;
     }
   }
-  if ((end < 0 && rest[rest.length - 1] !== 10) || !restOk(rest)) return false;
+  // Nor a NUL anywhere, the message included: Git's commit refuses one and its `fsck --strict`
+  // calls it `nulInCommit` (sixty-third round: one was taken, and the history failed fsck).
+  if ((end < 0 && rest[rest.length - 1] !== 10) || !restOk(rest) || rest.includes(0)) return false;
   const header = new TextDecoder("latin1").decode(rest.subarray(0, end < 0 ? rest.length : end));
   const lines = header.replace(/\n$/, "").split("\n");
   // The date as Git's fsck reads it: spaces and tabs before it (the thirteenth round's third

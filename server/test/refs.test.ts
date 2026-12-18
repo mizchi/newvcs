@@ -13,7 +13,7 @@ import { blobIdOf, decode, encode, hex, idOf, type Commit } from "../src/commit.
 import { bucket, registerWorkerd, storage, stub } from "./durable.ts";
 
 registerWorkerd();
-const { Repo } = await import("../src/repo.ts");
+const { Repo, STARTS_MAX } = await import("../src/repo.ts");
 const worker = (await import("../src/index.ts")).default;
 
 const KEY = "refs-test-key-not-a-secret";
@@ -194,6 +194,39 @@ test("a signed commit the server merges by union is put on the tip unsigned, and
   }
 });
 
+test("a statement of union paths is what nv writes, keys and all, or it is refused", async () => {
+  // Seventy-fourth round: a statement with a byte-order mark before it, or with a key nv never
+  // writes (`__proto__` among them), was taken; what comes in is checked, all of it.
+  const rules = "f merge=union\n";
+  const entry = (body: string) => ({ mode: 0o100644, id: hex(blobIdOf(text(body))) });
+  const stated = { attributes: [{ path: ".gitattributes", entry: entry(rules) }], union: [{ path: "f", base: entry("base\n") }] };
+  const said = JSON.stringify(stated);
+  const cases: [string, Uint8Array, number][] = [
+    ["a byte-order mark first", joined([Uint8Array.of(0xef, 0xbb, 0xbf), text(said)]), 400],
+    ["a __proto__ key", text(`${said.slice(0, -1)},"__proto__":{"union":[]}}`), 400],
+    ["another key", text(`${said.slice(0, -1)},"merged":[]}`), 400],
+    ["another key in a path's statement", text(said.replace('"path":"f"', '"path":"f","why":1')), 400],
+    ["another key in an entry", text(said.replace('"mode":33188,', '"mode":33188,"kind":"blob",')), 400],
+    // Seventy-fifth round: spellings nv never writes were taken, and a path stated twice was
+    // answered 409 and kept aside, as a clash on a path the server would merge.
+    ["a key twice", text(`{"union":[],${said.slice(1)}`), 400],
+    ["a mode as 33188.0", text(said.replaceAll('"mode":33188', '"mode":33188.0')), 400],
+    ["a space nv does not write", text(said.replace('"union":', '"union": ')), 400],
+    ["a path stated twice", text(JSON.stringify({ ...stated, union: [...stated.union, ...stated.union] })), 400],
+    ["a rule stated twice", text(JSON.stringify({ ...stated, attributes: [...stated.attributes, ...stated.attributes] })), 400],
+    ["as nv writes it", text(said), 200],
+  ];
+  for (const [why, statement, status] of cases) {
+    const repo = fresh();
+    const base = await landed(repo, "main", [commit(null, [[".gitattributes", rules], ["f", "base\n"]])], [rules, "base\n"]);
+    await landed(repo, "main", [commit(base, [["f", "base\ntheirs\n"]])], ["base\ntheirs\n"]);
+    const mine = commit(base, [["f", "base\nmine\n"]]);
+    const parts = [mine, statement, ...["base\nmine\n", rules, "base\n"].map((b) => joined([Uint8Array.of(0), text(b)]))];
+    const response = await call(`${repo}/push/main?commits=1&z=1&stated=1`, { method: "POST", body: frame(parts) });
+    assert.equal(response.status, status, `${why}: ${await response.text()}`);
+  }
+});
+
 test("a union push to a ref started on another ref's commit is merged on that commit's base and rules, not the pusher's word", async () => {
   // Thirty-seventh round: on such a ref the base and the rules the pusher stated were taken as
   // said, though the commit the ref began on says what they were. A base with the other writer's
@@ -281,4 +314,174 @@ test("a ref started on a commit with a directory set whole holds what is below i
   await refused(repo, "branch", [commit(b1, [["d/s/R", "x\n"]])], ["x\n"], /`d\/s\/r`/, "`d/s/R` beside the linked `d/s/r`");
   await refused(repo, "branch", [commit(b1, [["d/s/R2", null]])], [], /removes `d\/s\/R2`, which the ref does not have/, "the removal of what main added after");
   await landed(repo, "branch", [commit(b1, [["d/s/r", null], ["d/s/r2", "2\n"]])], ["2\n"]);
+});
+
+// Eighty-second round: a ref started on a commit, where the ref it came from changed a directory
+// as one path after that commit, held what was below the directory as the change that set it
+// left it, or nothing where no change had set it: the files changed below it before the commit
+// were forgotten. It took `L/d/Z` beside `L/d/z`, refused the removal of `L/d/z`, and below a link
+// took the removal of `L/d/x`, which the commit no longer had.
+test("a ref started before a directory was changed as one path holds what was below it then", async () => {
+  const blob = (s: string) => blobIdOf(text(s));
+  const tree = (entries: [string, number, Uint8Array][]) => joined(entries.flatMap(([name, mode, id]) => [u32(mode), u32(text(name).length), text(name), id]));
+  const treeId = (bytes: Uint8Array) => blake3(joined([Uint8Array.of(2), bytes]));
+  const dd = tree([["x", 0o100644, blob("c\n")]]);
+  const sub = tree([["d", 0o40000, treeId(dd)]]);
+  const set = (parent: Uint8Array | null, path: string, mode: number, id: Uint8Array) =>
+    encode({ parents: parent ? [parent] : [], rest: text(`author t <t@example.com> ${++n} +0000\ncommitter t <t@example.com> ${n} +0000\n\nm${n}\n`), changes: [{ path: text(path), entry: { mode, id } }] });
+  const ways: [string, (p: Uint8Array) => Uint8Array, (p: Uint8Array) => Uint8Array, string[]][] = [
+    ["plain, L made a file", (p) => commit(p, [["L/d/x", "c\n"]]), (p) => commit(p, [["L", "c\n"]]), ["c\n"]],
+    ["plain, L/d removed as one path", (p) => commit(p, [["L/d/x", "c\n"]]), (p) => commit(p, [["L/d", null]]), []],
+    ["a link, set again the same", (p) => set(p, "L", 0o40000, treeId(sub)), (p) => set(p, "L", 0o40000, treeId(sub)), ["c\n"]],
+    ["a link, L made a file", (p) => set(p, "L", 0o40000, treeId(sub)), (p) => commit(p, [["L", "c\n"]]), ["c\n"]],
+  ];
+  for (const [what, first, then, bodies] of ways) {
+    const repo = fresh();
+    assert.equal((await call(`${repo}/adopt/trees`, { method: "POST", body: frame([dd, sub]) })).status, 200);
+    const t0 = await landed(repo, "main", [commit(null, [["top", "t\n"]])], ["t\n"]);
+    const t1 = await landed(repo, "main", [first(t0)], ["c\n"]);
+    const c = await landed(repo, "main", [commit(t1, [["L/d/z", "c\n"], ["L/d/x", null]])], ["c\n"]);
+    await landed(repo, "main", [then(c)], bodies);
+    let k = 0;
+    const on = async () => `f${++k}`;
+    await refused(repo, await on(), [commit(c, [["L/d/Z", "c\n"]])], ["c\n"], /`L\/d\/z`/, `${what}: \`L/d/Z\` beside the \`L/d/z\` the commit has`);
+    await refused(repo, await on(), [commit(c, [["L/d/x", null]])], [], /removes `L\/d\/x`, which the ref does not have/, `${what}: the removal of \`L/d/x\`, which the commit had removed`);
+    await landed(repo, await on(), [commit(c, [["L/d/z", null]])], []);
+    await landed(repo, await on(), [commit(c, [["L/d/X", "c\n"]])], ["c\n"]);
+  }
+});
+
+// And a file the ref it came from made a directory after that commit, by a change below it: the
+// file went with the directory's spellings, and the new ref took `A` beside the `a` the
+// commit has, and refused its removal.
+test("a ref started before a file was made a directory below it holds the file", async () => {
+  const repo = fresh();
+  const c = await landed(repo, "main", [commit(null, [["a", "a\n"], ["k", "k\n"]])], ["a\n", "k\n"]);
+  await landed(repo, "main", [commit(c, [["a/D", "d\n"]])], ["d\n"]);
+  await refused(repo, "f1", [commit(c, [["A", "x\n"]])], ["x\n"], /`a`/, "`A` beside the `a` the commit has");
+  await landed(repo, "f2", [commit(c, [["a", null]])], []);
+});
+
+// Eighty-third round: a commit that made `N/D` a file and removed what was below it, in one
+// commit, and the ref it came from removed `N/D` after: a ref started on the commit put the
+// removal below back after the file, as if it came later, and forgot the file. It refused the
+// removal of `N/D` and took `N/d` beside it.
+test("a ref started on a commit that set a file where it removed what was below holds the file", async () => {
+  for (const [what, set, gone] of [
+    ["N/D made a file", "N/D", "N/D"],
+    ["N made a file", "N", "N"],
+  ] as const) {
+    const repo = fresh();
+    const t0 = await landed(repo, "main", [commit(null, [["N/D/x", "c\n"]])], ["c\n"]);
+    const c = await landed(repo, "main", [commit(t0, [["N/D/x", null], [set, "c\n"]])], ["c\n"]);
+    await landed(repo, "main", [commit(c, [[gone, null]])], []);
+    await refused(repo, "f1", [commit(c, [[set.replace(/[^/]+$/, (last) => last.toLowerCase()), "x\n"]])], ["x\n"], new RegExp(`\`${set}\``), `${what}: a twin beside the file the commit has`);
+    await landed(repo, "f2", [commit(c, [[set, null]])], []);
+  }
+});
+
+// Eighty-fifth round: a file `x`, then a path below it (which makes `x` a directory without the
+// commit saying so), then commit C removed what was below: C has no `x`. Once the ref it came from
+// changed something below `x` after C, a ref started on C held the file `x` again: its removal
+// landed as nothing, and `X` was refused beside it. So within a ref started on a commit, and
+// inside a directory set whole.
+test("a ref started on a commit holds no file a path set below it since took away", async () => {
+  for (const [what, below, later] of [
+    ["later below x", "x/x/Y", "x/b"],
+    ["later x/b at depth 1", "x/Y", "x/b"],
+  ] as const) {
+    const repo = fresh();
+    const t0 = await landed(repo, "main", [commit(null, [["x", "x\n"], ["k", "k\n"]])], ["x\n", "k\n"]);
+    const t1 = await landed(repo, "main", [commit(t0, [[below, "y\n"]])], ["y\n"]);
+    const c = await landed(repo, "main", [commit(t1, [[below, null]])], []);
+    await landed(repo, "main", [commit(c, [[later, "b\n"]])], ["b\n"]);
+    await refused(repo, "f1", [commit(c, [["x", null]])], [], /x/, `${what}: the removal of an \`x\` C does not have`);
+    await landed(repo, "f2", [commit(c, [["X", "X\n"]])], ["X\n"]);
+    await landed(repo, "f3", [commit(c, [["X/q", "q\n"]])], ["q\n"]);
+  }
+  // A ref started on a commit where `x` is a file, that then sets a path below it: a ref started
+  // on its commit has no file `x`.
+  const repo = fresh();
+  const t0 = await landed(repo, "main", [commit(null, [["x", "x\n"]])], ["x\n"]);
+  const o1 = await landed(repo, "o", [commit(t0, [["x/b", "b\n"]])], ["b\n"]);
+  const o2 = await landed(repo, "o", [commit(o1, [["x/b", null]])], []);
+  await landed(repo, "o", [commit(o2, [["x/c", "c\n"]])], ["c\n"]);
+  await refused(repo, "h1", [commit(o2, [["x", null]])], [], /x/, "the removal of an `x` the started ref's commit does not have");
+  await landed(repo, "h2", [commit(o2, [["X", "X\n"]])], ["X\n"]);
+});
+
+test("a union merge on the server costs what its paths and commits are, not their square", async () => {
+  // Fifty-seventh round: each union path of each commit was looked for among all of them, and
+  // 1,000 paths of two lines a side took 20 s, three commits of them 54 s, holding every other
+  // repository's reads as long.
+  const rules = "* merge=union\n";
+  const timed = async (count: number) => {
+    const repo = fresh();
+    const names = Array.from({ length: count }, (_, i) => `f${String(i).padStart(5, "0")}`);
+    const base = await landed(repo, "main", [commit(null, [[".gitattributes", rules], ...names.map((p): [string, string] => [p, "x\n"])])], [rules, "x\n"]);
+    await landed(repo, "main", [commit(base, names.map((p) => [p, "x\nA\n"]))], ["x\nA\n"]);
+    const chain: Uint8Array[] = [];
+    const bodies: string[] = [];
+    let parent: Uint8Array = base;
+    for (let k = 0; k < 3; k++) {
+      const body = "x\n" + Array.from({ length: k + 1 }, (_, i) => `B${i}\n`).join("");
+      bodies.push(body);
+      const made = commit(parent, names.map((p) => [p, body]));
+      chain.push(made);
+      parent = idOf(made);
+    }
+    const stated = {
+      attributes: [{ path: ".gitattributes", entry: { mode: 0o100644, id: hex(blobIdOf(text(rules))) } }],
+      union: names.map((path) => ({ path, base: { mode: 0o100644, id: hex(blobIdOf(text("x\n"))) } })),
+    };
+    const parts = [...chain, text(JSON.stringify(stated)), ...[...bodies, "x\n", rules].map((b) => joined([Uint8Array.of(0), text(b)]))];
+    const began = performance.now();
+    const response = await call(`${repo}/push/main?commits=${chain.length}&z=1&stated=1`, { method: "POST", body: frame(parts) });
+    const answer = (await response.json()) as Answer;
+    const took = performance.now() - began;
+    assert.equal(response.status, 200, JSON.stringify(answer));
+    assert.equal(answer.status, "rebased", JSON.stringify(answer));
+    return took;
+  };
+  await timed(50);
+  const small = await timed(250);
+  const large = await timed(1000);
+  // Four times the paths: four times the work, and a margin for what is fixed in a push.
+  assert.ok(large < small * 8, `250 paths ${small.toFixed(0)} ms, 1,000 paths ${large.toFixed(0)} ms`);
+});
+
+test("a ref is started on a line of refs started on refs no deeper than a clone follows", async () => {
+  // Sixty-fifth round: refs started each on the one before, 66 deep, were taken; a clone follows
+  // 64 starts, and of the deepest ref said the commit it began on was never given.
+  const repo = fresh();
+  let tip = await landed(repo, "main", [commit(null, [["c", "0\n"]])], ["0\n"]);
+  tip = await landed(repo, "main", [commit(tip, [["c", "1\n"]])], ["1\n"]);
+  for (let i = 1; i <= STARTS_MAX; i++) tip = await landed(repo, `r${i}`, [commit(tip, [[`f${i}`, `${i}\n`]])], [`${i}\n`]);
+  const deeper = `r${STARTS_MAX + 1}`;
+  await refused(repo, deeper, [commit(tip, [["g", "g\n"]])], ["g\n"], new RegExp(`${STARTS_MAX} refs`), "a ref started deeper than a clone follows");
+  assert.equal((await call(`${repo}/refs/${deeper}`)).status, 404);
+});
+
+// Seventy-seventh round: a commit with no parent, pushed to a ref started on another ref's commit,
+// was checked against the ref's own commits only, and landed over a file the history below the
+// start had changed (on the ref it was started from, it was refused as a conflict). Its base is
+// below the start, which the ref's history does not reach: refused as a push on a parent below the
+// start is. And put on the tip of a ref that began with no parent, it was said to have been signed.
+test("a commit with no parent does not land on a ref started on another's commit", async () => {
+  const repo = fresh();
+  const c0 = await landed(repo, "main", [commit(null, [["a.txt", "a\n"]])], ["a\n"]);
+  const c1 = await landed(repo, "main", [commit(c0, [["a.txt", "edited\n"]])], ["edited\n"]);
+  await landed(repo, "feat", [commit(c1, [["e", "e\n"]])], ["e\n"]);
+  for (const changes of [[["a.txt", "Z\n"]], [["a.txt", null]], [["new", "n\n"]]] as [string, string | null][][]) {
+    const pushed = await push(repo, "feat", [commit(null, changes)], changes.flatMap(([, b]) => (b === null ? [] : [b])));
+    assert.equal(pushed.status, 409, JSON.stringify([changes, pushed.answer]));
+    assert.equal(pushed.answer.status, "unknown-base", JSON.stringify(pushed.answer));
+  }
+  const since = await (await call(`${repo}/since/feat?after=0&inline=1048576`)).text();
+  assert.ok(!since.includes("Z\n"), since);
+  // On a ref whose whole history is here, it is put on the tip, and nothing was signed.
+  const orphan = await push(repo, "main", [commit(null, [["orphan", "o\n"]])], ["o\n"]);
+  assert.equal(orphan.answer.status, "rebased", JSON.stringify(orphan.answer));
+  const told = (await (await call(`${repo}/provenance/${orphan.answer.commit}`)).json()) as { signed?: boolean };
+  assert.equal(told.signed, false, JSON.stringify(told));
 });

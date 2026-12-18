@@ -172,6 +172,18 @@ test("a parameter the operation does not take is refused, not passed over", asyn
   assert.equal((await call(`${repo}/log/main?after=0`)).status, 200);
 });
 
+test("an operation named past its first part is the one it names, or none", async () => {
+  // Sixty-sixth round: `fetch/<anything>` answered as `fetch/objects`, and `adopt/<anything>`
+  // adopted as `adopt/trees`, where every other name the server does not know is refused.
+  const repo = fresh();
+  const id = hexOf(blobIdOf(text("a\n")));
+  for (const asked of ["fetch/zzz", "fetch/objects/extra", "fetch/trees/x", "adopt/zzz", "adopt/main", "adopt/trees/x"]) {
+    const response = await call(`${repo}/${asked}`, { method: "POST", body: `${id}\n` });
+    assert.equal(response.status, 404, `${asked}: ${await response.text()}`);
+  }
+  assert.equal((await call(`${repo}/fetch/objects`, { method: "POST", body: `${id}\n` })).status, 200);
+});
+
 test("a value an operation does not take is refused, and so is a position past the ref's end", async () => {
   // Round 32: `stated=yes` was taken for no statement and `z=2` for none, and `after=4294967297`
   // was taken by a push and a log of a ref at position 1.

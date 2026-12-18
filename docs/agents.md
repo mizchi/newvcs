@@ -70,7 +70,11 @@ nv's own directory are read once.
 
 What is in the tree and is neither a file nor a link (a pipe, a socket)
 is not looked at. A file that may not be read is named in a warning and
-left out; the others are recorded.
+left out; the others are recorded. A restore that meets one, or a file it
+could not remove, writes the rest, names those files and the state that
+keeps what was on disk, and exits 1: done but for those, where a refusal
+that did nothing exits 2. A restore cut short once it had begun to write
+(a full disk) exits 1 too, and says how it is finished.
 
 Every object read from the store is hashed and compared with its name
 before it is used. A bit that changed on disk is a refusal that names the
@@ -135,6 +139,11 @@ every write: a walk of the tree afterwards found nothing left over.
 | Snapshots | one per tool call | one per burst of writes (25 ms of quiet ends a burst) |
 | When it is not there | nothing is recorded, silently | started again by the next hook or `--recorded` command, and looks at every file once |
 
+While a restore is cut short, nothing is recorded until it is finished, and
+a watcher is not started: `nv watch` refuses (exit 2) and names the
+`nv restore` that finishes it (fifty-fifth round: this was not written
+down).
+
 So the hook is exact and immediate for the agent's own tools and pays a
 walk for every shell command; the watcher pays nothing per tool and makes
 `--recorded` true for everything, at the price of a process and a short
@@ -192,7 +201,10 @@ The watcher uses the `notify` crate: 26.8 s to build from clean where it
 was 21.9 s, 218 KB more in the stripped binary.
 
 Not done: nothing searches the snapshots for the one that broke a test,
-`~N` counts states in the workspace's own log (not across forks), a
+`~N` counts back from where the workspace stands, and in a fork that
+goes on into the states its parent recorded before the fork (they are the
+fork's history too; a restore to one is still refused below what the
+parent pushed), a
 watcher does not come back after a restart of the machine until something
 asks for it, and it has been run at length on macOS only.
 
