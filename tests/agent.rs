@@ -1586,16 +1586,27 @@ fn a_failed_append_does_not_cut_what_another_workspace_took_in() {
   let size: u64 = ok(&dir, "wc -c < .nv/store/objects.seg").trim().parse().unwrap();
   let blocks = (size + 42 + 4000).div_ceil(1024);
   ok(&dir, &format!("head -c {} /dev/urandom > {bs}.shared", blocks * 1024 - size - 42));
+  // What the append runs under, said where it does not run out of room (macOS CI, where it never
+  // has: TODO.md): the limit the shell has, the segment before and after, and whether the limit
+  // stops a shell's write of a little more than it.
+  let over = blocks * 1024 + 1024;
+  let probe = format!(
+    "echo limit \\$(ulimit -f) segment \\$(wc -c < .nv/store/objects.seg) shared \\$(wc -c < shared) > {bs}.why; \
+     head -c {over} /dev/zero 2>/dev/null > {bs}.probe; echo probe \\$(wc -c < {bs}.probe) of {over} >> {bs}.why; rm -f {bs}.probe;"
+  );
   // `ulimit -f` of bash, in blocks of 1024 bytes.
   ok(
     &dir,
     &format!(
-      "cp {bs}.shared shared && ( (bash -c \"trap '' XFSZ; ulimit -f {blocks}; NV_PAUSE_AT=segment-write-failed $NV snapshot .\" > {bs}.a 2>&1; echo end >> {bs}.a) </dev/null >/dev/null 2>&1 & ) && sleep 1 && cp {bs}.shared {bs}/shared"
+      "cp {bs}.shared shared && ( (bash -c \"trap '' XFSZ; ulimit -f {blocks}; {probe} NV_PAUSE_AT=segment-write-failed $NV snapshot .; echo exit \\$? segment \\$(wc -c < .nv/store/objects.seg) >> {bs}.why\" > {bs}.a 2>&1; echo end >> {bs}.a) </dev/null >/dev/null 2>&1 & ) && sleep 1 && cp {bs}.shared {bs}/shared"
     ),
   );
   let (_, taken) = code_of(&b, "$NV snapshot . 2>&1");
   let said = ok(&dir, &format!("while ! grep -q '^end$' {bs}.a; do sleep 1; done; cat {bs}.a"));
-  assert!(said.contains("cannot write the segment"), "the append did not run out of room: {said}");
+  if !said.contains("cannot write the segment") {
+    let (_, why) = code_of(&dir, &format!("cat {bs}.why; ls -la .nv .nv/store; $NV watch --status 2>&1; $NV verify .nv/store 2>&1"));
+    panic!("the append did not run out of room ({size} bytes before, a limit of {blocks} blocks): {said}\n{why}");
+  }
   let (code, verified) = code_of(&dir, "$NV verify .nv/store");
   assert_eq!(code, 0, "{said}\n{taken}\n{verified}");
   let state = id_of(&taken);
