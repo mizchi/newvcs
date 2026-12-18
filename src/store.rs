@@ -936,7 +936,7 @@ impl Store {
             .map_err(|e| e.to_string())
             .and_then(|meta| {
               let whole = scan(&self.segment, self.flushed, meta.len(), &mut IdMap::default(), None, &mut Stats::default())?;
-              self.segment.set_len(self.flushed + whole).map_err(|e| e.to_string())
+              { let _ = whole; self.segment.set_len(self.flushed) }.map_err(|e| e.to_string())
             })
             .map_err(|e| format!(" (and its torn end could not be cut: {e})"))
             .err();
