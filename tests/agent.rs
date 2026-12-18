@@ -5424,7 +5424,7 @@ fn a_pipe_put_at_the_path_while_a_restore_writes_does_not_stop_it() {
   ok(&dir, "echo a2 > a.txt && $NV snapshot . >/dev/null");
   let (code, said) = code_of(
     &dir,
-    "(NV_NO_WATCH=1 NV_PAUSE_AT=restore-placing $NV restore . base > ../pipe.out 2>&1; echo restore=$? >> ../pipe.out) & sleep 1 && rm a.txt && mkfifo a.txt && wait; cat ../pipe.out; if [ -p a.txt ]; then echo 'a pipe still'; else cat a.txt; fi; find .nv/aside -type p | wc -l",
+    "(NV_NO_WATCH=1 NV_PAUSE_AT=restore-placing $NV restore . base > ../pipe.out 2>&1; echo restore=$? >> ../pipe.out) & sleep 1 && rm a.txt && mkfifo a.txt && wait; cat ../pipe.out; if [ -p a.txt ]; then echo 'a pipe still'; else cat a.txt; fi; find .nv/aside -type p | wc -l | tr -d ' '",
   );
   assert_eq!(code, 0, "{said}");
   assert!(said.contains("restore=0"), "{said}");

@@ -23,6 +23,10 @@ it, and stopped cut short. It syncs only what it wrote now.
 
 - [ ] Run the suites as a user other than root here (`setpriv --reuid=65534` over a copy of the
   test tree) and fix what they find; the macOS job is the only place they run that way.
+- [ ] `a_failed_append_does_not_cut_what_another_workspace_took_in` fails on macOS, not
+  understood: the probe finds that `ulimit -f` stops a shell's write there, yet the snapshot run
+  under the limit writes the segment whole. A watcher recording the file first, or a write that
+  macOS does not count against the limit, are guesses; nobody here has a Mac to look.
 - [ ] `sync_written` after a sync (`src/remote.rs`) is given every path written: check that no
   path it left as it was, a writer's, is among them.
 
