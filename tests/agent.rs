@@ -1588,11 +1588,15 @@ fn a_failed_append_does_not_cut_what_another_workspace_took_in() {
   ok(&dir, &format!("head -c {} /dev/urandom > {bs}.shared", blocks * 1024 - size - 42));
   // What the append runs under, said where it does not run out of room (macOS CI, where it never
   // has: TODO.md): the limit the shell has, the segment before and after, and whether the limit
-  // stops a shell's write of a little more than it.
+  // stops a shell's write of a little more than it, and two appends (the segment is opened to
+  // append) that together are more than it and each less.
   let over = blocks * 1024 + 1024;
+  let half = over / 2;
   let probe = format!(
     "echo limit \\$(ulimit -f) segment \\$(wc -c < .nv/store/objects.seg) shared \\$(wc -c < shared) > {bs}.why; \
-     head -c {over} /dev/zero 2>/dev/null > {bs}.probe; echo probe \\$(wc -c < {bs}.probe) of {over} >> {bs}.why; rm -f {bs}.probe;"
+     head -c {over} /dev/zero 2>/dev/null > {bs}.probe; echo probe \\$(wc -c < {bs}.probe) of {over} >> {bs}.why; rm -f {bs}.probe; \
+     head -c {half} /dev/zero 2>/dev/null >> {bs}.probe; head -c {half} /dev/zero 2>/dev/null >> {bs}.probe; \
+     echo appended \\$(wc -c < {bs}.probe) of {over} >> {bs}.why; rm -f {bs}.probe;"
   );
   // `ulimit -f` of bash, in blocks of 1024 bytes.
   ok(
