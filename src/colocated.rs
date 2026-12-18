@@ -276,11 +276,16 @@ fn took_in_what_went_back(store: &mut Store, differ: &[crate::manifest::Change],
 /// each of them again, and went over nothing (ninety-fifth round: a sync killed once it had moved
 /// Git, then a merge of the workspace's own commit as it was before the sync, was taken for a
 /// going back, and the ref's change was put back as it was before and published).
+/// Only a commit of nv's line that the point the two last agreed does not have is one made again:
+/// one it has is history both share, whatever it says (found running the hundredth round's tests
+/// under load: an earlier commit of the other writer's that said all the ref's change says, same
+/// author, second and message, was taken for the ref's change made again, and the revert was
+/// published unsaid).
 fn went_back_over_any(store: &mut Store, mine: Id, was: Id) -> Result<bool> {
   let mut line = Vec::new();
   let mut at = Some(mine);
   while let Some(id) = at {
-    if line.len() >= 256 {
+    if line.len() >= 256 || holds(store, was, id)? {
       break;
     }
     let commit = Commit::load(store, &id)?;
@@ -317,7 +322,8 @@ fn stands_on_what_went_back(store: &mut Store, mine: Id, theirs: Id, was: Id) ->
   let again = Commit::load(store, &met)?;
   let mut at = Some(mine);
   for _ in 0..256 {
-    let Some(id) = at else { break };
+    // One both have is shared history, not made again, whatever it says.
+    let Some(id) = at.filter(|id| !matches!(holds(store, met, *id), Ok(true))) else { break };
     let commit = Commit::load(store, &id)?;
     if workspace::made_again_as(&again, &commit) {
       return Ok(false);

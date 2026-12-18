@@ -9061,3 +9061,13 @@ they are given the next round's build.
   a save cannot be told from an editor's save of the version it had open, and taking it for an
   edit on top of the ref's would write the ref's change away unsaid. The words no longer speak of
   a sync cut short where none was (docs/limitations.md).
+- **Also found**, running the round's tests under load: an existing test
+  (`a_stash_and_a_record_over_a_cut_before_sync_do_not_publish_its_revert`) failed about one run
+  in four. The other writer's commit that `before-sync` went back over said all an earlier commit
+  of theirs said: same author, same message, same second, which a fast writer repeating its
+  subject makes. nv took the ref's change for that earlier commit made again on the workspace's
+  own line, so for nothing gone back over, and the commit of Git's that held the revert was
+  published unsaid. A commit both sides already have is now shared history, not one made again,
+  whatever it says
+  (`a_cut_before_sync_over_a_commit_that_says_what_an_earlier_one_said_does_not_publish_its_revert`,
+  which fixes the time and fails every run without the fix).

@@ -14281,6 +14281,33 @@ fn a_stash_and_a_record_over_a_cut_before_sync_do_not_publish_its_revert() {
   }
 }
 
+/// Found running the test above under load: the same, where the other writer had made a commit
+/// earlier that said all the ref's change says (same author, same second, same message: agents
+/// repeat theirs). nv took the ref's change for that earlier commit made again on the workspace's
+/// line, so for nothing it went back over, and the push published the revert unsaid.
+#[test]
+fn a_cut_before_sync_over_a_commit_that_says_what_an_earlier_one_said_does_not_publish_its_revert() {
+  let Some((root, url)) = shared_file("cut-undo-same-said") else { return };
+  let at = "GIT_AUTHOR_DATE=2026-01-01T00:00:00Z GIT_COMMITTER_DATE=2026-01-01T00:00:00Z";
+  for (n, look) in ["snapshot .", "mark . x"].into_iter().enumerate() {
+    let (code, said) = script(
+      &root,
+      &format!(
+        "rm -rf ann{n} c{n} && git clone -q repo ann{n} && git clone -q repo c{n} && cd ann{n} && $NV adopt . >/dev/null && $NV remote . {url}-{n} main && echo 1 > m && echo n1 > n && $NV commit . start >/dev/null && $NV push . >/dev/null 2>&1 && echo P0 > m && {at} $NV commit . a1 >/dev/null && $NV push . >/dev/null 2>&1 && cd ../c{n} && $NV adopt . >/dev/null && $NV remote . {url}-{n} main && $NV sync . >/dev/null 2>&1 && cd ../ann{n} && echo A1 > m && {at} $NV commit . a1 >/dev/null && $NV push . >/dev/null 2>&1 && cd ../c{n} && $NV sync . >/dev/null 2>&1 && grep -q A1 m && echo READY"
+      ),
+    );
+    assert!(said.contains("READY"), "{code}: {said}");
+    let (_, said) = script(
+      &root.join(format!("c{n}")),
+      &format!(
+        "NV_DIE_AT=undo-done $NV restore . before-sync >/dev/null 2>&1; git stash -q && $NV {look} 2>&1; git stash pop -q && echo nU > n && git commit -qam g; $NV commit . after 2>&1; $NV push . 2>&1"
+      ),
+    );
+    let (_, ann) = script(&root.join(format!("ann{n}")), "$NV sync . >/dev/null 2>&1; cat m n");
+    assert_eq!(ann, "A1\nnU\n", "{look}: {said}");
+  }
+}
+
 /// Ninety-fourth round, beside Git: `nv restore <dir> before-sync` killed once nv stood where it
 /// went and before Git was brought along, with the ref's m taken back on disk. The user moved Git
 /// back onto the ref's commit itself (`git reset --soft HEAD~`, `git update-ref`, a mixed reset)
