@@ -5248,6 +5248,54 @@ fn a_directory_a_restore_makes_where_a_link_stood_holds_all_the_state_has_there(
   assert!(said.contains("directory\np0\nq0\nbig0\n"), "the directory made where the link stood is not the state's: {said}");
 }
 
+/// Hundredth round: the ninety-ninth round's fix held only where the link was made in the moment
+/// before the restore wrote the directory's first file, and nothing was removed under it. Made a
+/// moment earlier (before the look at that file, or before the restore began to write), or with a
+/// file under it removed first, the link was taken for a writer's save, kept, and the directory
+/// made in its place held only what the restore wrote: the rest was not on disk, the restore said
+/// it had restored, and the next commit published the removal.
+#[test]
+fn a_directory_a_restore_makes_where_a_link_stood_holds_all_there_whenever_the_link_was_made() {
+  for (at, removal) in [("restore-noted", false), ("restore-writing", false), ("restore-placing", true), ("restore-writing", true)] {
+    let dir = workspace(&format!("restore-link-made-way-{at}-{removal}"));
+    ok(&dir, "mkdir k && echo p0 > k/p && echo q0 > k/q && $NV snapshot . >/dev/null && $NV mark . m0 >/dev/null");
+    ok(&dir, &format!("echo PL > k/p {} && $NV snapshot . >/dev/null", if removal { "&& echo L > k/l" } else { "" }));
+    let (_, said) = code_of(
+      &dir,
+      &format!(
+        "(NV_NO_WATCH=1 NV_PAUSE_AT={at} $NV restore . m0 > ../made-way.out 2>&1) & sleep 0.6; rm -rf ../outside ../d-away; cp -a k ../outside && mv k ../d-away && ln -s \"$PWD/../outside\" k; wait; cat ../made-way.out; stat -c %F k; cat k/p k/q; ls k; NV_NO_WATCH=1 $NV status ."
+      ),
+    );
+    assert!(
+      said.contains("directory\np0\nq0\np\nq\n"),
+      "{at}, removal {removal}: the directory made where the link stood is not the state's: {said}"
+    );
+    assert!(!said.contains("D k/"), "{at}, removal {removal}: a file of the state is gone: {said}");
+  }
+}
+
+/// Hundredth round: `nv git switch` and `nv git reset --hard` (no Git beside the workspace) made a
+/// directory where a link was put in their window, and wrote into it only the files the move
+/// changed: the rest showed as deleted, and the next commit removed them.
+#[test]
+fn a_directory_a_git_move_makes_where_a_link_stood_holds_all_there() {
+  for command in ["git switch main", "git reset --hard main"] {
+    let dir = fresh(&format!("git-move-link-made-way-{}", command.len()));
+    ok(
+      &dir,
+      "$NV git init -q -b main . && echo a0 > a && mkdir d && echo p0 > d/p && echo q0 > d/q && $NV git add -A && $NV git commit -q -m c0 && $NV git switch -q -c b && echo PB > d/p && $NV git add -A && $NV git commit -q -m onb",
+    );
+    let (_, said) = code_of(
+      &dir,
+      &format!(
+        "(NV_NO_WATCH=1 NV_PAUSE_AT=git-move-placing $NV {command} > ../move.out 2>&1) & sleep 0.6; rm -rf ../outside ../d-away; cp -a d ../outside && mv d ../d-away && ln -s \"$PWD/../outside\" d; wait; cat ../move.out; stat -c %F d; cat d/p d/q; echo status; NV_NO_WATCH=1 $NV git status --porcelain"
+      ),
+    );
+    assert!(said.contains("directory\np0\nq0\nstatus\n"), "{command}: the directory made where the link stood is not the commit's: {said}");
+    assert!(!said.contains("D d/q"), "{command}: a file of the commit is gone: {said}");
+  }
+}
+
 /// Ninety-ninth round: an edit made to a checkout's file once the tree was in place and before the
 /// checkout noted when its files last changed, its size kept and its time put back, was vouched
 /// for by the checkout's index: `status` said nothing, and a sync later wrote over it unsaid. What

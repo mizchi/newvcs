@@ -1358,6 +1358,70 @@ thread_local! {
   /// What was set aside and looked at, to be removed once the command has written its files.
   /// With each, how it stood when it was read (size, time written, inode).
   static LEFT_ASIDE: std::cell::RefCell<Vec<(PathBuf, Option<Stood>)>> = const { std::cell::RefCell::new(Vec::new()) };
+  /// The directories a write made where a link stood (`place_as`), relative to the workspace:
+  /// each holds only what was written into it until `fill_made_way` gives it the rest.
+  static MADE_WAY: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Forget the directories made where links stood: a command begins to write.
+pub(crate) fn made_way_begin() {
+  MADE_WAY.with(|made| made.borrow_mut().clear());
+}
+
+/// What `fill_made_way` wrote, and what it could not.
+#[derive(Default)]
+pub(crate) struct Filled {
+  pub(crate) placed: Vec<(Vec<u8>, Indexed)>,
+  pub(crate) unwritten: Vec<(Vec<u8>, String)>,
+  /// What a swap took out of a path as it was filled: nothing was there a moment before.
+  pub(crate) displaced: Vec<(PathBuf, PathBuf)>,
+}
+
+/// Give each directory a write made where a link stood (since `made_way_begin`) every file the
+/// index has under it that is not on disk, and that the command neither wrote nor removed (`own`).
+/// A link put on the way since the command looked makes way for the directory, and the directory
+/// so made held only what the command had to write: the rest of it was not on disk, the command
+/// said it was done, and the next commit published their removal (hundredth round: a restore with
+/// a removal under it, the link made a moment before the file was looked at, a sync, a push
+/// catching up, `nv git switch`, `reset --hard`). The index has what the workspace held there
+/// when it was last looked at, and the link that stood there is kept by the command, as it keeps
+/// anything that was put where it writes.
+pub(crate) fn fill_made_way(store: &mut Store, root: &Path, index: &Index, own: &dyn Fn(&[u8]) -> bool) -> Result<Filled> {
+  let mut filled = Filled::default();
+  let mut done: Vec<Vec<u8>> = Vec::new();
+  loop {
+    let dirs: Vec<Vec<u8>> = MADE_WAY.with(|made| std::mem::take(&mut *made.borrow_mut()));
+    if dirs.is_empty() {
+      break;
+    }
+    for dir in dirs {
+      if done.contains(&dir) {
+        continue;
+      }
+      done.push(dir.clone());
+      for path in index.paths_under(&dir) {
+        if own(&path) || filled.placed.iter().any(|(at, _)| *at == path) {
+          continue;
+        }
+        let Some(known) = index.get(&path) else { continue };
+        // Made a link again: the writer's, and nothing is written beyond it.
+        if link_on_the_way(root, &path).is_some() {
+          filled.unwritten.push((path, "a link stands where its directory is: nothing is written beyond it".to_string()));
+          continue;
+        }
+        if std::fs::symlink_metadata(root.join(to_path(&path))).is_ok() {
+          continue;
+        }
+        let (result, displaced) = swapping(|| place(store, root, &path, known.entry));
+        filled.displaced.extend(displaced);
+        match result {
+          Ok(indexed) => filled.placed.push((path, indexed)),
+          Err(e) => filled.unwritten.push((path, e)),
+        }
+      }
+    }
+  }
+  Ok(filled)
 }
 
 /// While it is held, what is set aside and looked at is removed only when it is let go of, after
@@ -2167,6 +2231,17 @@ fn below_root(root: &Path, at: &Path) -> Vec<u8> {
   at.strip_prefix(root).unwrap_or(at).as_os_str().as_encoded_bytes().to_vec()
 }
 
+/// Note the directory made where `link` stood (`fill_made_way`).
+fn made_way(root: &Path, link: &Path) {
+  let rel = link.strip_prefix(root).unwrap_or(link).as_os_str().as_bytes().to_vec();
+  MADE_WAY.with(|made| {
+    let mut made = made.borrow_mut();
+    if !made.contains(&rel) {
+      made.push(rel);
+    }
+  });
+}
+
 /// `place_with`, writing `written` (bytes that are `entry` once stored) where it is given, in
 /// place of what the line-ending rules would write.
 fn place_as(
@@ -2200,9 +2275,11 @@ fn place_as(
         let aside = writing_name(root, &link);
         std::fs::rename(&link, &aside).map_err(|e| fail(&link, e))?;
         DISPLACED.with(|at| at.borrow_mut().push((link.clone(), aside)));
+        made_way(root, &link);
         continue;
       }
       std::fs::remove_file(&link).map_err(|e| fail(&link, e))?;
+      made_way(root, &link);
     }
     std::fs::create_dir_all(parent).map_err(|e| match file_in_the_way(root, parent) {
       // Named, with what to do with it: the system's words name the file to be written, not the
@@ -7800,6 +7877,7 @@ fn restore_noted_as(
   let index_was = if git_was.is_some() { crate::colocated::gits_index_stamp(&ws.root) } else { None };
   // Every look done, nothing written yet: where a writer's save before the first file is found.
   crate::limits::pause_at(if undo.is_some() { "undo-writing" } else { "restore-writing" });
+  made_way_begin();
   for (path, entry) in removals_first(changes) {
     // Something no file system copies as a file, made at the path since the files were looked at
     // (a named pipe, a socket, a device): nothing nv tracks, so nothing it may write over or
@@ -8068,17 +8146,6 @@ fn restore_noted_as(
         }
       }
     }
-    // A link set aside where one of the path's directories is: the directory made in its place
-    // holds only what was written so far (ninety-ninth round: the other files of the directory
-    // were not on disk, the restore said it had restored, and the next commit removed them).
-    let made_way: Vec<Vec<u8>> = displaced
-      .iter()
-      .filter(|(at, aside)| {
-        at.as_path() != ws.root.join(to_path(&path)) && std::fs::symlink_metadata(aside).is_ok_and(|meta| meta.is_symlink())
-      })
-      .map(|(at, _)| at.strip_prefix(&ws.root).unwrap_or(at).as_os_str().as_bytes().to_vec())
-      .filter(|rel| !links_kept.contains(rel))
-      .collect();
     // What stood at the path, or where one of its directories is, when the restore put its own in
     // place: one that is not what the last look saw was put there since, and is kept.
     for (at, aside) in displaced {
@@ -8104,32 +8171,6 @@ fn restore_noted_as(
         done.kept = Some(kept);
         if rel == path {
           last_kept = Some(found.id);
-        }
-      }
-    }
-    // So the directory is given all the state has under it that is not written in its turn.
-    for dir in made_way {
-      let Some(root) = to else { break };
-      let mut under: Vec<(Vec<u8>, Entry)> = Vec::new();
-      crate::manifest::walk(store, root, std::slice::from_ref(&dir), &mut |file, entry| {
-        under.push((file.to_vec(), entry));
-        Ok(())
-      })?;
-      for (file, entry) in under {
-        if changing_paths.contains(file.as_slice()) || std::fs::symlink_metadata(ws.root.join(to_path(&file))).is_ok() {
-          continue;
-        }
-        let (result, _) = swapping(|| place_as(store, &ws.root, &file, entry, &mut eols, None, &mut ways));
-        match result {
-          Ok(indexed) => {
-            placed.add(file.clone(), indexed);
-            done.written += 1;
-            filled.push(file);
-          }
-          Err(e) => {
-            unwritten.push(format!("{} ({e})", String::from_utf8_lossy(&file)));
-            left_as_was.push(file);
-          }
         }
       }
     }
@@ -8159,6 +8200,32 @@ fn restore_noted_as(
         name_kept_in_note(&note_file, &kept)?;
         done.kept = Some(kept);
       }
+    }
+  }
+  // Each directory made where a link stood is given all the workspace had under it that the
+  // restore did not write or remove (`fill_made_way`).
+  let filling = fill_made_way(store, &ws.root, &index, &|path| changing_paths.contains(path))?;
+  for (file, indexed) in filling.placed {
+    placed.add(file.clone(), indexed);
+    done.written += 1;
+    filled.push(file);
+  }
+  for (file, e) in filling.unwritten {
+    unwritten.push(format!("{} ({e})", String::from_utf8_lossy(&file)));
+    left_as_was.push(file);
+  }
+  for (at, aside) in filling.displaced {
+    let rel = at.strip_prefix(&ws.root).unwrap_or(&at).as_os_str().as_bytes().to_vec();
+    if let Some(found) = set_aside_kept(store, &aside, None, None)? {
+      let on = done.kept.or(went_from).or(ws.head);
+      let rest = rest_of(author, "what was put at a path while a restore wrote there, after it was last looked at");
+      let kept = Commit { parents: on.into_iter().collect(), rest, changes: vec![(rel, Some(found))] }.store(store)?;
+      root_of(store, &kept)?;
+      store.durable()?;
+      ws.log("snapshot", &kept)?;
+      ws.sync_log()?;
+      name_kept_in_note(&note_file, &kept)?;
+      done.kept = Some(kept);
     }
   }
   // What is left as it was differs from the state, and no writer reported it: the next command
@@ -10611,13 +10678,37 @@ pub fn write_entries(
   let mut ways = Ways::default();
   let mut late = Late::default();
   let _aside = SetAside::hold();
+  made_way_begin();
   for (path, entry) in entries {
     placing(&ws.root, "git-move-placing")?;
     let (written, displaced) = swapping(|| place_as(store, &ws.root, path, *entry, &mut eols, None, &mut ways));
     late.keep(store, ws, displaced, &looked)?;
     written?;
   }
+  // Each directory made where a link stood is given all the workspace had under it that is not
+  // written here (`fill_made_way`).
+  let writing: std::collections::HashSet<&[u8]> = entries.iter().map(|(path, _)| path.as_slice()).collect();
+  let filling = fill_made_way(store, &ws.root, &ws.load_index(), &|path| writing.contains(path))?;
+  late.keep(store, ws, filling.displaced, |_| None)?;
   late.say(command);
+  unfilled(ws, &filling.unwritten)?;
+  Ok(())
+}
+
+/// Say which files of a directory made where a link stood could not be written, and note them
+/// for the next look: they are not on disk, and no command that trusts reported writes may take
+/// them for unchanged.
+pub(crate) fn unfilled(ws: &Workspace, unwritten: &[(Vec<u8>, String)]) -> Result<()> {
+  if unwritten.is_empty() {
+    return Ok(());
+  }
+  let paths: Vec<Vec<u8>> = unwritten.iter().map(|(path, _)| path.clone()).collect();
+  ws.note(&paths)?;
+  let said: Vec<String> = unwritten.iter().map(|(path, e)| format!("{} ({e})", String::from_utf8_lossy(path))).collect();
+  eprintln!(
+    "nv: a directory was made where a link stood while files were written, and these of it are not on disk: {}. `nv status` shows them as gone; `nv restore <path> <state>` writes them",
+    said.join(", ")
+  );
   Ok(())
 }
 
@@ -10909,6 +11000,7 @@ fn make_move(store: &mut Store, ws: &mut Workspace, planned: &Move, resuming: bo
   // What a swap took out of a path, and the state that keeps what was not looked at.
   let (mut displaced, mut late) = (Vec::new(), Late::default());
   let _aside = SetAside::hold();
+  made_way_begin();
   for (path, was, becomes) in order {
     let after = match becomes {
       Becomes::File(entry) => Some((entry.mode, entry.id)),
@@ -11028,7 +11120,18 @@ fn make_move(store: &mut Store, ws: &mut Workspace, planned: &Move, resuming: bo
       crate::limits::die_at("git-move-file");
     }
   }
+  // Each directory made where a link stood is given all the workspace had under it that the move
+  // does not change (`fill_made_way`).
+  let in_move: std::collections::HashSet<&[u8]> = planned.files.iter().map(|(path, _, _)| path.as_slice()).collect();
+  let filling = fill_made_way(store, &ws.root, &index, &|path| in_move.contains(path))?;
+  for (file, indexed) in filling.placed {
+    if !planned.keep_index {
+      placed.add(file, indexed);
+    }
+  }
+  late.keep(store, ws, filling.displaced, |_| None)?;
   late.say(&planned.command);
+  unfilled(ws, &filling.unwritten)?;
   if !kept.is_empty() {
     eprintln!("nv: changed since the {} was cut short, and left as they are: {}", planned.command, kept.join(", "));
   }

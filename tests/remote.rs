@@ -7610,6 +7610,26 @@ fn beside_git_a_sync_over_a_path_staged_in_gits_index_is_refused() {
   assert_eq!((code, said.trim()), (0, "1"), "{said}");
 }
 
+/// Hundredth round: a directory made a link to a copy of it while a sync (or a push catching up)
+/// wrote the ref's change under it. The sync made way for the directory and wrote only what
+/// arrived: the rest of the directory was not on disk, the sync said it was done, and the next
+/// push published the removal of the other writer's files.
+#[test]
+fn a_directory_a_sync_makes_where_a_link_stood_holds_all_there() {
+  for command in ["sync", "push"] {
+    let Some((root, url)) = shared_file(&format!("sync-link-made-way-{command}")) else { return };
+    let (code, said) = script(
+      &root,
+      &format!(
+        "cd repo && mkdir k && echo p0 > k/p && echo q0 > k/q && git add -A && git commit -qm k && cd .. && git clone -q repo c && cd c && $NV adopt . >/dev/null && $NV remote . {url} main && $NV push . >/dev/null && cd .. && git clone -q repo d && cd d && $NV adopt . >/dev/null && $NV remote . {url} main && $NV sync . >/dev/null && cd ../c && echo P1 > k/p && $NV commit . theirs >/dev/null && $NV push . >/dev/null && cd ../d && echo mine > x.txt && $NV commit . mine >/dev/null && {{ NV_NO_WATCH=1 NV_PAUSE_AT=arrive-placing $NV {command} . > ../out 2>&1 & held=$!; }} && sleep 1 && cp -a k ../outside && mv k ../away && ln -s \"$PWD/../outside\" k && {{ wait $held; cat ../out; }} && stat -c %F k && cat k/p k/q && echo status && NV_NO_WATCH=1 $NV status ."
+      ),
+    );
+    assert_eq!(code, 0, "{command}: {said}");
+    assert!(said.contains("directory\nP1\nq0\nstatus\n"), "{command}: the directory made where the link stood is not the ref's: {said}");
+    assert!(!said.contains("D k/q"), "{command}: a file of the ref is gone: {said}");
+  }
+}
+
 /// Sixtieth round: a sync held open the file it wrote over, and kept only what was written into
 /// that file. A writer that saved as editors do (a new file renamed over the path) after the
 /// sync's look and before it wrote lost the save: it was on disk no more and in no state.

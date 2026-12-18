@@ -9031,3 +9031,33 @@ faults of a proxy, and every earlier repro. The server: about 16,000 requests to
   (D; `a_command_refused_after_a_cut_sync_keeps_what_the_sync_noted_of_its_conflicts`). Open:
   wording (TODO.md).
 
+
+## The hundredth round
+
+Four reviewers on 8b1203b, in the safe range. Beside Git: 53 seeds of a random tester (3,180
+steps, 56 kills, 1,065 loss checks, 131 comparisons with a twin Git directory) and about 260
+scripted runs. Snapshots and kills: about 880 scenarios and 14 random seeds (10,428 commands),
+nothing new. Many writers and the server: both stopped early at a usage limit, with no report;
+they are given the next round's build.
+
+- **Beside Git**, a directory made a link (to a copy of it, elsewhere, with more or fewer files,
+  relative or not) while a command wrote files under it. The ninety-ninth round's fix held only
+  where the link was made in the moment before a restore wrote the directory's first file, and
+  nothing under it was removed. Made a moment earlier, before the look at that file or before the
+  restore began to write, or with a file under it removed first, the link was taken for a
+  writer's save and kept, and the directory made in its place held only what the restore wrote.
+  A sync, a push catching up, `restore pushed`, `before-sync`, `nv git switch` and
+  `nv git reset --hard` did the same. Each said it was done, `nv check` said the workspace was in
+  step, and the next push published the removal of the rest, another writer's files among them.
+  Every command that writes files now notes each directory it makes where a link stood, and
+  gives it every file the workspace had there when it was last looked at that the command did not
+  write or remove (`a_directory_a_restore_makes_where_a_link_stood_holds_all_there_whenever_the_link_was_made`,
+  `a_directory_a_git_move_makes_where_a_link_stood_holds_all_there`,
+  `a_directory_a_sync_makes_where_a_link_stood_holds_all_there`).
+- **Beside Git**, a file saved in the moment after a sync put the ref's version in place, and
+  before it brought Git along, was merged as an edit of Git's version from before the sync: left
+  with both versions where the ref changed the same lines, or, saved as exactly that version, put
+  back as the ref has it with words about a sync cut short. Nothing is lost. Kept as it is: such
+  a save cannot be told from an editor's save of the version it had open, and taking it for an
+  edit on top of the ref's would write the ref's change away unsaid. The words no longer speak of
+  a sync cut short where none was (docs/limitations.md).

@@ -6035,6 +6035,8 @@ fn arrive_from(
   // Git's index as the sync begins: changed while it writes, a file Git stopped tracking since is
   // Git's (eighty-seventh round).
   let gits_index_was = if crate::colocated::shared(&ws.root) { crate::colocated::gits_index_stamp(&ws.root) } else { None };
+  let arriving_paths: std::collections::HashSet<Vec<u8>> = paths.iter().map(|(path, _)| path.clone()).collect();
+  workspace::made_way_begin();
   for (path, new) in workspace::removals_first(paths) {
     if !in_view(&ws.prefixes, &path, false) {
       continue;
@@ -6567,6 +6569,14 @@ fn arrive_from(
   if let Some((at_path, file, mark)) = watching.take() {
     keep_late(store, ws, author, &at_path, &file, mark, &mut done)?;
   }
+  // Each directory made where a link stood is given all the workspace had under it that does not
+  // arrive (`workspace::fill_made_way`).
+  let filling = workspace::fill_made_way(store, &ws.root, &index, &|path| arriving_paths.contains(path))?;
+  for (path, indexed) in filling.placed {
+    placed.add(path, indexed);
+  }
+  set_aside(store, ws, author, filling.displaced, None, &[], None, &mut done)?;
+  workspace::unfilled(ws, &filling.unwritten)?;
   // Changes whose paths were not walked above (outside the view there are none of the workspace's).
   for (path, outcome) in outcome {
     if let Outcome::Pending(wanted) = outcome {

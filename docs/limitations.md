@@ -158,6 +158,21 @@
   committed, and is named by the sync that finishes ("changed here while the sync was cut
   short"), even when that sync is itself killed and a later one finishes it; a commit of it
   takes the ref's change to the file with the file.
+- Beside Git, a file saved in the moment after a sync (or a push catching up, `restore pushed`,
+  `before-sync`) put the ref's version in place, and before it brought Git along, cannot be told
+  from a save by an editor that had Git's version from before the sync open: it is merged as an
+  edit of that version. Where the ref changed the same lines, the file is left with both versions
+  to settle, though the save may have been made on top of the ref's; and a save of exactly the
+  version from before the sync is taken for Git's own cleaning and put back as the ref has it
+  (the version before is in Git's commit from before the sync). Nothing is lost either way, and
+  the sync says which it did (hundredth round). Taking such a save for an edit on top of the
+  ref's would write the ref's change away unsaid wherever the editor had the old version open.
+- A directory made a link while a command writes files under it makes way for the directory,
+  and the command keeps the link as it keeps anything put where it writes. The directory then
+  holds what the workspace had there when it was last looked at, and what the command wrote; a
+  file the link's own target had and the workspace did not is not in it (it is where the link
+  led, which nv does not read). A file of it that cannot be written is named, and shown as gone
+  (hundredth round).
 - Where the ref made a directory a file or a link and the writer edited a file in it while a
   sync was cut short before it wrote, the sync that finishes leaves the writer's file standing
   and the ref's file unwritten, and names both: "the ref's d is not written while it stands:

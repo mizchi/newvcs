@@ -1078,25 +1078,25 @@ impl PutBack {
     let mut said = String::new();
     if !self.back.is_empty() {
       said.push_str(&format!(
-        ". What a sync cut short had written was back as Git had it before, as Git's own cleaning would leave it, and was put back as the ref has it: {}. To undo the ref's change, edit it and commit",
+        ". Written by the sync, and found back as Git had it before the sync once nv came to bring Git along, as Git's own cleaning (or an editor saving the version it had open) leaves it: put back as the ref has it: {}. The version before is in Git's commit from before the sync; to undo the ref's change, edit it and commit",
         self.back.join(", ")
       ));
     }
     if !self.merged.is_empty() {
       said.push_str(&format!(
-        ". Edited on top of what Git had before the sync that was cut short, and merged with what the ref changed: {}",
+        ". Edited on top of what Git had before the sync (or saved by an editor that had that version open), and merged with what the ref changed: {}",
         self.merged.join(", ")
       ));
     }
     if !self.clashed.is_empty() {
       said.push_str(&format!(
-        ". Edited on top of what Git had before the sync that was cut short, where the ref changed the same lines: {} left with both versions to settle (edit, then `nv commit`)",
+        ". Edited on top of what Git had before the sync (or saved by an editor that had that version open), where the ref changed the same lines: {} left with both versions to settle (edit, then `nv commit`)",
         self.clashed.join(", ")
       ));
     }
     if !self.stood.is_empty() {
       said.push_str(&format!(
-        ". Edited on top of what Git had before the sync that was cut short, though the ref removed them: {} stand as edits not committed, and a commit puts them back on the ref",
+        ". Edited on top of what Git had before the sync (or saved by an editor that had that version open), though the ref removed them: {} stand as edits not committed, and a commit puts them back on the ref",
         self.stood.join(", ")
       ));
     }
@@ -2611,6 +2611,7 @@ fn put_back_as_git_has(
   let _aside = workspace::SetAside::hold();
   let mut kept: Option<Id> = None;
   let mut saved: Vec<String> = Vec::new();
+  workspace::made_way_begin();
   for (path, entry) in differ.iter().filter(|(path, _)| from_server.is_none_or(|from_server| from_server.contains(path))) {
     if entry.is_some_and(|e| e.is_dir()) || workspace::link_on_the_way(&ws.root, path).is_some() {
       continue;
@@ -2647,6 +2648,18 @@ fn put_back_as_git_has(
     }
     said.push(String::from_utf8_lossy(path).into_owned());
   }
+  // Each directory made where a link stood is given all the workspace had under it that is not
+  // put back here (`workspace::fill_made_way`).
+  let putting: std::collections::HashSet<&[u8]> = differ.iter().map(|(path, _)| path.as_slice()).collect();
+  let filling = workspace::fill_made_way(store, &ws.root, &ws.load_index(), &|path| putting.contains(path))?;
+  for (at, aside) in filling.displaced {
+    let rel = at.strip_prefix(&ws.root).unwrap_or(&at).as_os_str().as_encoded_bytes().to_vec();
+    if let Some(found) = workspace::set_aside_kept(store, &aside, None, None)? {
+      kept = Some(workspace::keep_found(store, ws, crate::AUTHOR, kept.or(ws.head), &rel, found)?);
+      saved.push(String::from_utf8_lossy(&rel).into_owned());
+    }
+  }
+  workspace::unfilled(ws, &filling.unwritten)?;
   // What was saved in the moment nv put a file back is the writer's, and is said with where it
   // is (seventy-sixth round: kept, the state was named nowhere).
   if let Some(kept) = kept {
