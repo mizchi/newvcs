@@ -15803,3 +15803,85 @@ fn an_edit_after_git_cleaning_before_git_is_brought_along_is_merged_with_the_ref
     }
   }
 }
+
+/// Issues and pull requests on a ref under the rule `comm` (`docs/comm.md`): opened, commented on
+/// by many writers at once, all landing, numbered by the server and answered with the number,
+/// listed and shown with the label of the key that landed each file. A commenter's key writes
+/// them and no code; a reader's writes nothing.
+#[test]
+fn issues_and_pull_requests_on_comm() {
+  let Some((root, url)) = shared_file("comm") else { return };
+  let Ok(admin) = std::env::var("NV_TOKEN") else {
+    eprintln!("NV_TOKEN is not set: the server's own key is needed to make keys");
+    return;
+  };
+  let server = std::env::var("NV_SERVER").unwrap();
+  let server = server.trim_end_matches('/');
+  let run = |who: &str, text: &str| script(&root, &format!("export NV_KEYS=\"$PWD/keys-{who}\"; unset NV_TOKEN; {text}"));
+  let ok = |who: &str, text: &str| {
+    let (code, said) = run(who, text);
+    assert_eq!(code, 0, "{who}: {text}: {said}");
+    said
+  };
+  ok("admin", &format!("printf '%s\\n' '{admin}' | $NV key {server}"));
+  for (label, may) in [("alice", "write"), ("bob", "commenter"), ("carol", "read")] {
+    let key = ok("admin", &format!("$NV grant {url} {label} {may} 2>/dev/null"));
+    ok(label, &format!("printf '%s' '{}' | $NV key {url} >/dev/null", key.trim()));
+  }
+  ok("admin", &format!("$NV team rule {url} comm comm"));
+  // `main`, for a pull request to name.
+  ok(
+    "alice",
+    &format!(
+      "$NV git init -q -b main m && echo a > m/a && $NV commit m first >/dev/null && $NV remote m {url} main >/dev/null && $NV push m >/dev/null 2>&1"
+    ),
+  );
+
+  // The number, and nothing else, on standard output.
+  assert_eq!(ok("bob", &format!("$NV issue open {url} 'it crashes' 'on start, every time' 2>/dev/null")).trim(), "1");
+  // Eight writers at once on one issue: every one lands, none retried by hand.
+  ok("bob", &format!("for i in 1 2 3 4 5 6 7 8; do $NV issue comment {url} 1 \"me too $i\" >/dev/null 2>&1 & done; wait"));
+  let (code, said) =
+    run("bob", &format!("for i in 1 2 3 4 5 6 7 8; do $NV issue comment {url} 1 \"again $i\" 2>&1 || echo FAILED & done; wait"));
+  assert_eq!(code, 0, "{said}");
+  assert!(!said.contains("FAILED"), "{said}");
+  assert_eq!(ok("alice", &format!("$NV pr open {url} 'fix the crash' main main 'closes #1' 2>/dev/null")).trim(), "2");
+  // A pull request of a ref the repository does not have is refused, by the rule.
+  let (code, said) = run("alice", &format!("$NV pr open {url} 'nothing' nowhere main 2>&1"));
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("`nowhere`"), "{said}");
+  ok("alice", &format!("$NV issue label {url} 1 bug >/dev/null 2>&1 && $NV issue close {url} 1 >/dev/null 2>&1"));
+
+  let listed = ok("carol", &format!("$NV issue list {url} 2>&1"));
+  assert!(
+    listed.contains("#1")
+      && listed.contains("closed")
+      && listed.contains("it crashes")
+      && listed.contains("16 comments")
+      && listed.contains("bug"),
+    "{listed}"
+  );
+  assert!(!listed.contains("#2"), "pull requests are listed by `nv pr list`: {listed}");
+  let open = ok("carol", &format!("$NV issue list {url} open 2>&1"));
+  assert!(!open.contains("#1"), "{open}");
+  let pulls = ok("carol", &format!("$NV pr list {url} 2>&1"));
+  assert!(pulls.contains("#2") && pulls.contains("fix the crash") && pulls.contains("main") && pulls.contains("alice"), "{pulls}");
+
+  // Shown whole: what each file says, under the label of the key that landed it.
+  let shown = ok("carol", &format!("$NV issue show {url} 1 2>&1"));
+  assert!(shown.contains("#1 it crashes") && shown.contains("closed") && shown.contains("on start, every time"), "{shown}");
+  assert!(shown.contains("bob") && shown.contains("me too 3") && shown.contains("again 8") && shown.contains("alice"), "{shown}");
+  assert!(shown.find("on start, every time").unwrap() < shown.find("me too").unwrap(), "{shown}");
+
+  // A commenter's key writes no code; a reader's writes no comment.
+  let (code, said) =
+    run("bob", &format!("$NV clone {url} main b >/dev/null 2>&1 && echo x > b/x && $NV commit b x >/dev/null && $NV push b 2>&1"));
+  assert_ne!(code, 0, "{said}");
+  let (code, said) = run("carol", &format!("$NV issue comment {url} 1 'no' 2>&1"));
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("may read"), "{said}");
+  // Nor is a comment made on an issue that is not there.
+  let (code, said) = run("bob", &format!("$NV issue comment {url} 9 'where' 2>&1"));
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("9"), "{said}");
+}

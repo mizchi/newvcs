@@ -29,6 +29,7 @@ import { foldChanged, LIVE, refoldLive, spellChange, spellSets, type Sql, unspel
 import { TAKEN_BACK } from "./body.ts";
 import { RPC_MAX, unframed } from "./steps.ts";
 import { objectId } from "./hash.ts";
+import { COMM, commChange, commPath, type CommFiles, type CommItem, fold } from "./comm.ts";
 
 /// A commit's id, by the compiled BLAKE3: the JavaScript one is a twentieth of the speed, and a
 /// commit of a large message or many paths was hashed several times at that speed (round 32: 0.6 s
@@ -48,22 +49,29 @@ export const CHECKS_SHOWN = 1024;
 export const LANDINGS_SHOWN = 64;
 export const STARTS_MAX = 64;
 
-export type May = "read" | "write" | "worker" | "checker" | "supervisor";
-export const KINDS: readonly May[] = ["read", "write", "worker", "checker", "supervisor"];
-/// What a request asks to do.
-export type Need = "read" | "write" | "check" | "supervise";
+/// `commenter` reads, and writes a ref under the rule `comm` and nothing else (`docs/comm.md`).
+export type May = "read" | "write" | "worker" | "checker" | "supervisor" | "commenter";
+export const KINDS: readonly May[] = ["read", "write", "worker", "checker", "supervisor", "commenter"];
+/// What a request asks to do. `comment` is a write to a ref under the rule `comm`.
+export type Need = "read" | "write" | "check" | "supervise" | "comment";
 
 /// Whether what a key may do is enough for what it asks.
 export const enough = (has: May | null, needs: Need) =>
   has !== null &&
   (needs === "read" ||
     (needs === "write" && (has === "write" || has === "worker")) ||
+    (needs === "comment" && (has === "write" || has === "worker" || has === "commenter")) ||
     (needs === "check" && has === "checker") ||
     (needs === "supervise" && has === "supervisor"));
 
 /// An answer of the promotion's: what to say, and the status to say it with.
 export type Answer = { status: number; body: Record<string, unknown> };
 const refusal = (status: number, error: string): Answer => ({ status, body: { error } });
+/// Said at the end of what a ref under the rule `comm` refuses, so that the Worker answers it as the
+/// rule's refusal.
+export const COMM_REFUSED = " (the rule `comm`)";
+/// How many issues and pull requests a listing holds at most.
+export const COMM_PAGE = 1000;
 /// The rule of a ref that only promotion moves.
 export const PROMOTED = "promoted";
 /// How many commits one push carries at most. What a push makes the repository do while every
@@ -189,7 +197,8 @@ export type PushResult =
 
 /// Who sent a push, and each of its commits as it was sent: what `accept` keeps beside a commit
 /// that lands as another, and asks declarations about.
-type Sender = { submitted: (i: number) => Uint8Array; asker: string | null };
+/// Who sent a push, and of a ref under the rule `comm`, what each of its files says.
+type Sender = { submitted: (i: number) => Uint8Array; asker: string | null; comm?: CommFiles };
 
 /// How long a declaration of paths holds when its holder neither pushes nor declares again, in
 /// seconds, unless it says; and the longest it may say.
@@ -322,6 +331,10 @@ export class Repo extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, at INTEGER NOT NULL, body TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS provenance (landed BLOB PRIMARY KEY, submitted BLOB NOT NULL, ref TEXT NOT NULL, seq INTEGER NOT NULL, by TEXT NOT NULL, at INTEGER NOT NULL, signed BLOB) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS provenance_submitted ON provenance (submitted);
+      CREATE TABLE IF NOT EXISTS comm_items (ref TEXT NOT NULL, number INTEGER NOT NULL, dir TEXT NOT NULL, item TEXT NOT NULL, state TEXT NOT NULL, kind TEXT NOT NULL, PRIMARY KEY (ref, number)) WITHOUT ROWID;
+      CREATE UNIQUE INDEX IF NOT EXISTS comm_items_dir ON comm_items (ref, dir);
+      CREATE TABLE IF NOT EXISTS comm_files (ref TEXT NOT NULL, path TEXT NOT NULL, number INTEGER NOT NULL, seq INTEGER NOT NULL, kind TEXT NOT NULL, by TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (ref, path)) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS comm_files_number ON comm_files (ref, number, seq, path);
       CREATE TABLE IF NOT EXISTS scopes (ref TEXT NOT NULL, by TEXT NOT NULL, path TEXT NOT NULL, ttl INTEGER NOT NULL, active INTEGER NOT NULL, PRIMARY KEY (ref, by, path)) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS scopes_by ON scopes (by, ref);
     `);
@@ -753,6 +766,7 @@ export class Repo extends DurableObject<Env> {
     asker: string | null = null,
     page = RPC_MAX,
     sending: Uint8Array | null = null,
+    comm: CommFiles | null = null,
   ): PushResult {
     this.schema();
     const sql = this.ctx.storage.sql;
@@ -803,10 +817,21 @@ export class Repo extends DurableObject<Env> {
     const setPaths = new Set(changesOf.slice(from).flatMap((changes) => changes.flatMap((c) => (c.entry ? [decoder.decode(c.path)] : []))));
     const sent = idOf(chain[chain.length - 1]!);
     return this.ctx.storage.transactionSync(() => {
-      this.hold(asker, "write");
+      const rule = this.rule(ref);
+      // A push to a ref under the rule `comm` was checked for it by the Worker, file by file, and
+      // one to any other ref was not: the rule set or taken away while it was on its way, it is
+      // sent again rather than landed as what it was not checked as.
+      if ((rule === COMM) !== (comm !== null)) {
+        throw new Error(
+          rule === COMM
+            ? `\`${ref}\` was put under the rule \`comm\` while this push was on its way: send it again${COMM_REFUSED}`
+            : `\`${ref}\` is no longer under the rule \`comm\`: send the push again`,
+        );
+      }
+      this.hold(asker, rule === COMM ? "comment" : "write");
       // A ref only promotion moves is moved by nothing else, whoever asks: asked again here, in
       // the step that would write, as the rule may have been set since the Worker asked.
-      if (this.rule(ref) === PROMOTED) throw new Error(promotedOnly(ref));
+      if (rule === PROMOTED) throw new Error(promotedOnly(ref));
       // Withdrawn by the workspace that sent it, which never heard back: it does not land, and
       // what it carried is not the repository's (seventy-fifth round: it was, readable by id).
       // The same sending landed before is answered as it was, below; withdrawn, it never landed.
@@ -888,6 +913,10 @@ export class Repo extends DurableObject<Env> {
         return this.whose(ref, sent, sending, { status: "updated", commit: hex(sent), commits: all.map((c) => hex(idOf(c))), seq, behind: 0, since: since(), again: true });
       }
 
+      // Under the rule `comm`, nothing but new files of issues and pull requests, each beside what
+      // opened it: asked here, against the ref as it is, in the step that lands the push.
+      if (rule === COMM) this.commChecks(ref, at !== undefined, first.parents.length > 0, changesOf.slice(from), comm!);
+
       const parent = first.parents[0] ?? null;
       const accept = (onto: Uint8Array | null, status: "updated" | "rebased", behind: number): PushResult =>
         this.landedPart(ref, sent, from, chain.length, this.sentBy(ref, chain, sending, this.accept(
@@ -910,7 +939,7 @@ export class Repo extends DurableObject<Env> {
           behind,
           sent,
           since,
-          { submitted: (i) => chain[i]!, asker },
+          { submitted: (i) => chain[i]!, asker, ...(comm ? { comm } : {}) },
         )));
       // A new ref starts wherever its first commit says.
       if (!tip || !at || (parent && hex(parent) === hex(tip))) return accept(null, "updated", 0);
@@ -1016,6 +1045,7 @@ export class Repo extends DurableObject<Env> {
     const scoped = from !== null && has?.scoped === 1;
     const touched: string[] = [];
     const ids: Uint8Array[] = [];
+    const commLanded: { seq: number; paths: string[] }[] = [];
     let previous = onto;
     for (let i = 0; i < count; i++) {
       const encoded = bytes(i, previous);
@@ -1060,6 +1090,7 @@ export class Repo extends DurableObject<Env> {
       // Where each changed, and to what, as many rows to a statement as it binds.
       const paths = landed.changes.map((c) => decoder.decode(c.path));
       if (scoped) touched.push(...paths);
+      if (from?.comm) commLanded.push({ seq, paths });
       for (let from = 0; from < paths.length; from += PARAMS_MAX - 2) {
         const part = paths.slice(from, from + PARAMS_MAX - 2);
         sql.exec(
@@ -1125,6 +1156,7 @@ export class Repo extends DurableObject<Env> {
     // sets a directory makes it more.
     const held = setDir ? (sql.exec<{ files: number | null }>("SELECT SUM(files) AS files FROM ref_dirs WHERE ref = ?", ref).toArray()[0]?.files ?? 0) : 0;
     if (held > MAX_FILES) throw new Error(`the directories set whole on this ref would hold more than ${MAX_FILES} files`);
+    if (from?.comm) this.commFold(ref, commLanded, from.comm, sender());
     const last = ids[ids.length - 1]!;
     sql.exec("INSERT INTO refs (name, tip, seq) VALUES (?, ?, ?) ON CONFLICT (name) DO UPDATE SET tip = excluded.tip, seq = excluded.seq", ref, last, seq);
     sql.exec("INSERT OR REPLACE INTO landed (ref, sent, landed, moved) VALUES (?, ?, ?, ?)", ref, sent, last, status === "rebased" ? 1 : 0);
@@ -1574,6 +1606,7 @@ export class Repo extends DurableObject<Env> {
   ): PushResult | { moved: true } {
     const sql = this.ctx.storage.sql;
     return this.ctx.storage.transactionSync(() => {
+      if (this.rule(ref) === COMM) throw new Error(`a ref under the rule \`comm\` is not merged on: its files are new, and none is two writers'${COMM_REFUSED}`);
       this.hold(asker, "write");
       // The same push, sent again while this one was being merged, may have landed first: it is
       // not merged and landed a second time, and this one gets its answer (fifty-ninth round: sent
@@ -2090,9 +2123,172 @@ export class Repo extends DurableObject<Env> {
     return `\`${ref}\` has no commit yet: push its first one before it is under a rule`;
   }
 
+  /// Put a ref under the rule `comm`, which holds issues and pull requests and nothing else: only
+  /// one with no commit yet, so that every file it ever holds is one checked as it came. Why not,
+  /// in words, where it is not.
+  commRule(ref: string): string | null {
+    this.schema();
+    const sql = this.ctx.storage.sql;
+    return this.ctx.storage.transactionSync(() => {
+      if (this.rule(ref) === COMM) return null;
+      if (sql.exec("SELECT 1 FROM refs WHERE name = ?", ref).toArray().length > 0) {
+        return `\`${ref}\` has commits already: the rule \`comm\` is put on a ref with none, which then holds issues and pull requests and nothing else`;
+      }
+      for (const { name: other } of sql.exec<{ name: string }>("SELECT name FROM refs").toArray()) {
+        const why = refBeside(ref, other);
+        if (why) return why;
+      }
+      sql.exec("INSERT OR REPLACE INTO ref_rules (ref, rule) VALUES (?, ?)", ref, COMM);
+      return null;
+    });
+  }
+
+  /// What a push to a ref under the rule `comm` may change, against the ref as it is: each path a
+  /// plain file of an issue or a pull request that the ref never had, once, with what the Worker
+  /// read of it; and each but an `open.md` beside one the ref has or the push adds.
+  private commChecks(ref: string, started: boolean, parented: boolean, commits: Commit["changes"][], comm: CommFiles): void {
+    const sql = this.ctx.storage.sql;
+    const refuse = (why: string) => {
+      throw new Error(`${why}${COMM_REFUSED}`);
+    };
+    if (!started && parented) refuse("a ref under the rule `comm` starts from nothing: its first commit has no parent");
+    const had = (path: string) => sql.exec("SELECT 1 FROM path_index WHERE ref = ? AND path = ? LIMIT 1", ref, path).toArray().length > 0;
+    const added = new Set<string>();
+    for (const changes of commits) {
+      for (const c of changes) {
+        const path = decoder.decode(c.path);
+        const wrong = commChange(path, c.entry?.mode ?? null);
+        if (wrong) refuse(wrong);
+        if (added.has(path) || had(path)) refuse(`\`${path}\` is there already: a push to a ref under the rule \`comm\` only adds files, and never changes one`);
+        if (!comm[path]) refuse(`\`${path}\` was not read as the push came`);
+        added.add(path);
+      }
+    }
+    for (const path of added) {
+      const where = commPath(path)!;
+      if (where.name === "open") continue;
+      const open = `${where.area}/${where.id}/open.md`;
+      if (!added.has(open) && !had(open)) refuse(`\`${path}\` is beside no \`${open}\` that landed before it or in the same push`);
+    }
+  }
+
+  /// The files of a push that landed on a ref under the rule `comm`, folded into the items they
+  /// are of, in the order they landed: commit by commit, and within one its `open.md` files first,
+  /// then the rest, each in the order of their paths. An `open.md` is numbered as it comes. Each
+  /// file is kept with the label of the key that landed it. Costs the push's files, not how many
+  /// items the ref has.
+  private commFold(ref: string, landed: { seq: number; paths: string[] }[], comm: CommFiles, by: string): void {
+    const sql = this.ctx.storage.sql;
+    const at = Date.now();
+    let next = (sql.exec<{ n: number | null }>("SELECT MAX(number) AS n FROM comm_items WHERE ref = ?", ref).toArray()[0]?.n ?? 0) + 1;
+    const items = new Map<string, CommItem>();
+    const itemOf = (dir: string) => {
+      let item = items.get(dir);
+      if (!item) {
+        const [row] = sql.exec<{ item: string }>("SELECT item FROM comm_items WHERE ref = ? AND dir = ?", ref, dir).toArray();
+        if (!row) throw new Error(`\`${dir}\` was never opened${COMM_REFUSED}`);
+        items.set(dir, (item = JSON.parse(row.item) as CommItem));
+      }
+      return item;
+    };
+    for (const { seq, paths } of landed) {
+      const opens = paths.filter((p) => commPath(p)!.name === "open").sort();
+      const rest = paths.filter((p) => commPath(p)!.name !== "open").sort();
+      for (const path of [...opens, ...rest]) {
+        const where = commPath(path)!;
+        const file = comm[path]!;
+        const dir = `${where.area}/${where.id}`;
+        let item: CommItem;
+        if (where.name === "open") {
+          item = {
+            number: next++,
+            kind: where.area === "issues" ? "issue" : "pull",
+            dir,
+            title: file.headers.title ?? "",
+            state: "open",
+            labels: [],
+            assignees: [],
+            head: file.headers.head ?? null,
+            base: file.headers.base ?? null,
+            by,
+            opened: seq,
+            updated: seq,
+            comments: 0,
+          };
+          items.set(dir, item);
+        } else {
+          item = itemOf(dir);
+          fold(item, file, seq);
+        }
+        sql.exec("INSERT INTO comm_files (ref, path, number, seq, kind, by, at) VALUES (?, ?, ?, ?, ?, ?, ?)", ref, path, item.number, seq, file.kind, by, at);
+      }
+    }
+    for (const item of items.values()) {
+      sql.exec(
+        "INSERT OR REPLACE INTO comm_items (ref, number, dir, item, state, kind) VALUES (?, ?, ?, ?, ?, ?)",
+        ref,
+        item.number,
+        item.dir,
+        JSON.stringify(item),
+        item.state,
+        item.kind,
+      );
+    }
+  }
+
+  /// The numbers of these `open.md` files of a ref under the rule `comm`, those that landed.
+  numbered(ref: string, paths: string[]): Record<string, number> {
+    this.schema();
+    const out: Record<string, number> = {};
+    for (const path of paths) {
+      const [row] = this.ctx.storage.sql.exec<{ number: number }>("SELECT number FROM comm_files WHERE ref = ? AND path = ?", ref, path).toArray();
+      if (row) out[path] = row.number;
+    }
+    return out;
+  }
+
+  /// The issues and pull requests of a ref under the rule `comm`, as they stand, after a number and
+  /// a page at a time; `null` for a ref that is not under it.
+  commItems(ref: string, after: number, state: string | null, kind: string | null): CommItem[] | null {
+    this.schema();
+    if (this.rule(ref) !== COMM) return null;
+    return this.ctx.storage.sql
+      .exec<{ item: string }>(
+        "SELECT item FROM comm_items WHERE ref = ?1 AND number > ?2 AND (?3 IS NULL OR state = ?3) AND (?4 IS NULL OR kind = ?4) ORDER BY number LIMIT ?5",
+        ref,
+        after,
+        state,
+        kind,
+        COMM_PAGE,
+      )
+      .toArray()
+      .map((row) => JSON.parse(row.item) as CommItem);
+  }
+
+  /// One of them, with each of its files in the order they landed: who landed it, when, and the
+  /// id of its content. `undefined` for a ref that is not under the rule, `null` for no such number.
+  commItem(ref: string, number: number): (CommItem & { files: Record<string, unknown>[] }) | null | undefined {
+    this.schema();
+    if (this.rule(ref) !== COMM) return undefined;
+    const sql = this.ctx.storage.sql;
+    const [row] = sql.exec<{ item: string }>("SELECT item FROM comm_items WHERE ref = ? AND number = ?", ref, number).toArray();
+    if (!row) return null;
+    const files = sql
+      .exec<{ path: string; seq: number; kind: string; by: string; at: number; id: ArrayBuffer }>(
+        `SELECT f.path, f.seq, f.kind, f.by, f.at, p.id FROM comm_files f JOIN path_index p ON p.ref = f.ref AND p.path = f.path AND p.seq = f.seq
+         WHERE f.ref = ? AND f.number = ? ORDER BY f.seq, f.path NOT LIKE '%/open.md', f.path`,
+        ref,
+        number,
+      )
+      .toArray()
+      .map(({ id, ...f }) => ({ ...f, id: hex(new Uint8Array(id)) }));
+    return { ...(JSON.parse(row.item) as CommItem), files };
+  }
+
   /// Put a ref under a rule, or take it from under one (`null`). A ref with no commit is not put
   /// under one: nothing could start it then, neither a push nor a pin (fifty-fifth round).
   setRule(ref: string, rule: string | null): boolean {
+    if (rule === COMM) return this.commRule(ref) === null;
     this.schema();
     const sql = this.ctx.storage.sql;
     return this.ctx.storage.transactionSync(() => {
@@ -2158,6 +2354,7 @@ export class Repo extends DurableObject<Env> {
       this.hold(asker, "supervise");
       const sql = this.ctx.storage.sql;
       if (ref === source) return refusal(400, "a candidate comes from another ref than the one it is promoted to");
+      if (this.rule(ref) === COMM) return refusal(409, `\`${ref}\` is under the rule \`comm\`: only pushes of new files of issues and pull requests move it`);
       if (sql.exec("SELECT 1 FROM policies WHERE id = ?", policy).toArray().length === 0) return refusal(409, `the check policy ${policy} is not approved here`);
       const at = sql.exec<{ tip: ArrayBuffer }>("SELECT tip FROM refs WHERE name = ?", ref).toArray()[0];
       if (!at) return refusal(409, this.unstarted(ref));

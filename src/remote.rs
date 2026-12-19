@@ -208,8 +208,8 @@ pub fn granted(url: &str) -> Result<Vec<(String, String, String)>> {
 pub fn grant(url: &str, label: &str, may: &str, same_as: Option<&str>) -> Result<Option<String>> {
   let at = repository(url)?;
   label_ok(label)?;
-  if !["read", "write", "worker", "checker", "supervisor"].contains(&may) {
-    return Err(format!("a key may `read` or `write`, or be a `worker`, a `checker` or a `supervisor`, not `{may}`"));
+  if !["read", "write", "commenter", "worker", "checker", "supervisor"].contains(&may) {
+    return Err(format!("a key may `read` or `write`, or be a `commenter`, a `worker`, a `checker` or a `supervisor`, not `{may}`"));
   }
   let hash = match same_as {
     Some(other) => {

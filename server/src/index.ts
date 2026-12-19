@@ -98,7 +98,7 @@ import { BodyRefused, type Bounds, guarded, readBody, saidLength, TAKEN_BACK, ta
 import { blobHasher, blobId, hash, hasher, objectId } from "./hash.ts";
 import { MERGE_PUSH_LINES, mergeBytes, mergeLines, merging } from "./merger.ts";
 import compiledMerger from "./merger.wasm";
-import { ADOPT_NOTES, type Answer, type Attested, enough, EVENTS_PAGE, KINDS, type Landed, type May, type Need, PROMOTED, PROMOTED_ONLY, promotedOnly, PUSH_COMMITS_MAX, PUSH_PARTS_MAX, PUSH_PATHS_MAX, partsOf, SAY_MAX, SCOPE_PATHS, SCOPE_TTL, SCOPE_TTL_MAX, LOG_PAGE, Repo, type Placed, placedOf, type Spots, type Stated, type Step } from "./repo.ts";
+import { ADOPT_NOTES, type Answer, type Attested, COMM_PAGE, COMM_REFUSED, enough, EVENTS_PAGE, KINDS, type Landed, type May, type Need, PROMOTED, PROMOTED_ONLY, promotedOnly, PUSH_COMMITS_MAX, PUSH_PARTS_MAX, PUSH_PATHS_MAX, partsOf, SAY_MAX, SCOPE_PATHS, SCOPE_TTL, SCOPE_TTL_MAX, LOG_PAGE, Repo, type Placed, placedOf, type Spots, type Stated, type Step } from "./repo.ts";
 import { PACKED_MAX, asKept, unpacking } from "./unpack.ts";
 import compiledUnpacker from "./unpacker.wasm";
 import { dirsOf, KIND_TREE, knownTree, MAX_FILES, MODE_DIR, MODE_GITLINK, scanTree, type Tree } from "./tree.ts";
@@ -106,6 +106,7 @@ import { contentSaid, dotfile, pathSaid } from "./fsck.ts";
 
 
 export { Repo };
+import { COMM, commChange, commFile, type CommFiles, commPath } from "./comm.ts";
 
 /// A commit's id, by the compiled BLAKE3 (round 32: the JavaScript one, at a twentieth of the speed,
 /// was most of the time of a push of a large message).
@@ -181,6 +182,7 @@ const PARAMETERS: Record<string, readonly string[]> = {
   "GET scope": [],
   "DELETE scope": [],
   "GET provenance": [],
+  "GET comm": ["after", "number", "state", "kind"],
 };
 
 /// How long an adoption lets what else the server was asked go first, before each step that
@@ -1349,7 +1351,7 @@ export default {
         }
         if (request.method !== "POST") return json({ error: "method not allowed" }, 405);
         const may = url.searchParams.get("may") as May | null;
-        if (!may || !KINDS.includes(may)) return json({ error: "a key may `read`, `write`, or be a `worker`, a `checker` or a `supervisor`: ?may=" }, 400);
+        if (!may || !KINDS.includes(may)) return json({ error: "a key may `read`, `write`, or be a `worker`, a `checker`, a `supervisor` or a `commenter`: ?may=" }, 400);
         // A key someone has already, known here by its hash, for a second repository; or a new
         // one, said once in this answer and kept nowhere.
         const known = url.searchParams.get("hash");
@@ -1387,7 +1389,12 @@ export default {
           if (!refOk(arg)) return json({ error: "that is not a name for a ref" }, 400);
           if (request.method === "DELETE") return (await repo.setRule(arg, null), new Response(null, { status: 204 }));
           if (request.method !== "POST") return json({ error: "method not allowed" }, 405);
-          if (url.searchParams.get("rule") !== PROMOTED) return json({ error: `the rule a ref may be under is \`${PROMOTED}\`: ?rule=${PROMOTED}` }, 400);
+          // Issues and pull requests (`docs/comm.md`): put on a ref with no commit yet.
+          if (url.searchParams.get("rule") === COMM) {
+            const why = await repo.commRule(arg);
+            return why === null ? json({ ref: arg, rule: COMM }) : json({ error: why }, 409);
+          }
+          if (url.searchParams.get("rule") !== PROMOTED) return json({ error: `the rule a ref may be under is \`${PROMOTED}\` or \`${COMM}\`: ?rule=${PROMOTED}` }, 400);
           if (!(await repo.setRule(arg, PROMOTED))) return json({ error: await repo.unstarted(arg) }, 409);
           return json({ ref: arg, rule: PROMOTED });
         }
@@ -1397,12 +1404,17 @@ export default {
         await repo.approve(arg);
         return json({ policy: arg });
       }
+      // The rule of the ref a push or a withdrawal is to, asked once: a write to a ref under the
+      // rule `comm` is a comment's, which a commenter's key may make.
+      const rule = request.method === "POST" && (what === "push" || what === "withdraw") ? await repo.rule(arg) : null;
       const writes =
         (request.method === "POST" && (what === "push" || what === "adopt" || what === "scope" || what === "withdraw")) ||
         (request.method === "PUT" && what === "objects") ||
         (request.method === "DELETE" && what === "scope");
       const needs: Need = writes
-        ? "write"
+        ? rule === COMM
+          ? "comment"
+          : "write"
         : request.method === "POST" && (what === "pin" || what === "promote" || what === "say")
           ? "supervise"
           : request.method === "POST" && what === "check"
@@ -1411,13 +1423,13 @@ export default {
       if (!who.admin) {
         const may = await repo.may(who.hash);
         if (!enough(may, needs)) {
-          const not = needs === "write" ? "write to it" : needs === "check" ? "record a check in it" : "pin, promote or say anything in it";
+          const not = needs === "write" || needs === "comment" ? "write to it" : needs === "check" ? "record a check in it" : "pin, promote or say anything in it";
           return json({ error: may ? `this key (\`${may}\`) may read ${name} and not ${not}` : `this key opens nothing in ${name}` }, 403);
         }
         still = async () => enough(await repo.may(who.hash), needs);
       }
       // A push to a ref only promotion moves is refused before its body is read, whoever sends it.
-      if (request.method === "POST" && what === "push" && (await repo.rule(arg)) === PROMOTED) return json({ error: promotedOnly(arg), rule: PROMOTED }, 403);
+      if (request.method === "POST" && what === "push" && rule === PROMOTED) return json({ error: promotedOnly(arg), rule: PROMOTED }, 403);
       const answered = (answer: Answer) => json(answer.body, answer.status);
       const hex64 = (value: string | null) => (value !== null && /^[0-9a-f]{64}$/.test(value) ? value : null);
       const candidateId = () => (/^[1-9][0-9]{0,15}$/.test(arg) ? Number(arg) : null);
@@ -1594,9 +1606,19 @@ export default {
               return json({ error: `the paths of a push have at most ${PUSH_PARTS_MAX.toLocaleString("en-US")} parts over all its commits, counting each directory on the way and the file's name: push fewer commits at a time, or make a commit that changes more as more than one` }, 413);
             }
           }
+          // Of a push to a ref under the rule `comm`, every change, as it comes: a file of an issue
+          // or a pull request, added, which is read below.
+          const commChanges: { path: string; id: Uint8Array }[] = [];
+          const commRefused = (error: string) => json({ error, rule: COMM }, 400);
           for (const bytes of all.slice(0, count)) {
             const numbered = new Map<string, number>();
             for (const c of decode(bytes).changes) {
+              if (rule === COMM) {
+                const path = nameText.decode(c.path);
+                const wrong = commChange(path, c.entry?.mode ?? null);
+                if (wrong) return commRefused(wrong);
+                commChanges.push({ path, id: c.entry!.id });
+              }
               let parent = 0;
               let start = 0;
               for (let i = 0; i < c.path.length; i++) {
@@ -1750,6 +1772,31 @@ export default {
               if (said) return json({ error: `${said}; a Git remote that checks what it is pushed refuses it` }, 400);
             }
           }
+          // Each file of an issue or a pull request read, and held to what a file of its kind may say
+          // where it is; a pull request's refs asked of the repository (`docs/comm.md`).
+          let comm: CommFiles | null = null;
+          if (rule === COMM) {
+            comm = {};
+            const sent = new Map(contents.map((c) => [hex(c.id), c]));
+            const elsewhere = commChanges.filter((f) => !sent.has(hex(f.id))).map((f) => f.id);
+            const stored = elsewhere.length > 0 ? await read(env, await repo.where(elsewhere)) : new Map<string, Uint8Array>();
+            const refs = new Map<string, boolean>();
+            for (const f of commChanges) {
+              const here = sent.get(hex(f.id));
+              const bytes = here ? sentOf(here) : stored.get(hex(f.id));
+              if (!bytes) return json({ error: "the commit names contents this repository was not sent" }, 400);
+              const file = commFile(f.path, bytes);
+              if (typeof file === "string") return commRefused(file);
+              if (file.kind === "open" && commPath(f.path)!.area === "pulls") {
+                for (const which of ["head", "base"]) {
+                  const named = file.headers[which]!;
+                  if (!refs.has(named)) refs.set(named, refOk(named) && (await repo.head(named)) !== null);
+                  if (!refs.get(named)) return commRefused(`\`${f.path}\`: its \`${which}\`, \`${named.slice(0, 256)}\`, is not a ref of this repository`);
+                }
+              }
+              comm[f.path] = file;
+            }
+          }
           // Their links all sound, the directories walked need not be again.
           if (below.walked.length > 0) {
             const sent = new Set(contents.map((c) => hex(c.id)));
@@ -1768,8 +1815,13 @@ export default {
             contents.forEach((c, i) => placed.push({ id: c.id, pack: packId, at: at[i]!, length: c.stored.length, ...(c.raw === undefined ? {} : { raw: c.raw }) }));
             await env.OBJECTS.put(`packs/${hex(packId)}`, pack);
           }
-          const result = await repo.push(arg, chain, after, placed, bearer, PAGE, sending);
-          if (result.status === "conflict" && attested) {
+          const result = await repo.push(arg, chain, after, placed, bearer, PAGE, sending, comm);
+          // An `open.md` of a push to a ref under the rule `comm` is numbered as it lands: the
+          // answer says each number, the same however often the push is sent.
+          if (comm && (result.status === "updated" || result.status === "rebased")) {
+            (result as Landed & { numbers?: Record<string, number> }).numbers = await repo.numbered(arg, Object.keys(comm).filter((p) => p.endsWith("/open.md")));
+          }
+          if (result.status === "conflict" && attested && !comm) {
             const merged = await mergeOnServer(env, repo, arg, all.slice(0, count).map((bytes) => bytes.slice()), attested, after, bearer, sending);
             if (merged?.status === "withdrawn") return json(merged, 409);
             if (merged) return landedAnswer(merged, contents, own);
@@ -2158,6 +2210,24 @@ export default {
           inlineUpTo: RPC_MAX,
         });
       }
+      // The issues and pull requests of a ref under the rule `comm`, as they stand: a page of them
+      // after a number, or one of them with its files (`docs/comm.md`, "Reading").
+      if (what === "comm") {
+        const number = url.searchParams.get("number");
+        if (number !== null) {
+          if (!/^[1-9][0-9]{0,15}$/.test(number)) return json({ error: "`number` is the number of an issue or a pull request" }, 400);
+          const item = await repo.commItem(arg, Number(number));
+          if (item === undefined) return json({ error: `\`${arg}\` is not under the rule \`${COMM}\`` }, 404);
+          return item === null ? json({ error: `no issue or pull request here is numbered ${number}` }, 404) : json(item);
+        }
+        const state = url.searchParams.get("state");
+        const kind = url.searchParams.get("kind");
+        if (state !== null && !["open", "closed", "merged"].includes(state)) return json({ error: "`state` is `open`, `closed` or `merged`" }, 400);
+        if (kind !== null && !["issue", "pull"].includes(kind)) return json({ error: "`kind` is `issue` or `pull`" }, 400);
+        const items = await repo.commItems(arg, Math.max(0, after ?? 0), state, kind);
+        if (items === null) return json({ error: `\`${arg}\` is not under the rule \`${COMM}\`` }, 404);
+        return json({ items, more: items.length === COMM_PAGE });
+      }
       if (what === "refs") {
         const head = await repo.headAndOrigin(arg);
         return head ? json(head) : json({ error: "no such ref" }, 404);
@@ -2192,6 +2262,8 @@ export default {
       if (error instanceof Error && error.message.includes(TAKEN_BACK)) return json({ error: TAKEN_BACK }, 403);
       // A ref put under its rule while the push was sent: refused as one sent after (fifty-fifth round: 400).
       if (error instanceof Error && error.message.includes(PROMOTED_ONLY)) return json({ error: error.message, rule: PROMOTED }, 403);
+      // Refused for the rule `comm` as it landed: said as the rule's.
+      if (error instanceof Error && error.message.includes(COMM_REFUSED)) return json({ error: error.message.replace(COMM_REFUSED, ""), rule: COMM }, 400);
       return json({ error: String(error instanceof Error ? error.message : error) }, 400);
     }
   },

@@ -30,8 +30,10 @@
   or push to it (Git's smart HTTP, `git-upload-pack` and
   `git-receive-pack`, is not there): Git meets nv at the client, through
   `nv git clone`, `nv import` and `nv adopt`. Issues and pull requests are
-  not kept anywhere, and `gh` cannot speak to the server; [`comm`](comm.md)
-  is the design for both, not built.
+  kept on a ref under the rule [`comm`](comm.md) and written with
+  `nv issue` and `nv pr`, but a pull request is not merged through them,
+  and `gh` cannot speak to the server. Any key that may comment may close
+  or label any issue: who opened one does not own it.
 
 - A deployed server has not been measured, nor checked by anyone but its
   deployer: `tools/check-server.sh` is what a deployer runs
