@@ -1683,11 +1683,16 @@ fn a_failed_append_on_a_full_disk_does_not_cut_what_another_workspace_took_in() 
   ok(&dir, &format!("head -c 3000 /dev/urandom > {bs}.shared && cp {bs}.shared shared && head -c 600000 /dev/urandom > zbig"));
   let free: u64 = ok(&dir, "df -k .nv/store | awk 'NR==2 {print $4}'").trim().parse::<u64>().unwrap() * 1024;
   ok(&dir, &format!("head -c {} /dev/zero > .nv/store/fill", free - 3000 - 150_000));
+  // The other workspace opens the store once the file's record is whole in it, while the
+  // snapshot is still writing or paused after its write failed, and not after a fixed time: a
+  // slow snapshot would not have written yet. Twenty seconds at most; a disk that took too little
+  // never has it whole, and that is said below.
   ok(
     &dir,
     &format!(
       "( (NV_PAUSE_AT=segment-write-failed $NV snapshot . > {bs}.a 2>&1; echo end >> {bs}.a) </dev/null >/dev/null 2>&1 & ) && \
-       sleep 1 && wc -c < .nv/store/objects.seg > {bs}.during && cp {bs}.shared {bs}/shared"
+       i=0; while [ $(wc -c < .nv/store/objects.seg) -lt {shared_ends} ] && [ $i -lt 200 ]; do sleep 0.1; i=$((i+1)); done; \
+       wc -c < .nv/store/objects.seg > {bs}.during && cp {bs}.shared {bs}/shared"
     ),
   );
   let (_, taken) = code_of(&b, "$NV snapshot . 2>&1");
