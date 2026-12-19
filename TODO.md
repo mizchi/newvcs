@@ -23,11 +23,14 @@ it, and stopped cut short. It syncs only what it wrote now.
 
 - [ ] Run the suites as a user other than root here (`setpriv --reuid=65534` over a copy of the
   test tree) and fix what they find; the macOS job is the only place they run that way.
-- [ ] `a_failed_append_does_not_cut_what_another_workspace_took_in` is left out on macOS: the
-  file size limit there does not stop an append (two appends of 3,072 bytes under a limit of
-  5,120 made a file of 6,144, and the snapshot took the segment from 652 bytes to 5,330), and the
-  segment is opened to append. Running out of room on macOS is untested; a small disk image
-  (`hdiutil create -size`) the test can fill would test it there.
+- [ ] On macOS the file size limit does not stop an append (two appends of 3,072 bytes under a
+  limit of 5,120 made a file of 6,144), so
+  `a_failed_append_does_not_cut_what_another_workspace_took_in` is left out there, and
+  `a_failed_append_on_a_full_disk_does_not_cut_what_another_workspace_took_in` fills an HFS+
+  disk image instead (a tmpfs on Linux, as root). The other tests that run out of room by the limit pass on macOS, where
+  why they still run out is not known; a restore, a sync and a checkout on a full disk image are
+  untested. APFS is untested: it refused a write of what it said was free less 50,000 bytes and
+  wrote nothing of it, where HFS+ writes what fits.
 - [ ] `sync_written` after a sync (`src/remote.rs`) is given every path written: check that no
   path it left as it was, a writer's, is among them.
 

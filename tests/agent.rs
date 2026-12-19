@@ -1621,6 +1621,93 @@ fn a_failed_append_does_not_cut_what_another_workspace_took_in() {
   assert_eq!(code, 0, "what the snapshot names is not in the store: {restored}");
 }
 
+/// A small file system mounted at a directory: a disk image on macOS, a tmpfs elsewhere. Let go
+/// of, and its image removed, when the test ends, however it ends.
+struct Mounted {
+  at: PathBuf,
+  image: Option<PathBuf>,
+}
+
+impl Drop for Mounted {
+  fn drop(&mut self) {
+    match &self.image {
+      Some(image) => {
+        let _ = Command::new("hdiutil").args(["detach", "-quiet", "-force"]).arg(&self.at).status();
+        let _ = std::fs::remove_file(image);
+      }
+      None => {
+        let _ = Command::new("umount").arg(&self.at).stderr(Stdio::null()).status();
+      }
+    }
+  }
+}
+
+/// The test above where a disk does fill: on macOS, where the file size limit does not stop an
+/// append and that test is left out, and wherever a tmpfs can be mounted (as root on Linux). The
+/// store is on a small file system, filled but for room for the file's record and part of the one
+/// after it, and left full until the snapshot has ended: given room, the snapshot writes what is
+/// waiting again on its way out, and puts back what it cut. On macOS HFS+, which writes what fits
+/// of a write (macOS CI: with 49,152 bytes free, a write of 200,000 to a file of 1,000 wrote
+/// 3,096 and then 49,152); APFS refused a write of what it said was free less 50,000 bytes, and
+/// wrote nothing of it.
+#[test]
+fn a_failed_append_on_a_full_disk_does_not_cut_what_another_workspace_took_in() {
+  let image = Path::new("/usr/bin/hdiutil").exists().then(|| Path::new(env!("CARGO_TARGET_TMPDIR")).join("agent-append-full-taken-in.dmg"));
+  let mounted =
+    || Mounted { at: Path::new(env!("CARGO_TARGET_TMPDIR")).join("agent-append-full-taken-in/.nv/store"), image: image.clone() };
+  // One left mounted by a run that was killed.
+  drop(mounted());
+  let dir = workspace("append-full-taken-in");
+  let d = dir.display().to_string();
+  let mount = match &image {
+    Some(_) => format!(
+      "hdiutil create -quiet -size 8m -fs HFS+ -volname nvfull {d}.dmg && hdiutil attach -quiet -nobrowse -mountpoint .nv/store {d}.dmg"
+    ),
+    None => "mount -t tmpfs -o size=8m nvfull .nv/store".to_string(),
+  };
+  let (code, said) = code_of(&dir, &format!("rm -rf {d}.dmg {d}.was && mv .nv/store {d}.was && mkdir .nv/store && {mount}"));
+  if code != 0 {
+    eprintln!("no small file system can be mounted here: left out ({said})");
+    return;
+  }
+  let _mounted = mounted();
+  ok(&dir, &format!("cp -Rp {d}.was/. .nv/store/ && rm -rf {d}.was"));
+  let b = fresh("append-full-taken-in-b");
+  std::fs::remove_dir(&b).unwrap();
+  let bs = b.display().to_string();
+  ok(&dir, &format!("$NV checkout .nv/store main {bs} >/dev/null && $NV snapshot . >/dev/null"));
+  // The file both have is stored first (in the order of the paths), and then one too large for
+  // the room left: the append stops inside the second.
+  let size: u64 = ok(&dir, "wc -c < .nv/store/objects.seg").trim().parse().unwrap();
+  let shared_ends = size + 42 + 3000;
+  ok(&dir, &format!("head -c 3000 /dev/urandom > {bs}.shared && cp {bs}.shared shared && head -c 600000 /dev/urandom > zbig"));
+  let free: u64 = ok(&dir, "df -k .nv/store | awk 'NR==2 {print $4}'").trim().parse::<u64>().unwrap() * 1024;
+  ok(&dir, &format!("head -c {} /dev/zero > .nv/store/fill", free - 3000 - 150_000));
+  // The other workspace opens the store once the file's record is whole in it, while the
+  // snapshot is still writing or paused after its write failed, and not after a fixed time: a
+  // slow snapshot would not have written yet. Twenty seconds at most; a disk that took too little
+  // never has it whole, and that is said below.
+  ok(
+    &dir,
+    &format!(
+      "( (NV_PAUSE_AT=segment-write-failed $NV snapshot . > {bs}.a 2>&1; echo end >> {bs}.a) </dev/null >/dev/null 2>&1 & ) && \
+       i=0; while [ $(wc -c < .nv/store/objects.seg) -lt {shared_ends} ] && [ $i -lt 200 ]; do sleep 0.1; i=$((i+1)); done; \
+       wc -c < .nv/store/objects.seg > {bs}.during && cp {bs}.shared {bs}/shared"
+    ),
+  );
+  let (_, taken) = code_of(&b, "$NV snapshot . 2>&1");
+  let said = ok(&dir, &format!("while ! grep -q '^end$' {bs}.a; do sleep 1; done; rm .nv/store/fill; cat {bs}.a"));
+  let during: u64 = ok(&dir, &format!("cat {bs}.during")).trim().parse().unwrap();
+  let why = format!("{size} bytes before, {free} free, {during} while it failed");
+  assert!(said.contains("cannot write the segment"), "the append did not run out of room ({why}): {said}");
+  assert!(during >= shared_ends, "the disk took too little of the append to have the file whole ({why}): {said}");
+  let (code, verified) = code_of(&dir, "$NV verify .nv/store");
+  assert_eq!(code, 0, "{said}\n{taken}\n{verified}");
+  let state = id_of(&taken);
+  let (code, restored) = code_of(&b, &format!("rm shared && $NV restore . {state} 2>&1 && cmp shared {bs}.shared"));
+  assert_eq!(code, 0, "what the snapshot names is not in the store ({why}): {restored}");
+}
+
 /// A wait for the conditions to settle that cannot have the runners' lock at all (a full disk,
 /// a file where its directory goes) says so at once. It took that for a runner at work and
 /// asked again every 50 ms until the command's limit, saying nothing (seventieth round).
