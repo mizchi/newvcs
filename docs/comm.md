@@ -249,7 +249,10 @@ comes before `gh`.
 characters a terminal takes for commands (an escape, a carriage return,
 a backspace), which could rewrite or hide what was shown above it. The
 files keep them. What the server says when it refuses, and the names it
-gives in that answer, are shown the same way.
+gives in that answer, are shown the same way. A listing whose page says
+there is more but does not move past where it began is an error, not a
+request made again; a review is of a commit, and a head whose tip the
+server gives as something else is refused before the review is written.
 
 ## Not built yet
 

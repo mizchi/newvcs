@@ -189,6 +189,10 @@ pub fn review(url: &str, number: u64, verdict: &str, text: &str) -> Result<Strin
   let (status, answer) = remote::send(("GET", &format!("{at}/refs/{head}")), None)?;
   let tip =
     answered(&format!("`{}`", one_line(head)), status, &answer)?["tip"].as_str().ok_or("the server's answer names no tip")?.to_string();
+  // What is reviewed is a commit: a tip that is no id is refused before a review of it is written.
+  if id_of(&tip).is_none() {
+    return Err(format!("the server said `{}` is at `{}`, which is not a commit", one_line(head), one_line(&tip)));
+  }
   write(url, Area::Pull, number, "review", &[("verdict", verdict), ("commit", &tip)], text)?;
   Ok(tip)
 }
@@ -204,7 +208,11 @@ pub fn list(url: &str, area: Area, state: Option<&str>) -> Result<Vec<serde_json
     let page = answered("the server listed nothing", status, &answer)?;
     let items = page["items"].as_array().cloned().unwrap_or_default();
     match items.last().and_then(|i| i["number"].as_u64()) {
-      Some(last) if page["more"].as_bool() == Some(true) => after = last,
+      // A page that says there is more goes past where it began, or the listing would not end.
+      Some(last) if page["more"].as_bool() == Some(true) && last > after => after = last,
+      _ if page["more"].as_bool() == Some(true) => {
+        return Err(format!("the server said there are more after #{after} and its page did not move past it"));
+      }
       _ => {
         all.extend(items);
         return Ok(all);
@@ -222,7 +230,7 @@ pub fn printable(text: &str) -> String {
 }
 
 /// One line of someone else's text: a line end or a tab in it is a space.
-fn one_line(text: &str) -> String {
+pub fn one_line(text: &str) -> String {
   printable(text).replace(['\n', '\t'], " ")
 }
 

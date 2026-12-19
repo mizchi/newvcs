@@ -1005,3 +1005,59 @@ fn a_push_sent_again_without_its_history_and_refused_on_its_base_is_still_unhear
   assert_eq!(code, 0, "{said}");
   assert_eq!(ok(&dir, "$NV sync o >/dev/null && cd o && $NV git log --format=%s"), "c\nh1\nseed");
 }
+
+/// A server that lies about issues and pull requests (`nv issue`, `nv pr`), from the third review
+/// of the pull request that added them: a refusal's text reaches the terminal as it was sent, a
+/// listing that never moves on never ends, and a head that is no commit makes `nv pr review` fall
+/// over after it has written a review of it.
+#[test]
+fn issues_and_pull_requests_hold_a_lying_server_to_what_it_may_say() {
+  let Some((dir, real)) = setup("comm-lies") else { return };
+  let lie = Arc::new(Mutex::new(honest()));
+  let through = lying(real.split("/t/").next().unwrap().to_string(), lie.clone());
+  let url = format!("{through}/t/{}", real.split("/t/").nth(1).unwrap());
+
+  // A refusal, by a rule or of the key, is shown without what a terminal takes for a command.
+  for refusal in [r#"{"error":"no\u001b[2J\rway","rule":"comm"}"#, r#"{"error":"no\u001b[2J\rway"}"#] {
+    for status in [401u16, 403] {
+      *lie.lock().unwrap() =
+        Box::new(move |_, path: &str, _, _| path.contains("/comm/comm?").then(|| (status, refusal.as_bytes().to_vec())));
+      let (code, said) = code_of(&dir, &format!("$NV issue show {url} 1"));
+      assert_eq!(code, 2, "{status} {refusal}: {said}");
+      assert!(said.contains("no[2Jway"), "{status} {refusal}: {said:?}");
+      assert!(!said.contains(['\u{1b}', '\r']), "{status} {refusal}: {said:?}");
+    }
+  }
+
+  // A listing that says there is more after a page that does not move past where it started.
+  *lie.lock().unwrap() = Box::new(|_, path: &str, _, _| {
+    path.contains("/comm/comm?kind=issue").then(|| {
+      let page = r#"{"items":[{"number":1,"kind":"issue","state":"open","title":"t","labels":[],"comments":0}],"more":true}"#;
+      (200, page.as_bytes().to_vec())
+    })
+  });
+  let (code, said) = code_of(&dir, &format!("timeout 60 $NV issue list {url}"));
+  assert_eq!(code, 2, "{said}");
+  assert!(said.contains("did not move past"), "{said}");
+
+  // A head whose tip is no commit: refused before a review of it is written.
+  let pushed = Arc::new(Mutex::new(false));
+  let seen = pushed.clone();
+  *lie.lock().unwrap() = Box::new(move |method: &str, path: &str, _, _| {
+    let item = r#"{"number":1,"kind":"pull","state":"open","title":"t","head":"h","base":"main","labels":[],"comments":0,"files":[]}"#;
+    if path.contains("/comm/comm?number=1") {
+      Some((200, item.as_bytes().to_vec()))
+    } else if path.contains("/refs/h") {
+      Some((200, r#"{"tip":"aaaaaaaaaaa\u00e9","seq":1}"#.as_bytes().to_vec()))
+    } else if method == "POST" && path.contains("/push/comm") {
+      *seen.lock().unwrap() = true;
+      Some((200, br#"{"tip":"x","seq":1,"numbers":{}}"#.to_vec()))
+    } else {
+      None
+    }
+  });
+  let (code, said) = code_of(&dir, &format!("$NV pr review {url} 1 approve"));
+  assert_eq!(code, 2, "{said}");
+  assert!(said.contains("is not a commit"), "{said}");
+  assert!(!*pushed.lock().unwrap(), "a review of what is not a commit was sent: {said}");
+}
