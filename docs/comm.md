@@ -7,9 +7,11 @@ and what it gives up.
 ## Where they live
 
 A repository's issues and pull requests are files on a ref of its own,
-`comm`, beside the refs that hold code. Nothing else about them is stored:
-whatever the server or a client shows of an issue is derived from the
-files of `comm`, and can be derived again from a clone of it.
+`comm`, beside the refs that hold code. Whatever the server or a client
+shows of an issue is derived from the files of `comm`, with one thing
+more: who wrote each file, which only the server knows ([Who wrote
+it](#who-wrote-it)). A clone of `comm` derives all the rest; with the
+server's record of who landed each commit, it derives that too.
 
 - **Not in the code's tree.** A directory such as `.comm/` on `main` would
   put every comment into the code's history, every checkout of the code
@@ -45,13 +47,15 @@ pulls/<id>/<event>.md
   and orders nothing.
 - **Order is the order of landing.** A ref is one line of commits (the
   server rebases, it does not merge), so every reader sees the files of
-  `comm` arrive in the same order. The state of an issue is its events
-  folded in that order. A writer whose clock is wrong does not reorder
-  anything.
+  `comm` arrive in the same order. Within one commit, its files are taken
+  in the order of their paths, byte by byte, so that two `open.md` files
+  or two edits of one issue in one push are ordered too. The state of an
+  issue is its events folded in that order. A writer whose clock is wrong
+  does not reorder anything.
 - **Numbers.** `#42` is not chosen by the writer, as two writers would
   choose the same one and the later would be refused. The server numbers
   an `open.md` when it lands: one more than the number of `open.md` files
-  that landed before it, issues and pull requests counted together, as
+  before it in that order, issues and pull requests counted together, as
   GitHub counts them. The number is derived from history, so a clone can
   work it out too, and the server keeps it in a table of its own so as
   not to count each time. A writer learns the number from the answer to
@@ -114,7 +118,8 @@ author of a file is the label of the key whose push landed it, which only
 the server knows. The server keeps that today only for a commit it put on
 a newer tip (`provenance`). Under the rule `comm` it keeps it for every
 commit that lands, and answers it with the file. A clone has the files
-but not the labels unless it asks the server.
+but not the labels unless it asks the server: shown from a clone alone,
+a file's author is what the file claims, and says so.
 
 This needs a kind of key the server does not have yet: one that reads the
 repository and writes `comm` and nothing else (`commenter`). Keys today
@@ -143,15 +148,17 @@ server keeps the fold in a table of its own (number, kind, state, title,
 labels, who opened it, when it last changed), updated by the push that
 lands the events, from the paths of that push alone, as `path_index` is.
 A push costs its own files, never the number of issues (What must hold:
-the cost scales with what changed). The table is derived: it can be
-dropped and built again from `comm`.
+the cost scales with what changed). The table is derived: the server can
+drop it and build it again from `comm` and its record of who landed each
+commit.
 
 ## Through `gh`
 
 `gh` speaks to a GitHub Enterprise host it is pointed at
 (`GH_HOST=<server>`, a key in `GH_ENTERPRISE_TOKEN`). It reads and writes
 through `https://<server>/api/v3/` (REST) and `https://<server>/api/graphql`.
-`gh api` needs only REST. Most of `gh issue` and `gh pr` sends GraphQL:
+`gh api` with a REST path needs only REST; `gh api graphql`, and most of
+`gh issue` and `gh pr`, send GraphQL:
 the server answers the queries `gh` sends, which are fixed strings in
 `gh`, and nothing else, as `nv git` answers what it speaks and refuses
 the rest.

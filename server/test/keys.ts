@@ -8,6 +8,7 @@
 import assert from "node:assert/strict";
 import { blobIdOf, encode, type Commit } from "../src/commit.ts";
 import { admin, bare } from "./key.ts";
+import { rawRequest } from "./raw.ts";
 
 const server = process.env.NV_SERVER ?? "http://localhost:8799";
 const stamp = Date.now();
@@ -44,7 +45,9 @@ const grant = async (repo: string, label: string, may: string, more = "") =>
   assert.match(await said(unknown), /opens nothing/);
   // A key is one word; anything else is no key at all.
   for (const header of ["Basic abc", "Bearer", "Bearer a b", `bearer ${admin}`, `Bearer ${admin} x`]) {
-    assert.equal((await bare(`${server}/${a}/refs/main`, { headers: { authorization: header } })).status, 401, header);
+    // Named without the key: run against a deployment, a failure here would print it.
+    const named = header.replace(admin, "<the server's key>");
+    assert.equal((await bare(`${server}/${a}/refs/main`, { headers: { authorization: header } })).status, 401, named);
   }
   // Nothing was written by any of them.
   assert.equal((await fetch(`${server}/${a}/refs/main`)).status, 404);
@@ -163,7 +166,6 @@ const writer = await grant(a, "writer", "write");
   // `adopt?from=` asked whether the key read the source before the body came, and never again:
   // taken back meanwhile, the key still had the source's contents handed to the target, and read
   // them there (twenty-second round).
-  const { request } = await import("node:http");
   const [src, dst] = [`t/keys-src-${stamp}`, `t/keys-dst-${stamp}`];
   const secret = text(`secret ${stamp}\n`);
   assert.equal((await fetch(`${server}/${src}/push/main`, { method: "POST", body: first(secret) })).status, 200);
@@ -175,7 +177,7 @@ const writer = await grant(a, "writer", "write");
   const body = frame(new Uint8Array([...u(0o100644), ...u(name.length), ...name, ...blobIdOf(secret)]));
   const at = new URL(`${server}/${dst}/adopt/trees?from=/${src}`);
   const [status, answer] = await new Promise<[number, string]>((done, fail) => {
-    const req = request({ host: at.hostname, port: at.port, path: at.pathname + at.search, method: "POST", headers: { authorization: `Bearer ${ann.key}`, "transfer-encoding": "chunked" } }, (res) => {
+    const req = rawRequest(at, { method: "POST", headers: { authorization: `Bearer ${ann.key}`, "transfer-encoding": "chunked" } }, (res) => {
       let b = "";
       res.on("data", (d) => (b += d));
       res.on("end", () => done([res.statusCode!, b]));

@@ -30,7 +30,8 @@ admin="$NV_TOKEN"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 # The commits made here are the check's, not the user's: none of their Git configuration (a
-# signing key, hooks) applies to them.
+# signing key, hooks) applies to them, and no repository the caller is in is the one Git works on.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_COMMON_DIR GIT_CONFIG GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS
 printf '[user]\n\tname = check-server\n\temail = check-server@example.com\n' > "$work/gitconfig"
 export GIT_CONFIG_GLOBAL="$work/gitconfig" GIT_CONFIG_NOSYSTEM=1
 
@@ -48,6 +49,13 @@ as() {
   local who="$1"
   shift
   env -u NV_TOKEN NV_KEYS="$work/keys-$who" "$nv" "$@"
+}
+# A push that has to be refused: by the server, for the reason given. A push that fails any other
+# way (the server out of reach, a workspace in a bad state) is a failed check, not a refusal.
+refused() {
+  local who="$1" dir="$2" why="$3" what="$4" said
+  if said="$(as "$who" push "$dir" 2>&1 > /dev/null)"; then fail "$what pushed"; fi
+  [[ "$said" == *"the server refused the key"*"$why"* ]] || fail "$what was to be refused for its key, and its push failed otherwise: $said"
 }
 printf '%s\n' "$admin" | as owner key "$server" > /dev/null
 as owner grant "$url" writer write > "$work/writer.key"
@@ -67,9 +75,9 @@ as reader clone "$url" main "$work/r" > /dev/null || fail "a reader could not cl
 cmp -s "$work/w/a.txt" "$work/r/a.txt" || fail "the reader's clone does not have the writer's file"
 printf 'from the reader\n' > "$work/r/a.txt"
 as reader commit "$work/r" "not allowed" > /dev/null
-if as reader push "$work/r" > /dev/null 2>&1; then fail "a key that only reads pushed"; fi
+refused reader "$work/r" "may read" "a key that only reads"
 
-# The writer's second commit lands, and the reader's sync brings it.
+# The writer's second commit lands, and a later clone has it.
 printf 'second\n' > "$work/w/b.txt"
 as writer commit "$work/w" "second" > /dev/null
 as writer push "$work/w" > /dev/null || fail "a writer's second push was refused"
@@ -80,6 +88,6 @@ cmp -s "$work/w/b.txt" "$work/o/b.txt" || fail "a later clone does not have the 
 as owner revoke "$url" writer > /dev/null
 printf 'third\n' > "$work/w/c.txt"
 as writer commit "$work/w" "after revoke" > /dev/null
-if as writer push "$work/w" > /dev/null 2>&1; then fail "a key taken back pushed"; fi
+refused writer "$work/w" "opens nothing" "a key taken back"
 
 say "check-server: $server passed"

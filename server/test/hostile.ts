@@ -10,7 +10,7 @@
 import assert from "node:assert/strict";
 import { blake3 } from "@noble/hashes/blake3.js";
 import { blobHasher, blobIdOf, encode, hex, idOf, type Commit } from "../src/commit.ts";
-import { request as httpRequest } from "node:http";
+import { rawRequest } from "./raw.ts";
 import { admin } from "./key.ts";
 
 const server = process.env.NV_SERVER ?? "http://localhost:8799";
@@ -658,8 +658,9 @@ for (const [link, dir] of [["ss", "\u00df"], ["s", "\u017f"], ["fi", "\ufb01"], 
     new Promise<{ status: number; body: string; ms: number }>((done, fail) => {
       const started = Date.now();
       const at = new URL(`${server}${path}`);
-      const asked = httpRequest(
-        { host: at.hostname, port: at.port, path: at.pathname + at.search, method, headers: { "content-length": String(length), authorization: `Bearer ${admin}` } },
+      const asked = rawRequest(
+        at,
+        { method, headers: { "content-length": String(length), authorization: `Bearer ${admin}` } },
         (answer) => {
           let body = "";
           answer.on("data", (part) => (body += part));

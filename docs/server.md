@@ -611,7 +611,16 @@ refusal a push of a content its commit does not name had before the
 thirty-ninth round ("not sent"), where the server now says the push
 carries a content no commit of it names: the scripted checks are run by
 hand, not by `pnpm test`, and one had fallen behind. The refusal was
-right; the check now expects its words.
+right; the check now expects its words. And `hostile.ts` and `keys.ts`
+send a few requests through node's own client (a body that stops coming,
+one sent slowly), which went over plain http whatever the address said:
+against a deployment, that was the server's own key, and a repository's,
+in the clear on port 80. They go over https where the address says https
+now (`test/raw.ts`, held by `test/raw.test.ts`), and no check names the
+server's key in what it prints on a failure. `tools/check-server.sh`
+leaves the caller's `GIT_DIR` and Git configuration out of the commits it
+makes, and takes a push as refused only when the server refused its key,
+not when the push failed some other way.
 
 Not in it: `test/e2e.ts` and the benchmarks, which push thousands of times
 and measure; and what a deployment is apart from its answers (that the
