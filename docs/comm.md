@@ -99,7 +99,7 @@ Looks good, but the test does not cover the empty case.
 | `label`, `unlabel` | `name` | Adds or takes away a label. |
 | `assign`, `unassign` | `who` (a key's label) | |
 | `review` | `verdict` (`approve`, `request-changes`, `comment`), `commit` | A review of the pull request at that commit. |
-| `hide` | `of` | Hides a comment from what is shown. The file stays. |
+| `hide` | `of` | Is to hide a comment from what is shown; the file stays. Not applied yet ([Not built yet](#not-built-yet)). |
 | `merge` | `commit` | Written by the server alone, as `base` takes `head` (below). A push that carries one is refused. |
 
 A kind a reader does not know is kept and passed over, so that later kinds
@@ -248,7 +248,8 @@ comes before `gh`.
 `nv issue show` and `list` show what others wrote without the control
 characters a terminal takes for commands (an escape, a carriage return,
 a backspace), which could rewrite or hide what was shown above it. The
-files keep them.
+files keep them. What the server says when it refuses, and the names it
+gives in that answer, are shown the same way.
 
 ## Not built yet
 
@@ -256,6 +257,8 @@ files keep them.
   event with it. A pull request is never shown as `merged` today.
 - `edit` lands and is kept, and changes the title it names; what is
   shown of a body is the first, with the edit after it.
+- `hide` lands and is kept, but nothing is hidden: `nv issue show` and
+  `nv pr show` show the comment it names, and the `hide` after it.
 - Git's smart HTTP and `gh` (steps 4 and 5).
 
 ## Given up, and open

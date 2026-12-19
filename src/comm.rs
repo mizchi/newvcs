@@ -74,7 +74,7 @@ fn answered(what: &str, status: u16, answer: &[u8]) -> Result<serde_json::Value>
   }
   let why =
     said["error"].as_str().map(str::to_string).unwrap_or_else(|| String::from_utf8_lossy(&answer[..answer.len().min(200)]).into_owned());
-  Err(format!("{what} ({status}): {why}"))
+  Err(format!("{what} ({status}): {}", one_line(&why)))
 }
 
 fn id_of(text: &str) -> Option<Id> {
@@ -187,7 +187,8 @@ pub fn review(url: &str, number: u64, verdict: &str, text: &str) -> Result<Strin
   let item = item(&at, Area::Pull, number)?;
   let head = item["head"].as_str().ok_or("the pull request names no head")?;
   let (status, answer) = remote::send(("GET", &format!("{at}/refs/{head}")), None)?;
-  let tip = answered(&format!("`{head}`"), status, &answer)?["tip"].as_str().ok_or("the server's answer names no tip")?.to_string();
+  let tip =
+    answered(&format!("`{}`", one_line(head)), status, &answer)?["tip"].as_str().ok_or("the server's answer names no tip")?.to_string();
   write(url, Area::Pull, number, "review", &[("verdict", verdict), ("commit", &tip)], text)?;
   Ok(tip)
 }
@@ -252,11 +253,11 @@ pub fn show(url: &str, area: Area, number: u64) -> Result<String> {
     let id = f["id"].as_str().unwrap_or_default();
     let (status, answer) = remote::send(("GET", &format!("{at}/objects/{id}")), None)?;
     if status != 200 {
-      return Err(format!("the server did not hand over {} ({status})", f["path"].as_str().unwrap_or_default()));
+      return Err(format!("the server did not hand over {} ({status})", one_line(f["path"].as_str().unwrap_or_default())));
     }
     // What a file says is held to its id before it is shown: the server is not trusted to.
     if id_of(id).is_none_or(|id| object_id(Kind::Blob, &answer) != id) {
-      return Err(format!("what the server handed over as {id} is not that content"));
+      return Err(format!("what the server handed over as {} is not that content", one_line(id)));
     }
     let text = String::from_utf8_lossy(&answer);
     let (header, body) = text.split_once("\n\n").unwrap_or((&text, ""));
@@ -297,5 +298,15 @@ mod tests {
     assert!(!shown.chars().any(|c| c.is_control()), "{shown:?}");
     assert!(shown.contains("a[2Jbc"), "{shown:?}");
     assert_eq!(printable("one\n\ttwo\u{1b}[1A\r\n"), "one\n\ttwo[1A\n");
+  }
+
+  /// What the server says when it refuses is shown the same way, in its JSON answer or not.
+  #[test]
+  fn a_refusal_is_shown_without_control_characters() {
+    for answer in [&br#"{"error":"no\u001b[2J\r\nway"}"#[..], &b"no\x1b[2J\r\nway"[..]] {
+      let said = answered("it", 400, answer).unwrap_err();
+      assert!(!said.chars().any(|c| c.is_control()), "{said:?}");
+      assert!(said.ends_with("): no[2J way"), "{said:?}");
+    }
   }
 }

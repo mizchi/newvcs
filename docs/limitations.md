@@ -32,8 +32,9 @@
   `nv git clone`, `nv import` and `nv adopt`. Issues and pull requests are
   kept on a ref under the rule [`comm`](comm.md) and written with
   `nv issue` and `nv pr`, but a pull request is not merged through them,
-  and `gh` cannot speak to the server. Any key that may comment may close
-  or label any issue: who opened one does not own it.
+  a `hide` is kept but hides nothing from `show`, and `gh` cannot speak
+  to the server. Any key that may comment may close or label any issue:
+  who opened one does not own it.
 
 - A deployed server has not been measured, nor checked by anyone but its
   deployer: `tools/check-server.sh` is what a deployer runs
