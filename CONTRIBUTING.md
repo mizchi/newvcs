@@ -177,6 +177,16 @@ NV_SERVER=http://localhost:8799 node test/packed.ts
 NV_SERVER=http://localhost:8799 node test/hostile.ts
 ```
 
+`tools/check-server.sh`, from the top of the repository, runs those
+scripted checks (not `test:e2e`) and a round trip through `nv` with keys
+of a repository, against the server `NV_SERVER` names with its own key in
+`NV_TOKEN`: the same script a deployer runs against a deployment
+([Checking a deployment](docs/server.md#checking-a-deployment)).
+
+```bash
+NV_SERVER=http://localhost:8799 NV_TOKEN=local-dev-key-not-a-secret tools/check-server.sh
+```
+
 And from the top of the repository, the client's tests against it:
 
 ```bash

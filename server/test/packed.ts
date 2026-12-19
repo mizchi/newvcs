@@ -114,7 +114,7 @@ const nothing = new Uint8Array();
     ["cut short", packedAs(frameOf.subarray(0, frameOf.length - 1), source.length), /compressed/],
     ["with a byte after it", packedAs(cat(frameOf, Uint8Array.of(0)), source.length), /compressed/],
     ["no frame at all", packedAs(text("not a frame"), source.length), /compressed/],
-    ["another content than the commit names", packed(text("something else\n")), /not sent/],
+    ["another content than the commit names", packed(text("something else\n")), /no commit of the push names/],
     ["64 MB said to be as large as the file", packedAs(bomb, source.length), /compressed/],
     ["64 MB said to be 64 MB", packedAs(bomb, 64 << 20), /16 MB/],
     ["a way of sending nobody speaks", cat(Uint8Array.of(2), source), /as it is \(0\) or as a zstd frame \(1\)/],
@@ -132,7 +132,7 @@ const nothing = new Uint8Array();
   // Without `z`, a content is what its frame holds, as before: the same bytes are another content.
   const old = await fetch(`${server}/${repo}/push/main`, { method: "POST", body: one(packed(source)) });
   assert.equal(old.status, 400);
-  assert.match(await said(old), /not sent/);
+  assert.match(await said(old), /no commit of the push names/);
   const plain = await fetch(`${server}/${repo}/push/main`, { method: "POST", body: one(source) });
   assert.equal(plain.status, 200, await plain.clone().text());
   assert.deepEqual([(await storage(repo)).bytes, (await storage(repo)).raw], [source.length, source.length]);

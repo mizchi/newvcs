@@ -582,6 +582,42 @@ paths and not others; a limit on how much or how often a key may write;
 a record of which key pushed which commit; a key anyone may read a
 public repository with.
 
+## Checking a deployment
+
+Every number and check on this page was made against `cf dev` or node's
+stand-in. A deployment is checked from outside, by its deployer (no agent
+deploys the Worker), with the deployment's own key:
+
+```sh
+NV_SERVER=https://nv.example.com NV_TOKEN=<NV_ADMIN of the deployment> tools/check-server.sh
+```
+
+It runs the server's scripted checks against that address (`keys.ts`,
+`hostile.ts`, `tiers.ts`, `packed.ts`, `links.ts`), then a round trip
+through `nv` with keys of a repository, each kept in a file of its own as
+`nv key` keeps them: a key that writes starts a ref; a key that reads
+clones it and has its file, and its push is refused; a second push lands
+and a later clone has it; and once the writing key is taken back, its next
+push is refused. It stops at the first check that fails, and names it.
+Given a key that reads where it should write, or no `revoke`, it fails
+where it should. The server's own key goes over https, or to this machine,
+or the script refuses before it sends anything. Each check works in
+repositories of its own under the owner `t`, named with the time, and
+leaves them: the server removes no repository.
+
+Against `cf dev` on the 4-core Linux VM, at the commit that added it, it
+passed in 85 s. Running it found that `packed.ts` still expected the
+refusal a push of a content its commit does not name had before the
+thirty-ninth round ("not sent"), where the server now says the push
+carries a content no commit of it names: the scripted checks are run by
+hand, not by `pnpm test`, and one had fallen behind. The refusal was
+right; the check now expects its words.
+
+Not in it: `test/e2e.ts` and the benchmarks, which push thousands of times
+and measure; and what a deployment is apart from its answers (that the
+Durable Object confirms a write with three of five followers, how
+repositories spread over machines). Neither has been measured deployed.
+
 ## Promoting a candidate (mizchi/newvcs#98)
 
 A team of writers pushes to one ref, `dev`, in parallel. Another ref,
