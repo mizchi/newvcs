@@ -144,7 +144,8 @@ fn send_untimed((method, url): (&str, &str), payload: Option<&[u8]>) -> Result<(
     Err(e) => return Err(format!("cannot reach the server: {e}")),
   };
   if status == 401 || status == 403 {
-    let said = json(&answer).ok().and_then(|v| v["error"].as_str().map(str::to_string)).unwrap_or_else(|| format!("HTTP {status}"));
+    // What the server says is shown as one line without what a terminal takes for a command.
+    let said = json(&answer).ok().and_then(|v| v["error"].as_str().map(crate::comm::one_line)).unwrap_or_else(|| format!("HTTP {status}"));
     // Refused by a rule of the ref, whatever the key (fiftieth round: it was said to be the key's).
     if json(&answer).is_ok_and(|v| v["rule"].is_string()) {
       return Err(format!("the server refused it: {said}"));
@@ -208,8 +209,8 @@ pub fn granted(url: &str) -> Result<Vec<(String, String, String)>> {
 pub fn grant(url: &str, label: &str, may: &str, same_as: Option<&str>) -> Result<Option<String>> {
   let at = repository(url)?;
   label_ok(label)?;
-  if !["read", "write", "worker", "checker", "supervisor"].contains(&may) {
-    return Err(format!("a key may `read` or `write`, or be a `worker`, a `checker` or a `supervisor`, not `{may}`"));
+  if !["read", "write", "commenter", "worker", "checker", "supervisor"].contains(&may) {
+    return Err(format!("a key may `read` or `write`, or be a `commenter`, a `worker`, a `checker` or a `supervisor`, not `{may}`"));
   }
   let hash = match same_as {
     Some(other) => {

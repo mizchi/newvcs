@@ -13,6 +13,7 @@
 
 pub mod checks;
 pub mod colocated;
+pub mod comm;
 pub mod commit;
 pub mod conflict;
 pub mod drivers;
