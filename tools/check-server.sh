@@ -43,7 +43,8 @@ done
 
 # ------------------------------------------------------------ nv, with keys of a repository
 say "== nv"
-url="$server/t/check-$(date +%s)-$$"
+# Two runs against one server, from different machines, must not share a repository.
+url="$server/t/check-$(date +%s)-$(od -An -N6 -tx1 /dev/urandom | tr -d " \n")"
 # Each person keeps their keys in a file of their own, as `nv key` would in ~/.config/nv/keys.
 as() {
   local who="$1"
