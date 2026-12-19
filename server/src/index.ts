@@ -106,7 +106,7 @@ import { contentSaid, dotfile, pathSaid } from "./fsck.ts";
 
 
 export { Repo };
-import { COMM, commChange, commFile, type CommFiles, commPath } from "./comm.ts";
+import { COMM, commChange, commFile, type CommFiles, commPath, commTooBig } from "./comm.ts";
 
 /// A commit's id, by the compiled BLAKE3 (round 32: the JavaScript one, at a twentieth of the speed,
 /// was most of the time of a push of a large message).
@@ -1778,8 +1778,16 @@ export default {
           if (rule === COMM) {
             comm = {};
             const sent = new Map(contents.map((c) => [hex(c.id), c]));
-            const elsewhere = commChanges.filter((f) => !sent.has(hex(f.id))).map((f) => f.id);
-            const stored = elsewhere.length > 0 ? await read(env, await repo.where(elsewhere)) : new Map<string, Uint8Array>();
+            const elsewhere = commChanges.filter((f) => !sent.has(hex(f.id)));
+            // A content the repository holds is named by its id, which says nothing of its size: each
+            // is held to the size of a file here as the repository has it, before it is read.
+            const placed = elsewhere.length > 0 ? await repo.where(elsewhere.map((f) => f.id)) : [];
+            const sizes = new Map(placed.map((p) => [hex(p.id), p.raw ?? p.length]));
+            for (const f of elsewhere) {
+              const big = commTooBig(f.path, sizes.get(hex(f.id)) ?? 0);
+              if (big) return commRefused(big);
+            }
+            const stored = placed.length > 0 ? await read(env, placed) : new Map<string, Uint8Array>();
             const refs = new Map<string, boolean>();
             for (const f of commChanges) {
               const here = sent.get(hex(f.id));

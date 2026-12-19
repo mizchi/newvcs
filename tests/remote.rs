@@ -15867,8 +15867,11 @@ fn issues_and_pull_requests_on_comm() {
   let pulls = ok("carol", &format!("$NV pr list {url} 2>&1"));
   assert!(pulls.contains("#2") && pulls.contains("fix the crash") && pulls.contains("main") && pulls.contains("alice"), "{pulls}");
 
+  // A comment that would clear the screen of whoever reads it is shown without what does that.
+  ok("bob", &format!("$NV issue comment {url} 1 \"$(printf 'gone\\033[2J\\rhere')\" >/dev/null 2>&1"));
   // Shown whole: what each file says, under the label of the key that landed it.
   let shown = ok("carol", &format!("$NV issue show {url} 1 2>&1"));
+  assert!(shown.contains("gone[2Jhere") && !shown.contains('\u{1b}') && !shown.contains('\r'), "{shown:?}");
   assert!(shown.contains("#1 it crashes") && shown.contains("closed") && shown.contains("on start, every time"), "{shown}");
   assert!(shown.contains("bob") && shown.contains("me too 3") && shown.contains("again 8") && shown.contains("alice"), "{shown}");
   assert!(shown.find("on start, every time").unwrap() < shown.find("me too").unwrap(), "{shown}");

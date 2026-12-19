@@ -289,3 +289,49 @@ test("the listing folds what landed, and each file says who landed it", async ()
   await refused(await t.ask("/o/r/comm/comm?number=9"), 404, /no issue or pull request/);
   await refused(await t.ask("/o/r/comm/main"), 404, /not under the rule/);
 });
+
+test("a file of comm that names a large content the repository has is refused before the content is read", async () => {
+  const t = await repository();
+  // A content of the code, far over what a file of an issue may be, which a commenter's key can
+  // name by its id without sending it.
+  const big = text(`${"x".repeat(200 << 10)}\n`);
+  const code = commit(idOf(t.base), [["big", big]]);
+  assert.equal((await t.ask("/o/r/push/main?after=1", { method: "POST", body: frame(code, big), key: t.writer })).status, 200);
+  const id = ulid();
+  const c = commit(null, [[`issues/${id}/open.md`, big]]);
+  const gets: string[] = [];
+  const get = t.env.OBJECTS.get.bind(t.env.OBJECTS);
+  t.env.OBJECTS.get = ((key: string, options?: unknown) => (gets.push(key), get(key, options as never))) as typeof t.env.OBJECTS.get;
+  await refused(await t.ask("/o/r/push/comm?after=0", { method: "POST", body: frame(c), key: t.commenter }), 400, /64 KiB|65536|at most/);
+  assert.deepEqual(gets, [], "the content was read before its size was looked at");
+});
+
+test("a file of comm beside an open.md of a later commit of the same push is refused, not taken and then failed", async () => {
+  const t = await repository();
+  const id = ulid();
+  const on = t.at();
+  const comment = file({ kind: "comment" }, "early");
+  const open = t.issue("late");
+  const first = commit(on.parent, [[`issues/${id}/${ulid()}.md`, comment]]);
+  const second = commit(idOf(first), [[`issues/${id}/open.md`, open]]);
+  const r = await t.ask(`/o/r/push/comm?after=${on.after}&commits=2`, { method: "POST", body: frame(first, second, comment, open), key: t.commenter });
+  const answer = await refused(r, 400, /beside no/);
+  assert.equal(answer.rule, "comm");
+  // In one commit, the order of the files does not matter: the open.md is taken first.
+  const both = commit(on.parent, [[`issues/${id}/${ulid()}.md`, comment], [`issues/${id}/open.md`, open]]);
+  const ok = await t.ask(`/o/r/push/comm?after=${on.after}`, { method: "POST", body: frame(both, comment, open), key: t.commenter });
+  assert.equal(ok.status, 200, await ok.clone().text());
+  const item = await body(await t.ask("/o/r/comm/comm?number=1"));
+  assert.equal(item.comments, 1);
+});
+
+test("a commenter's key withdraws what it sent to comm", async () => {
+  const t = await repository();
+  const id = ulid();
+  const c = commit(null, [[`issues/${id}/open.md`, t.issue("x")]]);
+  const r = await t.ask(`/o/r/withdraw/comm?sent=${hex(idOf(c))}&sending=${"cd".repeat(16)}`, { method: "POST", key: t.commenter });
+  assert.equal(r.status, 200, await r.clone().text());
+  assert.deepEqual(await body(r), { withdrawn: true });
+  // A reader's key withdraws nothing.
+  await refused(await t.ask(`/o/r/withdraw/comm?sent=${hex(idOf(c))}&sending=${"ce".repeat(16)}`, { method: "POST", key: t.reader }), 403, /may read/);
+});

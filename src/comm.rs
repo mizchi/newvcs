@@ -213,10 +213,22 @@ pub fn list(url: &str, area: Area, state: Option<&str>) -> Result<Vec<serde_json
   }
 }
 
+/// Text someone else wrote, as it is shown: without what a terminal takes for a command (an
+/// escape, a carriage return, a backspace), which could rewrite or hide what was shown above it.
+/// Line ends and tabs stay where a body may have them.
+pub fn printable(text: &str) -> String {
+  text.chars().filter(|c| matches!(c, '\n' | '\t') || !c.is_control()).collect()
+}
+
+/// One line of someone else's text: a line end or a tab in it is a space.
+fn one_line(text: &str) -> String {
+  printable(text).replace(['\n', '\t'], " ")
+}
+
 /// A line of the listing.
 pub fn line(item: &serde_json::Value) -> String {
-  let s = |k: &str| item[k].as_str().unwrap_or_default().to_string();
-  let labels: Vec<&str> = item["labels"].as_array().into_iter().flatten().filter_map(|l| l.as_str()).collect();
+  let s = |k: &str| one_line(item[k].as_str().unwrap_or_default());
+  let labels: Vec<String> = item["labels"].as_array().into_iter().flatten().filter_map(|l| l.as_str()).map(one_line).collect();
   let refs = if s("kind") == "pull" { format!(" ({} -> {})", s("head"), s("base")) } else { String::new() };
   let comments = item["comments"].as_u64().unwrap_or_default();
   format!(
@@ -235,7 +247,7 @@ pub fn line(item: &serde_json::Value) -> String {
 pub fn show(url: &str, area: Area, number: u64) -> Result<String> {
   let at = repository(url)?;
   let item = item(&at, area, number)?;
-  let mut out = format!("#{number} {}\n{}\n", item["title"].as_str().unwrap_or_default(), line(&item));
+  let mut out = format!("#{number} {}\n{}\n", one_line(item["title"].as_str().unwrap_or_default()), line(&item));
   for f in item["files"].as_array().into_iter().flatten() {
     let id = f["id"].as_str().unwrap_or_default();
     let (status, answer) = remote::send(("GET", &format!("{at}/objects/{id}")), None)?;
@@ -248,18 +260,42 @@ pub fn show(url: &str, area: Area, number: u64) -> Result<String> {
     }
     let text = String::from_utf8_lossy(&answer);
     let (header, body) = text.split_once("\n\n").unwrap_or((&text, ""));
-    let said: Vec<&str> = header.lines().filter(|l| !l.starts_with("kind: ")).collect();
-    out.push_str(&format!("\n--- {}, {}", f["by"].as_str().unwrap_or_default(), f["kind"].as_str().unwrap_or_default()));
+    let said: Vec<String> = header.lines().filter(|l| !l.starts_with("kind: ")).map(one_line).collect();
+    out.push_str(&format!(
+      "\n--- {}, {}",
+      one_line(f["by"].as_str().unwrap_or_default()),
+      one_line(f["kind"].as_str().unwrap_or_default())
+    ));
     if !said.is_empty() {
       out.push_str(&format!(" ({})", said.join("; ")));
     }
     out.push('\n');
     if !body.is_empty() {
-      out.push_str(body);
+      let body = printable(body);
+      out.push_str(&body);
       if !body.ends_with('\n') {
         out.push('\n');
       }
     }
   }
   Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// What others wrote is shown without what a terminal takes for a command: an escape, a
+  /// carriage return, a backspace (a comment that rewrites the lines above it is not shown as one).
+  #[test]
+  fn what_others_wrote_is_shown_without_control_characters() {
+    let item = serde_json::json!({
+      "number": 1, "kind": "pull", "state": "open", "title": "a\u{1b}[2Jb\rc", "by": "bob\u{8}",
+      "head": "h\u{1b}]0;x\u{7}", "base": "main", "labels": ["l\u{1b}[31m"], "comments": 0,
+    });
+    let shown = line(&item);
+    assert!(!shown.chars().any(|c| c.is_control()), "{shown:?}");
+    assert!(shown.contains("a[2Jbc"), "{shown:?}");
+    assert_eq!(printable("one\n\ttwo\u{1b}[1A\r\n"), "one\n\ttwo[1A\n");
+  }
 }

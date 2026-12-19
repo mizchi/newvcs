@@ -446,7 +446,9 @@ export class Repo extends DurableObject<Env> {
   ): { landed: true } | { withdrawn: true; onRef?: true } | { error: string; status: number; rule?: string } {
     this.schema();
     return this.ctx.storage.transactionSync(() => {
-      this.hold(asker, "write");
+      // What may push to the ref may withdraw what it sent there: a commenter's key on a ref under
+      // the rule `comm`, decided here, with the rule as it is now.
+      this.hold(asker, this.rule(ref) === COMM ? "comment" : "write");
       const sql = this.ctx.storage.sql;
       // Under a rule too: a withdrawal moves nothing, and a sending made before the rule may still
       // be on its way, to land once the rule is taken away (seventy-eighth round: refused for the
@@ -2153,8 +2155,12 @@ export class Repo extends DurableObject<Env> {
     };
     if (!started && parented) refuse("a ref under the rule `comm` starts from nothing: its first commit has no parent");
     const had = (path: string) => sql.exec("SELECT 1 FROM path_index WHERE ref = ? AND path = ? LIMIT 1", ref, path).toArray().length > 0;
+    // An event is beside an `open.md` that landed before it, in an earlier commit or in its own,
+    // where the open is taken first: never one of a later commit, which the fold, commit by commit,
+    // would not have met yet, nor would anyone numbering from the ref's history.
     const added = new Set<string>();
     for (const changes of commits) {
+      const here: string[] = [];
       for (const c of changes) {
         const path = decoder.decode(c.path);
         const wrong = commChange(path, c.entry?.mode ?? null);
@@ -2162,13 +2168,14 @@ export class Repo extends DurableObject<Env> {
         if (added.has(path) || had(path)) refuse(`\`${path}\` is there already: a push to a ref under the rule \`comm\` only adds files, and never changes one`);
         if (!comm[path]) refuse(`\`${path}\` was not read as the push came`);
         added.add(path);
+        here.push(path);
       }
-    }
-    for (const path of added) {
-      const where = commPath(path)!;
-      if (where.name === "open") continue;
-      const open = `${where.area}/${where.id}/open.md`;
-      if (!added.has(open) && !had(open)) refuse(`\`${path}\` is beside no \`${open}\` that landed before it or in the same push`);
+      for (const path of here) {
+        const where = commPath(path)!;
+        if (where.name === "open") continue;
+        const open = `${where.area}/${where.id}/open.md`;
+        if (!added.has(open) && !had(open)) refuse(`\`${path}\` is beside no \`${open}\` that landed before it or in the same commit`);
+      }
     }
   }
 

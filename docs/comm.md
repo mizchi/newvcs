@@ -124,8 +124,13 @@ is kept, unless:
   that exists, no link and no directory set whole;
 - every file is at most 64 KiB, has a `kind` it may have where it is
   (`open` only in `open.md`, and every other file only beside an
-  `open.md` that landed before it or in the same push), and its header
-  lines are UTF-8 with no NUL;
+  `open.md` that landed before it, in an earlier commit or in its own:
+  never in a later commit of the same push, which neither the server's
+  fold nor anyone numbering from the ref's history would have met yet),
+  and its header lines are UTF-8 with no NUL. A file that names a content
+  the repository holds, without sending it, is held to the size of that
+  content as the repository has it before the content is read: an id
+  says nothing of how large what it names is;
 - a `pull` names a `head` and a `base` that are refs of this repository;
 - `edit` and `hide` name what they are `of` (`open.md` or `<event>.md`),
   `label` and `unlabel` a `name`, `assign` and `unassign` a `who`, and a
@@ -133,6 +138,10 @@ is kept, unless:
   hex digits; a kind is a word of lowercase letters and `-`, and no
   header line comes twice;
 - no file is there already, nor twice in the push.
+
+A key that may push to the ref may withdraw what it sent there: a
+commenter's key too, decided with the rule as it is when the withdrawal
+is taken.
 
 A pin onto a ref under the rule `comm` is refused (409), and the server
 merges nothing onto it: a push to it lands as sent or not at all. A push
@@ -235,6 +244,11 @@ comes before `gh`.
 3. The table for listing, and `GET` answers for it.
 4. Git's smart HTTP, reading first.
 5. `/api/v3/` and the GraphQL `gh` sends.
+
+`nv issue show` and `list` show what others wrote without the control
+characters a terminal takes for commands (an escape, a carriage return,
+a backspace), which could rewrite or hide what was shown above it. The
+files keep them.
 
 ## Not built yet
 

@@ -42,6 +42,13 @@ export type CommFile = { kind: string; headers: Record<string, string> };
 /// Of every file of a push, by its path.
 export type CommFiles = Record<string, CommFile>;
 
+/// The reason a file of this size is not one of an issue or a pull request, or `null`. Asked of a
+/// content the repository holds before it is read: an id names a content of any size.
+export function commTooBig(path: string, size: number): string | null {
+  if (size <= COMM_FILE_MAX) return null;
+  return `\`${path.slice(0, 256)}\` is ${size.toLocaleString("en-US")} bytes, and a file of an issue or a pull request is at most 64 KiB`;
+}
+
 const header = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 /// A file's header read, and held to what a file of its kind, where it is, may say: the reason in
@@ -49,7 +56,8 @@ const header = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 export function commFile(path: string, bytes: Uint8Array): CommFile | string {
   const where = commPath(path);
   if (!where) return `\`${path.slice(0, 256)}\` is not a file of an issue or a pull request: ${COMM_PATHS}`;
-  if (bytes.length > COMM_FILE_MAX) return `\`${path}\` is ${bytes.length.toLocaleString("en-US")} bytes, and a file of an issue or a pull request is at most 64 KiB`;
+  const big = commTooBig(path, bytes.length);
+  if (big) return big;
   // Header lines, then an empty line, then the body: the header is what comes before the first
   // empty line, or all of it where there is none.
   let end = bytes.length;
