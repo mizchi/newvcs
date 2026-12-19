@@ -26,6 +26,18 @@
   for a reported file the index does not have, where the file system
   folds case and nowhere else.
 
+- The server speaks nv's protocol and no other. Git cannot clone from it
+  or push to it (Git's smart HTTP, `git-upload-pack` and
+  `git-receive-pack`, is not there): Git meets nv at the client, through
+  `nv git clone`, `nv import` and `nv adopt`. Issues and pull requests are
+  not kept anywhere, and `gh` cannot speak to the server; [`comm`](comm.md)
+  is the design for both, not built.
+
+- A deployed server has not been measured, nor checked by anyone but its
+  deployer: `tools/check-server.sh` is what a deployer runs
+  ([Checking a deployment](server.md#checking-a-deployment)). Every number
+  in [The server](server.md) is from `cf dev` or node's stand-in.
+
 - The server checks a push against the spellings of the ref's paths it
   has kept since those checks were added: a ref older than them was not
   gone over. It knows the entries of a directory set whole one level
