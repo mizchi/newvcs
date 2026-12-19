@@ -1,8 +1,24 @@
-# Issues and pull requests in the store (`comm`): a design
+# Issues and pull requests in the store (`comm`)
 
-Nothing here is built yet. This is what is to be built, and why it is
-shaped this way. Each part names the property in `AGENTS.md` it leans on,
-and what it gives up.
+The first three steps of the [order of work](#order-of-work) are built:
+the rule `comm` on the server with its checks, numbers and the label kept
+for each file; `nv issue` and `nv pr`; and the server's listing. Merging a
+pull request, Git's smart HTTP and `gh` are not ([Not built
+yet](#not-built-yet)). Each part names the property in `AGENTS.md` it
+leans on, and what it gives up.
+
+```
+nv team rule <url> comm comm                       # with the server's own key, before anything is on `comm`
+nv grant <url> bob commenter                       # a key that writes issues and pull requests, and no code
+nv issue open <url> 'it crashes' 'on start'         # prints 1
+nv issue comment <url> 1 'me too'
+nv issue label <url> 1 bug
+nv pr open <url> 'fix the crash' fix main 'closes #1' # prints 2
+nv pr review <url> 2 approve 'good'
+nv issue close <url> 1
+nv issue list <url> [open|closed|merged|all]
+nv pr show <url> 2
+```
 
 ## Where they live
 
@@ -47,9 +63,11 @@ pulls/<id>/<event>.md
   and orders nothing.
 - **Order is the order of landing.** A ref is one line of commits (the
   server rebases, it does not merge), so every reader sees the files of
-  `comm` arrive in the same order. Within one commit, its files are taken
-  in the order of their paths, byte by byte, so that two `open.md` files
-  or two edits of one issue in one push are ordered too. The state of an
+  `comm` arrive in the same order. Within one commit, its `open.md` files
+  are taken first and then the rest, each in the order of their paths,
+  byte by byte, so that two `open.md` files or two edits of one issue in
+  one push are ordered too, and an issue opened in a commit is there for
+  the comments on it in the same commit. The state of an
   issue is its events folded in that order. A writer whose clock is wrong
   does not reorder anything.
 - **Numbers.** `#42` is not chosen by the writer, as two writers would
@@ -81,7 +99,7 @@ Looks good, but the test does not cover the empty case.
 | `label`, `unlabel` | `name` | Adds or takes away a label. |
 | `assign`, `unassign` | `who` (a key's label) | |
 | `review` | `verdict` (`approve`, `request-changes`, `comment`), `commit` | A review of the pull request at that commit. |
-| `hide` | `of` | Hides a comment from what is shown. The file stays. |
+| `hide` | `of` | Is to hide a comment from what is shown; the file stays. Not applied yet ([Not built yet](#not-built-yet)). |
 | `merge` | `commit` | Written by the server alone, as `base` takes `head` (below). A push that carries one is refused. |
 
 A kind a reader does not know is kept and passed over, so that later kinds
@@ -93,18 +111,42 @@ without a refusal, and it is shown: every edit stays in the history.
 
 ## What the server checks
 
-`comm` is held to a rule, as a ref that only promotion moves is today
-(`POST /<o>/<r>/rule/comm?rule=comm`). Under it a push is refused, before
-anything of it is kept, unless:
+`comm` is held to a rule, as a ref that only promotion moves is
+(`POST /<o>/<r>/rule/comm?rule=comm`, `nv team rule <url> comm comm`,
+with the server's own key). The rule is put on a ref that has no commit
+yet (409 otherwise): what landed before it was never checked nor
+numbered. The ref's first commit has no parent. Under the rule a push is
+refused (400, with `"rule": "comm"` in the answer), before anything of it
+is kept, unless:
 
 - every change adds a path that was not there, under `issues/<id>/` or
   `pulls/<id>/`, named as above, with no removal, no change to a file
   that exists, no link and no directory set whole;
 - every file is at most 64 KiB, has a `kind` it may have where it is
   (`open` only in `open.md`, and every other file only beside an
-  `open.md` that landed before it or in the same push), and its header
-  lines are UTF-8 with no NUL;
-- a `pull` names a `head` and a `base` that are refs of this repository.
+  `open.md` that landed before it, in an earlier commit or in its own:
+  never in a later commit of the same push, which neither the server's
+  fold nor anyone numbering from the ref's history would have met yet),
+  and its header lines are UTF-8 with no NUL. A file that names a content
+  the repository holds, without sending it, is held to the size of that
+  content as the repository has it before the content is read: an id
+  says nothing of how large what it names is;
+- a `pull` names a `head` and a `base` that are refs of this repository;
+- `edit` and `hide` name what they are `of` (`open.md` or `<event>.md`),
+  `label` and `unlabel` a `name`, `assign` and `unassign` a `who`, and a
+  `review` is of a pull request, with a `verdict` and a `commit` of 64
+  hex digits; a kind is a word of lowercase letters and `-`, and no
+  header line comes twice;
+- no file is there already, nor twice in the push.
+
+A key that may push to the ref may withdraw what it sent there: a
+commenter's key too, decided with the rule as it is when the withdrawal
+is taken.
+
+A pin onto a ref under the rule `comm` is refused (409), and the server
+merges nothing onto it: a push to it lands as sent or not at all. A push
+that came in before the rule was put and reaches the repository after it
+is refused, to be sent again, rather than landed unchecked.
 
 These are checked where a push comes in, all of it, as every other
 arrival is (What must hold: what comes from outside is checked where it
@@ -115,16 +157,18 @@ never accepted and then misread.
 
 A name in a file is whatever its writer typed. What is shown as the
 author of a file is the label of the key whose push landed it, which only
-the server knows. The server keeps that today only for a commit it put on
-a newer tip (`provenance`). Under the rule `comm` it keeps it for every
-commit that lands, and answers it with the file. A clone has the files
-but not the labels unless it asks the server: shown from a clone alone,
-a file's author is what the file claims, and says so.
+the server knows. Under the rule `comm` the server keeps it for every file
+that lands, with when it landed, and answers it with the file. A clone has
+the files but not the labels unless it asks the server: shown from a
+clone alone, a file's author is what the file claims. `nv issue` and
+`nv pr` write no name in the commit (`nv <nv@comm.invalid>`): what they
+show is the server's.
 
-This needs a kind of key the server does not have yet: one that reads the
-repository and writes `comm` and nothing else (`commenter`). Keys today
-are for a repository, not a ref (`docs/server.md`, "Not done"), so
-without it, whoever may comment may also push code.
+A `commenter` key (`nv grant <url> <label> commenter`) reads the
+repository and pushes to a ref under the rule `comm`, and nothing else: a
+push of code with it is refused (403) before its body is read. A key that
+writes may comment too. Any key that may comment may close, reopen, label
+or edit any issue or pull request: who opened one is not who owns it.
 
 ## A pull request and the code
 
@@ -132,7 +176,7 @@ A pull request names two refs of the same repository, `head` and `base`.
 Its `review` events name the commit they were made on, so a review of an
 older commit is known as one when `head` has moved.
 
-Merging is promotion (`docs/server.md`, "Promoting a candidate"): `base`
+Not built yet. Merging is to be promotion (`docs/server.md`, "Promoting a candidate"): `base`
 takes the commits of `head` up to the candidate, as they are, in one
 transaction of the repository. In the same transaction the server lands a
 `merge` event on `comm`, which it writes itself under the label `server`.
@@ -141,16 +185,32 @@ one step: a pull request is never shown as merged when `base` did not
 move, nor the other way round. A merge asked again gets the receipt it
 had, as a promotion does.
 
+A `review` names the commit `head` was at when `nv pr review` asked the
+server; the server holds it to 64 hex digits, not to being on `head`.
+
 ## Reading
 
 Listing issues by state or label folds every event of every issue. The
 server keeps the fold in a table of its own (number, kind, state, title,
-labels, who opened it, when it last changed), updated by the push that
-lands the events, from the paths of that push alone, as `path_index` is.
-A push costs its own files, never the number of issues (What must hold:
-the cost scales with what changed). The table is derived: the server can
-drop it and build it again from `comm` and its record of who landed each
-commit.
+labels, assignees, `head` and `base`, who opened it, when it was opened
+and last changed, how many comments), updated by the push that lands the
+events, from the files of that push alone, as `path_index` is. A push
+costs its own files, never the number of issues (What must hold: the
+cost scales with what changed). The fold is derived from the files and
+the label kept for each.
+
+- `GET /<o>/<r>/comm/<ref>?after=<n>&state=open|closed|merged&kind=issue|pull`
+  lists them by number, after `n`, 1,000 at a time, with `more` where
+  there are more.
+- `GET /<o>/<r>/comm/<ref>?number=<n>` gives one, and its files in the
+  order they landed, each with its path, kind, the label that landed it,
+  when, and its content's id, which `GET /<o>/<r>/objects/<id>` gives.
+- Both need a key that reads. A ref not under the rule is 404, and so is
+  a number nothing has.
+
+Taking the rule away (`nv team rule <url> comm none`) stops the checks
+and the fold: what lands on the ref after that is not numbered nor
+listed, and putting the rule back is refused, as the ref has commits.
 
 ## Through `gh`
 
@@ -184,6 +244,25 @@ comes before `gh`.
 3. The table for listing, and `GET` answers for it.
 4. Git's smart HTTP, reading first.
 5. `/api/v3/` and the GraphQL `gh` sends.
+
+`nv issue show` and `list` show what others wrote without the control
+characters a terminal takes for commands (an escape, a carriage return,
+a backspace), which could rewrite or hide what was shown above it. The
+files keep them. What the server says when it refuses, and the names it
+gives in that answer, are shown the same way. A listing whose page says
+there is more but does not move past where it began is an error, not a
+request made again; a review is of a commit, and a head whose tip the
+server gives as something else is refused before the review is written.
+
+## Not built yet
+
+- `merge`: merging a pull request by promotion, and the server's `merge`
+  event with it. A pull request is never shown as `merged` today.
+- `edit` lands and is kept, and changes the title it names; what is
+  shown of a body is the first, with the edit after it.
+- `hide` lands and is kept, but nothing is hidden: `nv issue show` and
+  `nv pr show` show the comment it names, and the `hide` after it.
+- Git's smart HTTP and `gh` (steps 4 and 5).
 
 ## Given up, and open
 

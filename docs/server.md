@@ -515,6 +515,10 @@ reads anything else of the request.
   name: the repository is asked, once the key is known and without
   being made, whether it holds a ref, a key or a content. A new one is
   refused.
+- **A commenter's key** (`nv grant <url> <label> commenter`) reads, and
+  pushes to a ref under the rule [`comm`](comm.md), where issues and pull
+  requests are kept, and nowhere else: a push of code with it is refused
+  (403) before its body is read.
 - **Reading** is everything that changes nothing (`since`, `refs`, `log`,
   `locate`, `fetch`, a GET of an object); **writing** is `push`, `adopt`
   and the upload of a large file. A key that may only read gets 403 on a

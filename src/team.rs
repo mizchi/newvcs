@@ -39,11 +39,12 @@ fn number(n: &str) -> Result<u64> {
   n.parse::<u64>().ok().filter(|n| *n > 0).ok_or_else(|| format!("a candidate is named by its number, not `{n}`"))
 }
 
-/// Put a ref under the rule that only promotion moves it, or take the rule away (`none`).
+/// Put a ref under the rule that only promotion moves it (`promoted`), or that it holds issues and
+/// pull requests (`comm`, on a ref with no commit yet), or take the rule away (`none`).
 pub fn rule(url: &str, name: &str, rule: &str) -> Result<()> {
   let at = repository(url)?;
   let (status, answer) = match rule {
-    "promoted" => remote::send(("POST", &format!("{at}/rule/{name}?rule=promoted")), Some(b""))?,
+    "promoted" | "comm" => remote::send(("POST", &format!("{at}/rule/{name}?rule={rule}")), Some(b""))?,
     "none" => remote::send(("DELETE", &format!("{at}/rule/{name}")), None)?,
     _ => return Err(format!("a ref is under the rule `promoted`, or `none`, not `{rule}`")),
   };

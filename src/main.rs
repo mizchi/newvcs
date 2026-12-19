@@ -160,7 +160,7 @@ nv: an experiment in keeping Git's object ids without Git's storage
         once. Given another repository, the key that has the label there is
         given this repository too, and there is no new key to hand over
   nv team policy <file>
-  nv team rule <url-of-repository> <ref> promoted|none
+  nv team rule <url-of-repository> <ref> promoted|comm|none
   nv team approve|retire <url-of-repository> <policy>
   nv team pin <url-of-repository> <ref> <from-ref> <policy> [<commit>]
   nv team check|promote <url-of-repository> <candidate>
@@ -176,6 +176,20 @@ nv: an experiment in keeping Git's object ids without Git's storage
         candidate pinned by a supervisor key, checked by a checker key in a
         clean checkout with the checks of the policy as the ref it is for has
         it, and promoted. `follow` takes the events into `nv inbox`
+  nv issue open <url-of-repository> <title> [<text>]
+  nv pr open <url-of-repository> <title> <head-ref> <base-ref> [<text>]
+  nv issue|pr comment <url-of-repository> <number> <text>
+  nv issue|pr close|reopen <url-of-repository> <number>
+  nv issue|pr label|unlabel|assign|unassign <url-of-repository> <number> <name>
+  nv pr review <url-of-repository> <number> approve|request-changes|comment [<text>]
+  nv issue|pr list <url-of-repository> [open|closed|merged|all]
+  nv issue|pr show <url-of-repository> <number>
+        Issues and pull requests, kept as files on the repository's ref
+        `comm` (put under the rule `comm` before its first commit, with the
+        server's own key). Each is one new file, landed on whatever the ref
+        took meanwhile, with the label of the key that sent it; the server
+        numbers each issue and pull request as it lands, and `open` prints
+        the number. A `commenter` key writes these and no code
   nv revoke <url-of-repository> <label>
         Take a key back
   nv keys <url-of-repository>
@@ -372,6 +386,65 @@ fn opened_as(dir: &str, move_git: bool) -> Result<(Workspace, Store)> {
 /// keeps what it had, and that is said. The commits made again.
 /// `nv team ...` (mizchi/newvcs#98). Each form is held to its own count of arguments before
 /// anything is asked of a server.
+fn comm(args: &[String]) -> Result<()> {
+  use newvcs::comm::{self, Area};
+  let area = if args[0] == "issue" { Area::Issue } else { Area::Pull };
+  let given: Vec<&str> = args[1..].iter().map(String::as_str).collect();
+  let wrong = || format!("nv {}: not a form it takes\n{USAGE}", area.command());
+  let number =
+    |n: &str| n.parse::<u64>().ok().filter(|n| *n > 0).ok_or_else(|| format!("`{n}` is not the number of an issue or a pull request"));
+  let text = |rest: &[&str]| rest.first().copied().unwrap_or_default().to_string();
+  match (area, given.as_slice()) {
+    (Area::Issue, ["open", url, title, rest @ ..]) if rest.len() <= 1 => {
+      let n = comm::open(url, area, title, &text(rest), None)?;
+      eprintln!("issue #{n} opened");
+      println!("{n}");
+    }
+    (Area::Pull, ["open", url, title, head, base, rest @ ..]) if rest.len() <= 1 => {
+      let n = comm::open(url, area, title, &text(rest), Some((head, base)))?;
+      eprintln!("pull request #{n} opened: `{head}` into `{base}`");
+      println!("{n}");
+    }
+    (_, ["comment", url, n, said]) => {
+      comm::write(url, area, number(n)?, "comment", &[], said)?;
+      eprintln!("commented on #{n}");
+    }
+    (_, [verb @ ("close" | "reopen"), url, n]) => {
+      comm::write(url, area, number(n)?, verb, &[], "")?;
+      eprintln!("#{n}: {verb}");
+    }
+    (_, [verb @ ("label" | "unlabel"), url, n, name]) => {
+      comm::write(url, area, number(n)?, verb, &[("name", name)], "")?;
+      eprintln!("#{n}: {verb} {name}");
+    }
+    (_, [verb @ ("assign" | "unassign"), url, n, who]) => {
+      comm::write(url, area, number(n)?, verb, &[("who", who)], "")?;
+      eprintln!("#{n}: {verb} {who}");
+    }
+    (Area::Pull, ["review", url, n, verdict, rest @ ..]) if rest.len() <= 1 => {
+      if !matches!(*verdict, "approve" | "request-changes" | "comment") {
+        return Err(format!("a review is `approve`, `request-changes` or `comment`, not `{verdict}`"));
+      }
+      let commit = comm::review(url, number(n)?, verdict, &text(rest))?;
+      eprintln!("#{n}: {verdict}, of {}", &commit[..12.min(commit.len())]);
+    }
+    (_, ["list", url, state @ ..]) if state.len() <= 1 => {
+      let state = match state.first().copied() {
+        None => None,
+        Some("all") => None,
+        Some(s @ ("open" | "closed" | "merged")) => Some(s),
+        Some(other) => return Err(format!("a state is `open`, `closed`, `merged` or `all`, not `{other}`")),
+      };
+      for item in comm::list(url, area, state)? {
+        println!("{}", comm::line(&item));
+      }
+    }
+    (_, ["show", url, n]) => print!("{}", comm::show(url, area, number(n)?)?),
+    _ => return Err(wrong()),
+  }
+  Ok(())
+}
+
 fn team(args: &[String]) -> Result<()> {
   use newvcs::team;
   let given: Vec<&str> = args[1..].iter().map(String::as_str).collect();
@@ -387,6 +460,7 @@ fn team(args: &[String]) -> Result<()> {
       team::rule(url, name, rule)?;
       match *rule {
         "promoted" => eprintln!("`{name}` is moved by promotion alone"),
+        "comm" => eprintln!("`{name}` holds issues and pull requests: `nv issue` and `nv pr` write them there"),
         _ => eprintln!("`{name}` takes pushes again"),
       }
     }
@@ -1977,6 +2051,7 @@ fn run(args: &[String]) -> Result<()> {
       }
     }
     "team" => team(args)?,
+    "issue" | "pr" => comm(args)?,
     "revoke" => {
       remote::revoke(arg(1)?, arg(2)?)?;
       eprintln!("the key `{}` opens nothing in {} any more", arg(2)?, arg(1)?.trim_end_matches('/'));
@@ -2835,6 +2910,8 @@ const COMMANDS: &[(&str, usize, usize, &[&str])] = &[
   ("keys", 1, 1, &[]),
   ("grant", 3, 4, &[]),
   ("team", 2, 5 + 256, &[]),
+  ("issue", 2, 6, &[]),
+  ("pr", 2, 6, &[]),
   ("revoke", 2, 2, &[]),
   ("push", 1, 1, &["--no-sync", "--quiet", "--flatten"]),
   ("sync", 1, 1, &["--quiet"]),
