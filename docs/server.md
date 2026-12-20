@@ -598,6 +598,16 @@ worked out in the Worker the first time a ref is asked for and kept in
 the repository's object, never by a push. What it costs and what it
 leaves out are in [comm.md](comm.md#through-git).
 
+## `gh` speaks to it
+
+`gh` reads and writes a repository's issues and pull requests through
+`/api/v3/` (REST) and `/api/graphql`, as it would a GitHub Enterprise
+host. None of the paths it reads is an operation of a repository, so a
+repository whose owner is `api` is reached as before. A write is a commit the
+server makes on the ref `comm` and lands through its own push path, under
+the asking key and its label. What it answers and what it refuses are in
+[comm.md](comm.md#through-gh).
+
 ## Checking a deployment
 
 Every number and check on this page was made against `cf dev` or node's

@@ -12,7 +12,7 @@ The [README](../README.md) says what nv is, and [CONTRIBUTING](../CONTRIBUTING.m
 | [Performance](performance.md) | what was measured against Git and Jujutsu, on which machines, and the tuning on Linux |
 | [nv and Jujutsu](jj.md) | following changes without being told, many writers, conflicts and sharing a directory with Git, side by side |
 | [The server](server.md) | pushing at once, who may read and write, where contents are kept |
-| [Issues and pull requests (`comm`)](comm.md) | a design, not built: issues and pull requests as files on a ref of their own, every write a new file, and later `gh` speaking to the server |
+| [Issues and pull requests (`comm`)](comm.md) | issues and pull requests as files on a ref of their own, every write a new file; `nv issue`, `nv pr`, Git clones and `gh` speaking to the server |
 | [Kills, crashes and waits](safety.md) | how long nv waits, what a machine that goes down keeps, the models checked against nv |
 | [Not done](limitations.md) | what is missing or known to differ |
 | [What reviewers found](review-history.md) | every round of independent review, and what was fixed |

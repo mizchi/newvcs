@@ -151,11 +151,19 @@ export type CommItem = {
   opened: number;
   updated: number;
   comments: number;
+  /// When it was opened, when a file of it last landed, and when it was last closed, in
+  /// milliseconds; and the `reason` its last close gave. Absent from what was folded before they
+  /// were kept.
+  at?: number;
+  changed?: number;
+  closedAt?: number | null;
+  reason?: string | null;
 };
 
 /// One file folded into the item it is of.
-export function fold(item: CommItem, file: CommFile, seq: number): void {
+export function fold(item: CommItem, file: CommFile, seq: number, at: number): void {
   item.updated = seq;
+  item.changed = at;
   const h = file.headers;
   const toggle = (list: string[], value: string, on: boolean) => {
     const at = list.indexOf(value);
@@ -170,10 +178,18 @@ export function fold(item: CommItem, file: CommFile, seq: number): void {
       if (h.of === "open.md" && h.title) item.title = h.title;
       break;
     case "close":
-      if (item.state === "open") item.state = "closed";
+      if (item.state === "open") {
+        item.state = "closed";
+        item.closedAt = at;
+        item.reason = h.reason ?? null;
+      }
       break;
     case "reopen":
-      if (item.state === "closed") item.state = "open";
+      if (item.state === "closed") {
+        item.state = "open";
+        item.closedAt = null;
+        item.reason = null;
+      }
       break;
     case "merge":
       item.state = "merged";
