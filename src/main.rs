@@ -181,6 +181,9 @@ nv: an experiment in keeping Git's object ids without Git's storage
   nv issue|pr comment <url-of-repository> <number> <text>
   nv issue|pr close|reopen <url-of-repository> <number>
   nv issue|pr label|unlabel|assign|unassign <url-of-repository> <number> <name>
+  nv issue|pr retitle <url-of-repository> <number> <title>
+  nv issue|pr edit <url-of-repository> <number> open|<comment> <text>
+  nv issue|pr hide <url-of-repository> <number> <comment> [spam|abuse|off-topic|outdated|duplicate|resolved]
   nv pr review <url-of-repository> <number> approve|request-changes|comment [<text>]
   nv pr pin <url-of-repository> <number> <policy> [<commit>]
   nv issue|pr list <url-of-repository> [open|closed|merged|all]
@@ -193,7 +196,11 @@ nv: an experiment in keeping Git's object ids without Git's storage
         the number. A `commenter` key writes these and no code. `pr pin`
         pins a candidate of the pull request's head (its tip, unless a
         commit is named) for its base, as `team pin` does; promoted, it
-        merges the pull request, and only so is one merged
+        merges the pull request, and only so is one merged. `edit`
+        replaces the text of what opened it (`open`) or of a comment (the
+        id `show` gives it), `retitle` the title, and `hide` hides a
+        comment: each is a new file, and `show` shows the last edit of a
+        text in its place and a hidden comment without its text
   nv revoke <url-of-repository> <label>
         Take a key back
   nv keys <url-of-repository>
@@ -424,6 +431,18 @@ fn comm(args: &[String]) -> Result<()> {
     (_, [verb @ ("assign" | "unassign"), url, n, who]) => {
       comm::write(url, area, number(n)?, verb, &[("who", who)], "")?;
       eprintln!("#{n}: {verb} {who}");
+    }
+    (_, ["retitle", url, n, title]) => {
+      comm::retitle(url, area, number(n)?, title)?;
+      eprintln!("#{n}: retitled");
+    }
+    (_, ["edit", url, n, of, said]) => {
+      comm::edit(url, area, number(n)?, of, said)?;
+      eprintln!("#{n}: {of} edited");
+    }
+    (_, ["hide", url, n, of, reason @ ..]) if reason.len() <= 1 => {
+      comm::hide(url, area, number(n)?, of, reason.first().copied())?;
+      eprintln!("#{n}: {of} hidden");
     }
     (Area::Pull, ["review", url, n, verdict, rest @ ..]) if rest.len() <= 1 => {
       if !matches!(*verdict, "approve" | "request-changes" | "comment") {

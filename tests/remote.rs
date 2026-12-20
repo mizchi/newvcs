@@ -15917,6 +15917,72 @@ fn issues_and_pull_requests_on_comm() {
   assert!(said.contains("9"), "{said}");
 }
 
+/// Edits and hides (`docs/comm.md`, "A file"): `nv issue edit` replaces the text of what opened an
+/// issue or of a comment, `retitle` its title, `hide` hides a comment; each is a new file, and
+/// `show` shows the last edit in its place and a hidden comment without its text. What an edit or
+/// a hide cannot be of is refused before anything is written.
+#[test]
+fn edits_and_hides_of_an_issue_are_shown_applied() {
+  let Some((root, url)) = shared_file("comm-edit") else { return };
+  let Ok(admin) = std::env::var("NV_TOKEN") else {
+    eprintln!("NV_TOKEN is not set: the server's own key is needed to make keys");
+    return;
+  };
+  let server = std::env::var("NV_SERVER").unwrap();
+  let server = server.trim_end_matches('/');
+  let run = |who: &str, text: &str| script(&root, &format!("export NV_KEYS=\"$PWD/keys-{who}\"; unset NV_TOKEN; {text}"));
+  let ok = |who: &str, text: &str| {
+    let (code, said) = run(who, text);
+    assert_eq!(code, 0, "{who}: {text}: {said}");
+    said
+  };
+  ok("admin", &format!("printf '%s\\n' '{admin}' | $NV key {server}"));
+  for (label, may) in [("bob", "commenter"), ("carol", "read")] {
+    let key = ok("admin", &format!("$NV grant {url} {label} {may} 2>/dev/null"));
+    ok(label, &format!("printf '%s' '{}' | $NV key {url} >/dev/null", key.trim()));
+  }
+  ok("admin", &format!("$NV team rule {url} comm comm"));
+  assert_eq!(ok("bob", &format!("$NV issue open {url} 'old title' 'first body' 2>/dev/null")).trim(), "1");
+  ok("bob", &format!("$NV issue comment {url} 1 'buy things' 2>/dev/null && $NV issue comment {url} 1 'typo heer' 2>/dev/null"));
+  let shown = ok("carol", &format!("$NV issue show {url} 1 2>&1"));
+  // Each file is shown under its name, which is what an edit or a hide names.
+  let comments: Vec<String> = shown
+    .lines()
+    .filter(|l| l.ends_with(", bob, comment"))
+    .map(|l| l.trim_start_matches("--- ").split(',').next().unwrap().to_string())
+    .collect();
+  assert_eq!(comments.len(), 2, "{shown}");
+  let (spam, typo) = (&comments[0], &comments[1]);
+
+  ok("bob", &format!("$NV issue edit {url} 1 open 'second body' 2>/dev/null"));
+  ok("bob", &format!("$NV issue retitle {url} 1 'new title' 2>/dev/null"));
+  ok("bob", &format!("$NV issue edit {url} 1 {typo} 'typo here' 2>/dev/null"));
+  ok("bob", &format!("$NV issue hide {url} 1 {spam} spam 2>/dev/null"));
+  let shown = ok("carol", &format!("$NV issue show {url} 1 2>&1"));
+  assert!(shown.starts_with("#1 new title\n"), "{shown}");
+  assert!(shown.contains("second body") && !shown.contains("first body"), "{shown}");
+  assert!(shown.contains("typo here") && !shown.contains("typo heer"), "{shown}");
+  assert!(shown.contains(&format!("--- {spam}, bob, comment, hidden by bob (spam)")) && !shown.contains("buy things"), "{shown}");
+  assert!(ok("carol", &format!("$NV issue list {url} 2>&1")).contains("new title"), "the server folds the title too");
+
+  // Refused, and nothing written: a hide of what opened it, an edit of an edit, a reason that is
+  // not one, a file it does not have, and a key that may only read.
+  let files = shown.matches("\n--- ").count();
+  let edit = shown.lines().find(|l| l.contains(", bob, edit (")).unwrap().trim_start_matches("--- ").split(',').next().unwrap().to_string();
+  for (who, form, says) in [
+    ("bob", format!("hide {url} 1 open"), "a hide is of a comment"),
+    ("bob", format!("edit {url} 1 {edit} 'x'"), "an edit is of what opened it"),
+    ("bob", format!("hide {url} 1 {typo} rude"), "not as `rude`"),
+    ("bob", format!("hide {url} 1 01JF0000000000000000000000"), "has no file"),
+    ("carol", format!("edit {url} 1 open 'x'"), "may read"),
+  ] {
+    let (code, said) = run(who, &format!("$NV issue {form} 2>&1"));
+    assert_ne!(code, 0, "{form}: {said}");
+    assert!(said.contains(says), "{form}: {said}");
+  }
+  assert_eq!(ok("carol", &format!("$NV issue show {url} 1 2>&1")).matches("\n--- ").count(), files);
+}
+
 /// A pull request is merged by promotion (`docs/comm.md`, "Merging"): `nv pr pin` pins its head
 /// for its base under an approved policy, a checker checks it, and the supervisor's promotion moves
 /// the base and lands the server's `merge` on `comm` in the same step. Merged, it is not pinned
@@ -15978,7 +16044,7 @@ fn a_pull_request_is_merged_by_promoting_the_candidate_pinned_for_it() {
   assert_eq!(std::fs::read_to_string(root.join("look/f")).unwrap(), "good two\n");
   let shown = ok("w", &format!("$NV pr show {url} 1 2>&1"));
   assert!(shown.lines().nth(1).unwrap().contains("merged"), "{shown}");
-  assert!(shown.contains("--- server, merge") && shown.contains(&format!("candidate: {n}")) && shown.contains("base: main"), "{shown}");
+  assert!(shown.contains(", server, merge (") && shown.contains(&format!("candidate: {n}")) && shown.contains("base: main"), "{shown}");
   assert!(ok("w", &format!("$NV pr list {url} merged 2>&1")).contains("#1"));
   // Merged, it is not pinned for again.
   let (code, said) = run("s", &format!("$NV pr pin {url} 1 {policy} 2>&1"));

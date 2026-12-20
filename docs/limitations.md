@@ -34,8 +34,7 @@
   one request. Issues and pull requests are kept on a ref under the rule
   [`comm`](comm.md) and written with `nv issue` and `nv pr`; a pull
   request is merged only by promoting a candidate pinned for it, onto a
-  ref under the rule `promoted`, and a `hide` is kept but hides nothing
-  from `show`. `gh` speaks to the server as to GitHub Enterprise
+  ref under the rule `promoted`. `gh` speaks to the server as to GitHub Enterprise
   ([comm.md](comm.md#through-gh)) for issues and pull requests, but not
   for a pull request's diff or files, `gh issue status`, `gh pr status`,
   free-text search, a merge other than by promotion (squash, rebase, a
