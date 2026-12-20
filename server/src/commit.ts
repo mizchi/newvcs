@@ -509,3 +509,26 @@ export function conflicts(mine: string[], theirs: Iterable<string>): string[] {
     return false;
   });
 }
+
+/// The first parent a kept commit names, if any.
+export function parentOf(bytes: Uint8Array): Uint8Array | null {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return view.getUint32(0, true) > 0 ? bytes.slice(4, 36) : null;
+}
+
+/// What follows the tree and the parents in the Git commit a kept commit is.
+export function restOf(bytes: Uint8Array): Uint8Array {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const at = 4 + 32 * view.getUint32(0, true);
+  return bytes.subarray(at + 4, at + 4 + view.getUint32(at, true));
+}
+
+/// Git's commit object (`git::git_commit_bytes` on the other side): its tree, its parents, and
+/// the rest as it was kept.
+export function gitCommitBytes(tree: Uint8Array, parents: Uint8Array[], rest: Uint8Array): Uint8Array {
+  const head = new TextEncoder().encode(`tree ${hex(tree)}\n${parents.map((p) => `parent ${hex(p)}\n`).join("")}`);
+  const out = new Uint8Array(head.length + rest.length);
+  out.set(head);
+  out.set(rest, head.length);
+  return out;
+}

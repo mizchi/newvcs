@@ -335,6 +335,25 @@ fn a_sync_of_more_files_than_one_request_names_brings_them_all() {
   }
 }
 
+/// Git, cloning `url` over smart HTTP, has the commit nv's store makes of `tip`, id for id, and
+/// what it holds whole by `fsck` (`docs/comm.md`, step 4), in `root/git-clone`. Without
+/// `NV_TOKEN`, nothing is checked, and it says so.
+fn git_clones_as_nv_has_it(root: &Path, url: &str, store: &mut Store, tip: &Id) -> bool {
+  let Ok(admin) = std::env::var("NV_TOKEN") else { return false };
+  let expected = git::git_commit_of(store, tip, &mut git::TreeMemo::default(), &mut |_, _| Ok(())).unwrap();
+  let dir = root.join("git-clone");
+  let _ = std::fs::remove_dir_all(&dir);
+  let (code, said) = script(
+    root,
+    &format!(
+      "git -c http.extraHeader='Authorization: Bearer {admin}' clone -q {url} git-clone 2>&1 && git -C git-clone fsck --strict --no-dangling 2>&1 && git -C git-clone rev-parse HEAD"
+    ),
+  );
+  assert_eq!(code, 0, "{said}");
+  assert!(said.ends_with(&format!("{}\n", newvcs::hex(&expected))), "{said}");
+  true
+}
+
 #[test]
 fn a_large_file_goes_to_the_bucket_by_itself_and_comes_back_whole() {
   let Ok(server) = std::env::var("NV_SERVER") else {
@@ -381,6 +400,10 @@ fn a_large_file_goes_to_the_bucket_by_itself_and_comes_back_whole() {
   assert_eq!((synced.contents_fetched, synced.large_fetched), (51, 1));
   assert_eq!(std::fs::read(reader.dir.join("model.bin")).unwrap(), big);
   assert_eq!(reader.read("src/f49.txt").as_deref(), Some("file 49\n"));
+  // And Git has it, the large file streamed from the bucket.
+  let tip = writer.ws.base.unwrap();
+  git_clones_as_nv_has_it(&root, &url, &mut writer.store, &tip);
+  assert_eq!(std::fs::read(root.join("git-clone/model.bin")).unwrap(), big);
 }
 
 #[test]
@@ -519,6 +542,11 @@ fn a_linked_directory_is_pushed_as_one_change_and_its_files_are_not_sent_again()
   two.sync().unwrap();
   assert_eq!(two.read("third/all/README.md").as_deref(), Some("readme\n"));
   assert_eq!(two.read("third/all/lib/src/f29.rs").as_deref(), Some("pub fn f29() {}\n"));
+  // Git has the directories set whole as directories, the library's files in them.
+  let tip = app.base.unwrap();
+  if git_clones_as_nv_has_it(&root, &app_url, &mut one.store, &tip) {
+    assert_eq!(std::fs::read(root.join("git-clone/vendor/lib/data.bin")).unwrap(), big);
+  }
 
   // Twenty-sixth round: a link not committed yet is the writer's change like any other, and a
   // sync puts it back on top of what arrives. It was written as one file, the directory's own
@@ -15887,4 +15915,103 @@ fn issues_and_pull_requests_on_comm() {
   let (code, said) = run("bob", &format!("$NV issue comment {url} 9 'where' 2>&1"));
   assert_ne!(code, 0, "{said}");
   assert!(said.contains("9"), "{said}");
+}
+
+/// Git clones and fetches from the server over smart HTTP (`docs/comm.md`, step 4), with real Git
+/// as the oracle: the history nv imported and pushed comes back with Git's own ids, whole by
+/// `fsck`; a fetch after a push brings the new commit and only what it changed; a key goes as a
+/// bearer or as Basic's password, and with none Git is asked for one; and Git is not let push.
+#[test]
+fn git_clones_and_fetches_what_nv_pushed() {
+  let Ok(server) = std::env::var("NV_SERVER") else {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  };
+  let Ok(admin) = std::env::var("NV_TOKEN") else {
+    eprintln!("NV_TOKEN is not set: the server's own key is needed to make keys");
+    return;
+  };
+  let server = server.trim_end_matches('/');
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("remote-git-http");
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(&root).unwrap();
+  let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+  let url = format!("{server}/t/git-http-{unique}");
+  let run = |text: &str| script(&root, &format!("export GIT_TERMINAL_PROMPT=0; {text}"));
+  let ok = |text: &str| {
+    let (code, said) = run(text);
+    assert_eq!(code, 0, "{text}: {said}");
+    said
+  };
+  // A history of one line with what a tree can hold: directories deep and gone, a file that
+  // becomes a directory and one that goes the other way, modes changed, a link, another
+  // repository's commit, a rename, and a commit that changes nothing.
+  ok(
+    r#"set -e
+    git init -q -b main src && cd src
+    mkdir -p docs/x/y src bin && echo readme > README && echo 'fn a() {}' > src/a.rs && echo 'fn b() {}' > src/b.rs
+    printf '#!/bin/sh\necho run\n' > bin/run && chmod +x bin/run && echo deep > docs/x/y/z.md && ln -s README link
+    git add -A && git commit -q -m first
+    echo 'fn a() { 1 }' > src/a.rs && git rm -q src/b.rs && git mv docs/x/y/z.md docs/z.md
+    git update-index --add --cacheinfo 160000,0123456789abcdef0123456789abcdef01234567,vendor/sub
+    git commit -qam second
+    git rm -rq src && echo 'now a file' > src && chmod -x bin/run && git add src bin/run && git commit -q -m 'dir to file'
+    git rm -q link && mkdir link && echo inner > link/inner.txt && chmod +x README && git add link README && git commit -q -m 'file to dir'
+    git commit -q --allow-empty -m 'nothing changed'
+    test "$(git rev-list --count HEAD)" = 5
+  "#,
+  );
+  ok(&format!(
+    "$NV import src store >/dev/null && $NV checkout store HEAD ws >/dev/null && $NV remote ws {url} main >/dev/null && $NV push ws >/dev/null 2>&1"
+  ));
+  let bearer = format!("-c http.extraHeader='Authorization: Bearer {admin}'");
+
+  // Cloned, it is the history Git made, id for id.
+  ok(&format!("git {bearer} clone -q {url} clone 2>&1"));
+  assert_eq!(ok("git -C clone log --format='%H %s' main"), ok("git -C src log --format='%H %s' main"));
+  assert_eq!(ok("git -C clone rev-parse HEAD"), ok("git -C src rev-parse HEAD"));
+  ok("git -C clone fsck --strict --no-dangling 2>&1");
+  assert_eq!(ok("git -C clone status --porcelain"), "");
+  assert_eq!(ok("cat clone/link/inner.txt clone/src"), "inner\nnow a file\n");
+
+  // A commit pushed with nv comes with a fetch: the commit, the root's tree and the new file.
+  ok("echo more > ws/more.txt && $NV commit ws 'more from nv' >/dev/null && $NV push ws >/dev/null 2>&1");
+  assert!(ok("git -C clone count-objects").starts_with("0 objects"));
+  ok(&format!("git {bearer} -C clone fetch -q origin 2>&1"));
+  let fetched = ok("git -C clone count-objects");
+  assert!(fetched.starts_with("3 objects"), "{fetched}");
+  assert_eq!(ok("git -C clone rev-parse origin/main"), ok("$NV git -C ws rev-parse HEAD"));
+  assert_eq!(ok("git -C clone log -1 --format=%s origin/main"), "more from nv\n");
+  ok("git -C clone fsck --strict --no-dangling 2>&1");
+  // And a second ref, which `ls-remote` names beside the first and HEAD.
+  ok(&format!(
+    "$NV remote ws {url} dev >/dev/null && echo dev > ws/dev.txt && $NV commit ws dev >/dev/null && $NV push ws >/dev/null 2>&1"
+  ));
+  let listed = ok(&format!("git {bearer} ls-remote --symref {url}"));
+  let tip = ok("$NV git -C ws rev-parse HEAD");
+  assert!(listed.contains("ref: refs/heads/main\tHEAD"), "{listed}");
+  assert!(listed.contains(&format!("{}\trefs/heads/dev", tip.trim())), "{listed}");
+  ok(&format!("git {bearer} -C clone fetch -q origin dev && git -C clone fsck --strict --no-dangling 2>&1"));
+  assert_eq!(ok("git -C clone rev-parse FETCH_HEAD"), tip);
+
+  // With no key, Git is told to ask for one as Basic asks, and with none to give it stops.
+  let (code, said) = run(&format!("git ls-remote {url} 2>&1"));
+  assert_ne!(code, 0, "{said}");
+  let (_, headers) = run(&format!("curl -s -o /dev/null -D - '{url}/info/refs?service=git-upload-pack'"));
+  assert!(headers.to_lowercase().contains("www-authenticate: basic"), "{headers}");
+  // A key of the repository's own, as the password of Basic, reads it; any name goes with it.
+  let reader = ok(&format!("NV_TOKEN='{admin}' $NV grant {url} git-reader read 2>/dev/null"));
+  let with_key = url.replacen("://", &format!("://anyone:{}@", reader.trim()), 1);
+  assert!(ok(&format!("git ls-remote {with_key}")).contains("refs/heads/main"));
+  // A key that is not one is refused, as Basic refuses.
+  let (code, said) = run(&format!("git ls-remote {} 2>&1", url.replacen("://", "://anyone:nv_not-a-key@", 1)));
+  assert_ne!(code, 0, "{said}");
+
+  // Git does not push here: it is refused before anything is sent, and the ref is as it was.
+  let before = ok(&format!("curl -s -H 'Authorization: Bearer {admin}' {url}/refs/main"));
+  let (code, said) =
+    run(&format!("cd clone && echo git > git.txt && git add git.txt && git commit -q -m git && git {bearer} push origin HEAD:main 2>&1"));
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("nv push"), "{said}");
+  assert_eq!(ok(&format!("curl -s -H 'Authorization: Bearer {admin}' {url}/refs/main")), before);
 }

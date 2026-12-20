@@ -72,6 +72,15 @@
 //                                        past the first; the asker asks again for what is missing
 //   GET  /<owner>/<repo>/storage/now          -> how many contents the repository has, in how many objects
 //
+// and Git's smart HTTP, protocol version 2 only, for reading (docs/comm.md, "Through Git"):
+//
+//   GET  /<owner>/<repo>/info/refs?service=git-upload-pack  -> the capabilities: ls-refs, fetch
+//   POST /<owner>/<repo>/git-upload-pack      body: pkt-lines (gzip taken, 4 MiB at most)
+//                                     -> ls-refs: refs/heads/<ref> and HEAD; fetch: a pack, no deltas
+//   POST /<owner>/<repo>/git-receive-pack, and info/refs of it  -> 403: push with nv
+//
+// where the key may also come as the password of Basic, and its lack is a 401 that asks for one.
+//
 // A frame is a little-endian u32 length and that many bytes. One push is one
 // request: contents first into the bucket, then the commit to the object
 // that orders the ref, so a ref never names contents the bucket lacks.
@@ -103,6 +112,7 @@ import { PACKED_MAX, asKept, unpacking } from "./unpack.ts";
 import compiledUnpacker from "./unpacker.wasm";
 import { dirsOf, KIND_TREE, knownTree, MAX_FILES, MODE_DIR, MODE_GITLINK, scanTree, type Tree } from "./tree.ts";
 import { contentSaid, dotfile, pathSaid } from "./fsck.ts";
+import { advertisement, command, fetchPack, GitRefusal, lsRefs, type Reading, refusal } from "./git.ts";
 
 
 export { Repo };
@@ -183,6 +193,9 @@ const PARAMETERS: Record<string, readonly string[]> = {
   "DELETE scope": [],
   "GET provenance": [],
   "GET comm": ["after", "number", "state", "kind"],
+  "GET info": ["service"],
+  "POST git-upload-pack": [],
+  "POST git-receive-pack": [],
 };
 
 /// How long an adoption lets what else the server was asked go first, before each step that
@@ -1141,13 +1154,25 @@ const ADMIN_AT_LEAST = 20;
 
 /// Who asks: the bearer of the server's own key, of a key (by its hash), or nobody the server
 /// can tell. A refusal, where there is nothing to check a key against or none was sent.
-async function asker(request: Request, env: Env): Promise<{ admin: boolean; hash: string } | Response> {
+async function asker(request: Request, env: Env, git = false): Promise<{ admin: boolean; hash: string } | Response> {
   const admin = (env as { NV_ADMIN?: string }).NV_ADMIN ?? "";
   if (admin.length < ADMIN_AT_LEAST) {
     return json({ error: `this server was given no key of its own (the secret NV_ADMIN, ${ADMIN_AT_LEAST} characters or more): it takes nothing until it has one` }, 503);
   }
   const sent = request.headers.get("authorization") ?? "";
-  const said = /^Bearer ([\x21-\x7e]{1,512})$/.exec(sent);
+  // Git, which keeps no bearer's key, sends one as the password of Basic; the name is anyone's.
+  const basic = git ? /^Basic ([A-Za-z0-9+/]{1,1024}={0,2})$/.exec(sent) : null;
+  let password: string | null = null;
+  if (basic) {
+    try {
+      const pair = atob(basic[1]!);
+      password = pair.slice(pair.indexOf(":") + 1);
+    } catch {
+      password = null;
+    }
+  }
+  const said = basic ? (password !== null && /^[\x21-\x7e]{1,512}$/.test(password) ? [sent, password] : null) : /^Bearer ([\x21-\x7e]{1,512})$/.exec(sent);
+  if (git && !said) return gitText(401, "a request bears a key: the password of Basic, or `Authorization: Bearer <key>` (`git -c http.extraHeader=...`)", { "www-authenticate": 'Basic realm="nv"' });
   // Two `Authorization` headers come as one, joined by `, `, which no key has in it: which of them
   // was meant is not the server's to guess (round 31). (`cf dev` keeps the first alone: Node drops
   // the second before the Worker sees it.)
@@ -1194,6 +1219,88 @@ const pastTheEnd = (seq: number) => `\`after\` is past the end of the ref, which
 
 /// Whether a key that may do `has` may do `needs`.
 
+/// A refusal Git shows its user: as text, each line after `remote: `.
+function gitText(status: number, message: string, headers: Record<string, string> = {}): Response {
+  return new Response(`${message}\n`, { status, headers: { "content-type": "text/plain; charset=utf-8", ...headers } });
+}
+
+/// How large a request of Git's may be, unpacked: wants and haves, 50 bytes each.
+const GIT_REQUEST_MAX = 4 << 20;
+
+/// Git's smart HTTP, reading (`src/git.ts`): `GET info/refs?service=git-upload-pack` and
+/// `POST git-upload-pack`, by protocol version 2. A key that may read the repository reads it this
+/// way too; Git does not push here.
+async function gitAnswer(request: Request, env: Env, repo: DurableObjectStub<Repo>, name: string, named: "new" | "old", what: string, url: URL): Promise<Response> {
+  const who = await asker(request, env, true);
+  if (who instanceof Response) return who;
+  if (named === "old" && !(await repo.inUse())) return gitText(400, NAME_RULE);
+  let still: (() => Promise<boolean>) | undefined;
+  if (!who.admin) {
+    const may = await repo.may(who.hash);
+    // A key that opens nothing is one Git should ask again for, as Basic asks.
+    if (!may) return gitText(401, `this key opens nothing in ${name}`, { "www-authenticate": 'Basic realm="nv"' });
+    if (!enough(may, "read")) return gitText(403, `this key (\`${may}\`) may not read ${name}`);
+    still = async () => enough(await repo.may(who.hash), "read");
+  }
+  const service = what === "info" ? url.searchParams.get("service") : what;
+  if (service === "git-receive-pack") {
+    return gitText(403, `Git does not push to this server: push with nv (\`nv push\`), from a workspace beside this Git repository (\`nv adopt\`)`);
+  }
+  if (service !== "git-upload-pack") return gitText(400, "this server speaks Git's smart HTTP alone: `info/refs?service=git-upload-pack`");
+  if (!/(^|:)version=2(:|$)/.test(request.headers.get("git-protocol") ?? "")) {
+    return gitText(400, "this server speaks version 2 of Git's protocol alone: Git 2.26 or later, or `git -c protocol.version=2`");
+  }
+  const reading: Reading = {
+    repo,
+    read: (placed) => read(env, placed),
+    direct: async (c) => {
+      const object = await env.OBJECTS.get(`objects/${hex(c.id)}`);
+      if (!object) throw new Error(`content ${hex(c.id)} is not in the bucket`);
+      return object.body;
+    },
+  };
+  const headers = { "cache-control": "no-cache" };
+  if (what === "info") return new Response(advertisement(), { headers: { ...headers, "content-type": "application/x-git-upload-pack-advertisement" } });
+  const result = { ...headers, "content-type": "application/x-git-upload-pack-result" };
+  let body = await readBody(request, { ...BODY, max: GIT_REQUEST_MAX }, still);
+  const encoding = request.headers.get("content-encoding");
+  if (encoding === "gzip") body = await gunzip(body, GIT_REQUEST_MAX);
+  else if (encoding !== null && encoding !== "identity") return gitText(415, "a request is sent as it is, or gzipped");
+  try {
+    const { name: verb, args } = command(body);
+    if (verb === "ls-refs") return new Response(await lsRefs(reading, args), { headers: result });
+    if (verb === "fetch") return new Response(await fetchPack(reading, args), { headers: result });
+    throw new GitRefusal(`this server does not speak \`${verb.slice(0, 64)}\``);
+  } catch (error) {
+    if (error instanceof GitRefusal) return new Response(refusal(error.message), { headers: result });
+    throw error;
+  }
+}
+
+async function gunzip(bytes: Uint8Array, max: number): Promise<Uint8Array> {
+  const reader = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip")).getReader();
+  const parts: Uint8Array[] = [];
+  let length = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      length += value.length;
+      if (length > max) {
+        await reader.cancel();
+        throw new BodyRefused(413, `a request of Git's is ${max} bytes at most, unpacked`);
+      }
+      parts.push(value);
+    }
+  } catch (error) {
+    if (error instanceof BodyRefused) throw error;
+    throw new BodyRefused(400, "a request said to be gzipped is not");
+  }
+  const out = new Uint8Array(length);
+  parts.reduce((at, p) => (out.set(p, at), at + p.length), 0);
+  return out;
+}
+
 export default {
   async fetch(request: Request, given: Env): Promise<Response> {
     const env: Env = { ...given, OBJECTS: answering(given.OBJECTS) };
@@ -1219,7 +1326,9 @@ export default {
     } catch {
       return json({ error: "a part of that address is not a well-formed escape" }, 400);
     }
-    if (!owner || !repository || !what || !arg) return json({ error: "expected /<owner>/<repo>/<operation>/<name>" }, 404);
+    // Git's smart HTTP: `info/refs` and the services, which name nothing after them.
+    const git = (request.method === "GET" && what === "info" && arg === "refs") || (request.method === "POST" && (what === "git-upload-pack" || what === "git-receive-pack") && arg === "");
+    if (!owner || !repository || !what || (!arg && !git)) return json({ error: "expected /<owner>/<repo>/<operation>/<name>" }, 404);
     const named = naming(owner, repository);
     if (!named) return json({ error: NAME_RULE }, 400);
     // Each parameter said once, but `under`, which names as many directories as a client sees:
@@ -1322,6 +1431,7 @@ export default {
       });
     };
     try {
+      if (git) return await gitAnswer(request, env, repo, name, named, what, url);
       // Who asks, before anything is read of what they sent.
       const who = await asker(request, env);
       if (who instanceof Response) return who;

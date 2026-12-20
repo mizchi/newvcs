@@ -1,9 +1,10 @@
 # Issues and pull requests in the store (`comm`)
 
-The first three steps of the [order of work](#order-of-work) are built:
+The first four steps of the [order of work](#order-of-work) are built:
 the rule `comm` on the server with its checks, numbers and the label kept
-for each file; `nv issue` and `nv pr`; and the server's listing. Merging a
-pull request, Git's smart HTTP and `gh` are not ([Not built
+for each file; `nv issue` and `nv pr`; the server's listing; and
+[`git clone` and `git fetch`](#through-git) from the server. Merging a
+pull request, `git push` and `gh` are not ([Not built
 yet](#not-built-yet)). Each part names the property in `AGENTS.md` it
 leans on, and what it gives up.
 
@@ -229,9 +230,74 @@ lands as any push does.
 
 `gh pr create` needs the head branch to be on the server, and
 `gh pr checkout` fetches `refs/pull/<n>/head`; `gh repo clone` clones.
-All three speak Git's own protocol to the server, which it does not speak
-yet (Git's smart HTTP, `git-upload-pack` and `git-receive-pack`). That
-comes before `gh`.
+All three speak Git's own protocol to the server. Cloning and fetching
+are there (below); `git push` is not, so `gh pr create` needs the branch
+pushed with nv first.
+
+## Through Git
+
+Git clones and fetches from the server over its smart HTTP, by version 2
+of its protocol (Git 2.26 and later), with a key that reads:
+
+    git -c http.extraHeader="Authorization: Bearer <key>" clone https://<server>/<owner>/<repo>
+
+A key also goes as the password of Basic, under any name, so that a
+credential helper keeps it. With no key the server answers 401 and
+`WWW-Authenticate: Basic`, which is what makes Git ask for one; a key
+that opens nothing is 401 too, so that a helper forgets it, and one that
+may not read is 403. Refusals are plain text, which Git shows after
+`remote:`.
+
+Each ref is `refs/heads/<name>`, and `HEAD` is `main` where there is
+one, the first ref by name where there is not. The server speaks
+`ls-refs` and `fetch` and offers nothing more: `shallow`, `filter`,
+`want-ref` and the rest are refused if sent (`ERR`), and so are version 0
+of the protocol and the dumb protocol, with words saying so.
+
+Git names everything by SHA-1 and nv by BLAKE3, so Git's names are worked
+out in the Worker (`server/src/git.ts`), which reads the contents, the
+first time Git asks for a ref. For each commit that has none yet, oldest
+first, it puts the commit's changes on its parent's Git tree as
+`manifest::apply` puts them on nv's; hashes each content it reads from
+the bucket, checking its BLAKE3 on the way; turns a directory set whole
+into Git's trees; and makes Git's commit of the rest nv kept. The ids are
+the ones `src/git.rs` gives the same commits: a test clones what
+`nv import` took from Git and finds Git's own ids, and another clones a
+linked directory and a large file. What is worked out is kept in three
+tables of the repository's object: `git_of` (nv's id to Git's, and a
+commit's tree), `git_named` (Git's id back to nv's, for commits and
+contents) and `git_trees` (Git's trees, which nv has nothing like). A
+commit is kept only once its parent is, and last, so that nothing names
+what is not kept; work cut short is taken up where it stopped. Nothing a
+push does waits for any of it.
+
+A fetch is sent, for each commit the asker does not have, the commit and
+every tree and content of its tree that its parent's tree does not have
+at the same path: what the commit changed, never the whole tree again.
+The asker has everything below a commit its `have` lines name, on that
+commit's line of refs: a ref started on another's commit goes on in that
+one. The server says `ready` after the first `have`s; a commit it was
+not told the asker has is sent again, which costs bytes and nothing else.
+Contents are read from the bucket as nv's fetch reads them, and a large
+one kept by itself streams through. No object is a delta.
+
+On `cf dev` on a 4-core Linux VM, for a history of 301 commits of 2,000
+files in 100 directories (6,003 Git objects; 0.54 s to push with nv),
+measured at 6b38df8. Since then a tree is looked through once for each
+tree it is compared with rather than once, which adds work only where a
+tree comes back, and `ls-refs` works out only the refs asked for:
+
+| | |
+| --- | --- |
+| First `git clone`, Git's ids worked out | 2.3 s |
+| Each clone after | 1.27–1.36 s (`git clone --no-local` of the same repository on disk: 0.44 s) |
+| `git ls-remote` | 77–87 ms |
+| `git fetch` of one commit that changed one file | 119–150 ms, 5 objects |
+| The pack of a clone | 1.9 MB (Git's own, with deltas: 489 KiB) |
+
+`git push` is refused, before anything is read, with the advice to push
+with nv: a Git repository beside an nv workspace (`nv adopt`) publishes
+through `nv push`.
 
 ## Order of work
 
@@ -242,7 +308,8 @@ comes before `gh`.
    number from the answer. Concurrent writers to one issue, all landing,
    tested against the local server.
 3. The table for listing, and `GET` answers for it.
-4. Git's smart HTTP, reading first.
+4. Git's smart HTTP, reading first: `git clone` and `git fetch` are done
+   (above); `git push` is not.
 5. `/api/v3/` and the GraphQL `gh` sends.
 
 `nv issue show` and `list` show what others wrote without the control
@@ -262,7 +329,15 @@ server gives as something else is refused before the review is written.
   shown of a body is the first, with the edit after it.
 - `hide` lands and is kept, but nothing is hidden: `nv issue show` and
   `nv pr show` show the comment it names, and the `hide` after it.
-- Git's smart HTTP and `gh` (steps 4 and 5).
+- `git push` (`git-receive-pack`), and `gh` (step 5).
+- The first fetch of a long history works every commit's Git id out in
+  that one request, and a Worker's limit on time can cut it short: what
+  was worked out is kept, and the next request goes on from there. A Git
+  tree of more than 16 MiB (a directory of some hundreds of thousands of
+  entries) is more than one answer from the repository's object holds,
+  and a fetch that needs it fails.
+- A pack holds no deltas: a clone is the contents compressed one by one,
+  about four times what Git's own pack of the same history is.
 
 ## Given up, and open
 

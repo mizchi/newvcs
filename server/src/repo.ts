@@ -23,7 +23,7 @@
 // tip, so a writer a million commits behind costs what one at the tip does.
 
 import { DurableObject } from "cloudflare:workers";
-import { type Commit, decode, encode, folded, hex, MAX_PATH, MODE_LINK, movedOnto, nameText, pathOk, refBeside, unsigned } from "./commit.ts";
+import { type Commit, decode, encode, folded, gitCommitBytes, hex, MAX_PATH, MODE_LINK, movedOnto, nameText, parentOf, pathOk, refBeside, restOf, unsigned } from "./commit.ts";
 import { eachEntry, MAX_FILES, MODE_DIR, MODE_GITLINK } from "./tree.ts";
 import { foldChanged, LIVE, refoldLive, spellChange, spellSets, type Sql, unspell } from "./live.ts";
 import { TAKEN_BACK } from "./body.ts";
@@ -337,6 +337,9 @@ export class Repo extends DurableObject<Env> {
       CREATE INDEX IF NOT EXISTS comm_files_number ON comm_files (ref, number, seq, path);
       CREATE TABLE IF NOT EXISTS scopes (ref TEXT NOT NULL, by TEXT NOT NULL, path TEXT NOT NULL, ttl INTEGER NOT NULL, active INTEGER NOT NULL, PRIMARY KEY (ref, by, path)) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS scopes_by ON scopes (by, ref);
+      CREATE TABLE IF NOT EXISTS git_of (id BLOB PRIMARY KEY, sha BLOB NOT NULL, kind INTEGER NOT NULL, tree BLOB) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS git_named (sha BLOB PRIMARY KEY, id BLOB NOT NULL, kind INTEGER NOT NULL) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS git_trees (sha BLOB NOT NULL, n INTEGER NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY (sha, n)) WITHOUT ROWID;
     `);
     // The spellings of a ref kept under an older fold than this build's are folded again.
     refoldLive(this.ctx.storage.sql as unknown as Sql);
@@ -2713,6 +2716,220 @@ export class Repo extends DurableObject<Env> {
       const [paths, clashes] = Array.isArray(kept) ? [kept, kept.length] : [kept.paths, kept.clashes];
       return { id: hex(new Uint8Array(r.id)), onto: hex(new Uint8Array(r.onto)), paths: keptOf(paths), clashes };
     });
+  }
+
+  // Git's names for what the repository holds (`docs/comm.md`, "Through Git"): worked out by the
+  // Worker, which reads the contents, the first time Git asks, and kept here. A commit's is kept
+  // only once its parent's is, so the commits of a line that have one are its oldest.
+
+  /// The refs and their tips, for Git's `ls-refs`.
+  gitRefs(): { name: string; tip: Uint8Array }[] {
+    if (!this.made) return [];
+    return this.ctx.storage.sql
+      .exec<{ name: string; tip: ArrayBuffer }>("SELECT name, tip FROM refs ORDER BY name")
+      .toArray()
+      .map((r) => ({ name: r.name, tip: new Uint8Array(r.tip) }));
+  }
+
+  /// Where a commit's line lies, newest first: each ref it goes through and the positions there.
+  /// A ref started on another's commit goes on in that one, from where it was started.
+  private chain(id: Uint8Array): { ref: string; lo: number; hi: number }[] {
+    const sql = this.ctx.storage.sql;
+    let at: { ref: string; seq: number } | undefined = sql.exec<{ ref: string; seq: number }>("SELECT ref, seq FROM history WHERE id = ? AND seq > 0 LIMIT 1", id).toArray()[0];
+    const segments: { ref: string; lo: number; hi: number }[] = [];
+    for (let n = 0; at && n <= STARTS_MAX + 1; n++) {
+      segments.push({ ref: at.ref, lo: 1, hi: at.seq });
+      const started: { origin: string; seq: number } | undefined = sql.exec<{ origin: string; seq: number }>("SELECT origin, seq FROM ref_origin WHERE ref = ?", at.ref).toArray()[0];
+      at = started ? { ref: started.origin, seq: started.seq } : undefined;
+    }
+    return segments;
+  }
+
+  private at(ref: string, seq: number): Uint8Array {
+    const row = this.ctx.storage.sql.exec<{ id: ArrayBuffer }>("SELECT id FROM history WHERE ref = ? AND seq = ?", ref, seq).toArray()[0];
+    if (!row) throw new Error(`the history of \`${ref}\` has nothing at ${seq}`);
+    return new Uint8Array(row.id);
+  }
+
+  /// The oldest commits of the line `tip` ends that have no Git id yet, `limit` of them at most and
+  /// `budget` bytes, in order; and the Git ids of the commit they stand on and of its tree.
+  gitPending(tip: Uint8Array, limit: number, budget = RPC_MAX / 2): { base: { sha: Uint8Array; tree: Uint8Array } | null; commits: { id: Uint8Array; bytes: Uint8Array }[] } {
+    this.schema();
+    const sql = this.ctx.storage.sql;
+    const lacking: Uint8Array[] = [];
+    let base: { sha: Uint8Array; tree: Uint8Array } | null = null;
+    for (const { ref, lo, hi } of this.chain(tip)) {
+      const [known] = sql
+        .exec<{ seq: number | null }>(
+          "SELECT max(h.seq) AS seq FROM history h JOIN git_of g ON g.id = h.id WHERE h.ref = ? AND h.seq BETWEEN ? AND ?",
+          ref,
+          lo,
+          hi,
+        )
+        .toArray();
+      const from = known?.seq ?? lo - 1;
+      for (const row of sql.exec<{ id: ArrayBuffer }>("SELECT id FROM history WHERE ref = ? AND seq > ? AND seq <= ? ORDER BY seq DESC", ref, from, hi).toArray()) {
+        lacking.push(new Uint8Array(row.id));
+      }
+      if (known?.seq != null) {
+        const row = sql.exec<{ sha: ArrayBuffer; tree: ArrayBuffer }>("SELECT sha, tree FROM git_of WHERE id = ?", this.at(ref, known.seq)).toArray()[0]!;
+        base = { sha: new Uint8Array(row.sha), tree: new Uint8Array(row.tree) };
+        break;
+      }
+    }
+    const commits: { id: Uint8Array; bytes: Uint8Array }[] = [];
+    let spent = 0;
+    for (let i = lacking.length - 1; i >= 0 && commits.length < limit; i--) {
+      const bytes = this.commit(lacking[i]!);
+      if (!bytes) throw new Error(`commit ${hex(lacking[i]!)} is on a ref and not here`);
+      if (commits.length > 0 && spent + bytes.length > budget) break;
+      spent += bytes.length;
+      commits.push({ id: lacking[i]!, bytes });
+    }
+    return { base, commits };
+  }
+
+  /// What Git calls each of these, of those that have a Git id: a content (1), a directory set
+  /// whole (2) or a commit (3, with its tree).
+  gitKnown(ids: Uint8Array[]): { id: string; sha: Uint8Array; kind: number; tree: Uint8Array | null }[] {
+    this.schema();
+    const out: { id: string; sha: Uint8Array; kind: number; tree: Uint8Array | null }[] = [];
+    const distinct = [...new Map(ids.map((id) => [hex(id), id])).values()];
+    for (let from = 0; from < distinct.length; from += PARAMS_MAX) {
+      const part = distinct.slice(from, from + PARAMS_MAX);
+      const rows = this.ctx.storage.sql.exec<{ id: ArrayBuffer; sha: ArrayBuffer; kind: number; tree: ArrayBuffer | null }>(
+        `SELECT id, sha, kind, tree FROM git_of WHERE id IN (${part.map(() => "?").join(", ")})`,
+        ...part,
+      ).toArray();
+      for (const r of rows) out.push({ id: hex(new Uint8Array(r.id)), sha: new Uint8Array(r.sha), kind: r.kind, tree: r.tree ? new Uint8Array(r.tree) : null });
+    }
+    return out;
+  }
+
+  /// The commits and contents these Git ids name, of those the repository has.
+  gitNamed(shas: Uint8Array[]): { sha: string; id: Uint8Array; kind: number }[] {
+    this.schema();
+    const out: { sha: string; id: Uint8Array; kind: number }[] = [];
+    const distinct = [...new Map(shas.map((sha) => [hex(sha), sha])).values()];
+    for (let from = 0; from < distinct.length; from += PARAMS_MAX) {
+      const part = distinct.slice(from, from + PARAMS_MAX);
+      const rows = this.ctx.storage.sql.exec<{ sha: ArrayBuffer; id: ArrayBuffer; kind: number }>(
+        `SELECT sha, id, kind FROM git_named WHERE sha IN (${part.map(() => "?").join(", ")})`,
+        ...part,
+      ).toArray();
+      for (const r of rows) out.push({ sha: hex(new Uint8Array(r.sha)), id: new Uint8Array(r.id), kind: r.kind });
+    }
+    return out;
+  }
+
+  /// Git's trees by their ids, in the order asked, up to `budget` bytes (one at least): the asker
+  /// asks again for the rest.
+  gitTrees(shas: Uint8Array[], budget = RPC_MAX / 2): Uint8Array[] {
+    this.schema();
+    const out: Uint8Array[] = [];
+    let spent = 0;
+    for (const sha of shas) {
+      const parts = this.ctx.storage.sql.exec<{ bytes: ArrayBuffer }>("SELECT bytes FROM git_trees WHERE sha = ? ORDER BY n", sha).toArray();
+      if (parts.length === 0) throw new Error(`Git's tree ${hex(sha)} is not here`);
+      const length = parts.reduce((n, p) => n + p.bytes.byteLength, 0);
+      if (out.length > 0 && spent + length > budget) break;
+      if (length > RPC_MAX) throw new Error(`Git's tree ${hex(sha)} is ${length} bytes, more than one answer holds`);
+      const bytes = new Uint8Array(length);
+      parts.reduce((at, p) => (bytes.set(new Uint8Array(p.bytes), at), at + p.bytes.byteLength), 0);
+      out.push(bytes);
+      spent += length;
+    }
+    return out;
+  }
+
+  /// Keep Git's ids: contents and directories set whole first, then trees, then commits, so that
+  /// nothing names what is not kept.
+  gitKeep(named: { id: Uint8Array; sha: Uint8Array; kind: number; tree?: Uint8Array }[], trees: { sha: Uint8Array; bytes: Uint8Array }[]): void {
+    this.schema();
+    const sql = this.ctx.storage.sql;
+    // All of it or none: a tree is taken as kept by its first part, so a tree whose later parts
+    // did not go in would be kept cut short.
+    this.ctx.storage.transactionSync(() => {
+      for (const { sha, bytes } of trees) {
+        if (sql.exec("SELECT 1 FROM git_trees WHERE sha = ? AND n = 0", sha).toArray().length > 0) continue;
+        for (let n = 0; n === 0 || n * ROW_MAX < bytes.length; n++) {
+          sql.exec("INSERT OR IGNORE INTO git_trees (sha, n, bytes) VALUES (?, ?, ?)", sha, n, bytes.slice(n * ROW_MAX, (n + 1) * ROW_MAX));
+        }
+      }
+      for (const { id, sha, kind, tree } of [...named].sort((a, b) => a.kind - b.kind)) {
+        if (kind === 3 && !tree) throw new Error("a commit's Git id is kept with its tree's");
+        sql.exec("INSERT OR IGNORE INTO git_of (id, sha, kind, tree) VALUES (?, ?, ?, ?)", id, sha, kind, tree ?? null);
+        if (kind !== 2) sql.exec("INSERT OR IGNORE INTO git_named (sha, id, kind) VALUES (?, ?, ?)", sha, id, kind);
+      }
+    });
+  }
+
+  /// The commits Git is to be sent for `wants`, newest first, each with Git's ids of it, of its
+  /// tree, and of its parent's tree (zeros for none): every commit of their lines down to one of
+  /// the lines of `haves` (the commits the asker has).
+  gitWalk(wants: Uint8Array[], haves: Uint8Array[]): { shas: Uint8Array; trees: Uint8Array; parents: Uint8Array; ids: Uint8Array } {
+    this.schema();
+    const sql = this.ctx.storage.sql;
+    const had = haves.flatMap((h) => this.chain(h));
+    const reach = new Map<string, number>();
+    for (const { ref, hi } of had) reach.set(ref, Math.max(reach.get(ref) ?? 0, hi));
+    const theirs = (id: Uint8Array) =>
+      had.length > 0 &&
+      sql
+        .exec<{ ref: string; seq: number }>("SELECT ref, seq FROM history WHERE id = ? AND seq > 0", id)
+        .toArray()
+        .some((p) => had.some((s) => s.ref === p.ref && s.lo <= p.seq && p.seq <= s.hi));
+    const seen = new Set<string>();
+    const sent: Uint8Array[] = [];
+    for (const want of wants) {
+      walk: for (const { ref, lo, hi } of this.chain(want)) {
+        const stop = reach.get(ref) ?? 0;
+        for (let seq = hi; seq >= Math.max(lo, stop + 1); seq--) {
+          const id = this.at(ref, seq);
+          if (seen.has(hex(id)) || theirs(id)) break walk;
+          seen.add(hex(id));
+          sent.push(id);
+        }
+        if (stop >= lo) break;
+      }
+    }
+    const out = { ids: new Uint8Array(32 * sent.length), shas: new Uint8Array(20 * sent.length), trees: new Uint8Array(20 * sent.length), parents: new Uint8Array(20 * sent.length) };
+    const gitOf = (id: Uint8Array) => {
+      const row = sql.exec<{ sha: ArrayBuffer; tree: ArrayBuffer }>("SELECT sha, tree FROM git_of WHERE id = ?", id).toArray()[0];
+      if (!row) throw new Error(`commit ${hex(id)} has no Git id yet`);
+      return { sha: new Uint8Array(row.sha), tree: new Uint8Array(row.tree) };
+    };
+    sent.forEach((id, i) => {
+      const { sha, tree } = gitOf(id);
+      out.ids.set(id, 32 * i);
+      out.shas.set(sha, 20 * i);
+      out.trees.set(tree, 20 * i);
+      const parent = parentOf(this.commit(id)!);
+      if (parent) out.parents.set(gitOf(parent).tree, 20 * i);
+    });
+    return out;
+  }
+
+  /// Git's commits, as Git has them, for these commits that have Git ids: up to `budget` bytes,
+  /// one at least.
+  gitCommits(ids: Uint8Array[], budget = RPC_MAX / 2): Uint8Array[] {
+    this.schema();
+    const sql = this.ctx.storage.sql;
+    const out: Uint8Array[] = [];
+    let spent = 0;
+    for (const id of ids) {
+      const bytes = this.commit(id);
+      const own = sql.exec<{ tree: ArrayBuffer }>("SELECT tree FROM git_of WHERE id = ? AND kind = 3", id).toArray()[0];
+      if (!bytes || !own) throw new Error(`commit ${hex(id)} has no Git id yet`);
+      const parent = parentOf(bytes);
+      const parentSha = parent ? sql.exec<{ sha: ArrayBuffer }>("SELECT sha FROM git_of WHERE id = ?", parent).toArray()[0] : undefined;
+      if (parent && !parentSha) throw new Error(`commit ${hex(parent)} has no Git id yet`);
+      const git = gitCommitBytes(new Uint8Array(own.tree), parentSha ? [new Uint8Array(parentSha.sha)] : [], restOf(bytes));
+      if (out.length > 0 && spent + git.length > budget) break;
+      spent += git.length;
+      out.push(git);
+    }
+    return out;
   }
 
   commit(id: Uint8Array): Uint8Array | null {
