@@ -1606,11 +1606,12 @@ const worker = {
         // A candidate pinned for a pull request lands a `merge` on `comm` as it is promoted: its
         // content is written first, so that nothing names it before it is there.
         const merge = await repo.mergeFileOf(id);
+        const staged = merge ? hex(blobId(merge)) : null;
         if (merge) {
-          const key = `objects/${hex(blobId(merge))}`;
+          const key = `objects/${staged}`;
           if (!(await env.OBJECTS.head(key))) await env.OBJECTS.put(key, merge);
         }
-        return answered(await repo.promote(who.admin ? null : who.hash, id));
+        return answered(await repo.promote(who.admin ? null : who.hash, id, staged));
       }
       if (what === "say" && request.method === "POST") {
         const about = url.searchParams.get("candidate");

@@ -191,8 +191,10 @@ with `base` under the rule `promoted`. `nv pr pin <url> <n> <policy>
 [<commit>]` reads the pull request's refs and pins a candidate of
 `head` (its tip, unless a commit is named) for `base`, naming the pull
 request (`pr=<n>` on the pin). The server pins it only for a pull
-request that is open, of this `head` into this `base`; a number that is
-an issue, or no pull request, is refused (409, 404). The candidate is
+request that is open, of this `head` into this `base`, and only while
+`base` is under the rule `promoted`: merged says `head` was checked into
+`base`, which is not so of a ref any key that writes may move. A number
+that is an issue, or no pull request, is refused (409, 404). The candidate is
 checked as any is, and promoting it is the merge: `base` takes the
 commits of `head` up to the candidate, as they are, and in the same
 transaction the server lands a `merge` file on `comm`, written by
@@ -204,8 +206,10 @@ where the `merge` landed (`merged`: the ref, the commit, the file); a
 merge asked again gets the receipt it had, as a promotion does, and
 `comm` does not move again.
 
-A pull request closed after its candidate was pinned is not merged:
-the promotion is refused (409) and nothing moves; reopened, it can be.
+A pull request closed after its candidate was pinned is not merged, nor
+is one whose `base` was taken out of the rule `promoted` since: the
+promotion is refused (409) and nothing moves; reopened, or the rule put
+back, it can be.
 A merged pull request is not pinned for again. A candidate pinned with
 no pull request is promoted as before and merges nothing: a pull request
 of the same commits stays open until it is closed, or merged by a
@@ -214,7 +218,10 @@ candidate pinned for it.
 The `merge` file's content is decided by the candidate (its number, its
 commit and `base`), so the Worker writes it to the bucket before it asks
 the repository to promote, and the repository records only that it may
-read it: nothing names a content before it is kept. A promotion that is
+read it: nothing names a content before it is kept. The Worker says which
+content it wrote, and a candidate whose `merge` is not that one (pinned
+for a pull request after the Worker looked) is refused, to be asked
+again. A promotion that is
 then refused leaves that content in the bucket, which no repository may
 read, as a push refused after its contents were written does.
 

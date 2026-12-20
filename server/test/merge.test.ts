@@ -231,3 +231,37 @@ test("candidates pinned by a build before pull requests were merged take the col
   assert.equal(repo.mergeFileOf(1), null);
   assert.equal(repo.candidateFor(1), null);
 });
+
+test("a pull request is merged only onto a ref that promotion alone moves, at the pin and at the promotion", async () => {
+  const t = await team();
+  const pinned = await t.pin(t.feature[1]!);
+  assert.equal(pinned.status, 200, await pinned.clone().text());
+  const candidate = (await body(pinned)).candidate;
+  assert.equal((await t.check(candidate)).status, 200);
+  // The rule taken off `main` after the pin: anyone who writes could move it, and a merge onto it
+  // would say the head was checked into a base that is not checked.
+  assert.equal((await t.ask("/o/r/rule/main", { method: "DELETE" })).status, 204);
+  const comm = await t.tipOf("comm");
+  await refused(await t.promote(candidate), 409, /`main` is not under the rule `promoted`/);
+  assert.equal(await t.tipOf("main"), hex(idOf(t.base)));
+  assert.equal(await t.tipOf("comm"), comm);
+  assert.equal((await t.item(1)).state, "open");
+  await refused(await t.pin(t.feature[1]!), 409, /`main` is not under the rule `promoted`/);
+});
+
+test("a candidate pinned for a pull request is not promoted without its merge written first", async () => {
+  // The Worker writes the merge's content for the candidate it found; a candidate that was not
+  // there then (pinned and checked between the two steps) is promoted without it.
+  const t = await team();
+  const pinned = await body(await t.pin(t.feature[1]!));
+  assert.equal((await t.check(pinned.candidate)).status, 200);
+  const repo = t.env.REPO.get("o/r") as unknown as { promote(asker: string | null, id: number, staged: string | null): Promise<{ status: number; body: Json }> };
+  const comm = await t.tipOf("comm");
+  const answer = await repo.promote(null, pinned.candidate, null);
+  assert.equal(answer.status, 409, JSON.stringify(answer.body));
+  assert.match(answer.body.error, /was not written before/);
+  assert.equal(await t.tipOf("main"), hex(idOf(t.base)));
+  assert.equal(await t.tipOf("comm"), comm);
+  // Through the Worker, which writes it first, it is promoted.
+  assert.equal((await t.promote(pinned.candidate)).status, 200);
+});

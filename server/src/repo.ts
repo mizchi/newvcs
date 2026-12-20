@@ -2554,6 +2554,9 @@ export class Repo extends DurableObject<Env> {
     if (item.kind !== "pull") return refusal(409, `#${pr} is an issue: a candidate merges a pull request`);
     if (item.state !== "open") return refusal(409, `#${pr} is ${item.state}: a candidate merges a pull request that is open`);
     if (item.head !== source || item.base !== ref) return refusal(409, `#${pr} is \`${item.head}\` into \`${item.base}\`, and this candidate is \`${source}\` for \`${ref}\``);
+    // Merged says the head was checked into the base: of a base that any key that writes may move,
+    // it would not be so (the rule taken off since the pin included).
+    if (this.rule(ref) !== PROMOTED) return refusal(409, `\`${ref}\` is not under the rule \`${PROMOTED}\`: a pull request is merged onto a ref only promotion moves`);
     return null;
   }
 
@@ -2629,7 +2632,9 @@ export class Repo extends DurableObject<Env> {
   /// still approved; the ref is at the tip it was pinned expecting; and the commits from there to
   /// the candidate are a line, each on the one before. A candidate promoted before is answered
   /// with the receipt it had.
-  promote(asker: string | null, id: number): Answer {
+  /// `staged` is the content of the candidate's `merge` as the Worker wrote it to the bucket first,
+  /// or `null` where it found none to write.
+  promote(asker: string | null, id: number, staged: string | null = null): Answer {
     this.schema();
     return this.ctx.storage.transactionSync(() => {
       this.hold(asker, "supervise");
@@ -2640,6 +2645,11 @@ export class Repo extends DurableObject<Env> {
       if (!c) return refusal(404, "no such candidate");
       const done = sql.exec<{ receipt: string }>("SELECT receipt FROM promotions WHERE candidate = ?", id).toArray()[0];
       if (done) return { status: 200, body: JSON.parse(done.receipt) as Record<string, unknown> };
+      // Pinned for a pull request between the Worker's look and now: its `merge` was not written,
+      // and nothing names a content before it is kept.
+      if (c.pr !== null && staged !== hex(blobId(mergeFile(id, c.commit_id, c.ref)))) {
+        return refusal(409, "the `merge` of this candidate was not written before it was to be promoted: ask again");
+      }
       const stale = this.staleness(id, c.policy);
       if (stale) return refusal(409, stale);
       const last = sql.exec<{ outcome: string; policy: string; key: string | null; attempt: string }>("SELECT outcome, policy, key, attempt FROM checks WHERE candidate = ? ORDER BY rowid DESC LIMIT 1", id).toArray()[0];
