@@ -48,13 +48,13 @@ export class Refused extends Error {}
 
 /// Reads what the repository holds, each object held to its id before it is used.
 type Reader = { stub: DurableObjectStub<Repo>; read(placed: Placed[]): Promise<Map<string, Uint8Array>> };
-async function contents(r: Reader, ids: string[], check: (bytes: Uint8Array) => Uint8Array, most = Infinity): Promise<Map<string, Uint8Array>> {
+async function contents(r: Reader, ids: string[], check: (bytes: Uint8Array) => Uint8Array, most = Infinity, budget: Budget | null = null): Promise<Map<string, Uint8Array>> {
   const wanted = [...new Set(ids)];
   if (wanted.length === 0) return new Map();
   const placed = (await r.stub.where(wanted.map(unhex))) as Placed[];
   // As large as they are unpacked, before any is read.
   const size = placed.reduce((n, c) => n + (c.raw ?? c.length), 0);
-  if (size > most) throw new Refused(`the files the pull request changes are more than ${most / (1 << 20)} MiB: its diff is not worked out here`);
+  if (size > most) throw new Refused(`the files ${budget?.changes ?? PULL.changes} are more than ${most / (1 << 20)} MiB: ${budget === null || budget.changes === PULL.changes ? "its diff is" : budget.what} not worked out here`);
   const read = await r.read(placed);
   for (const id of wanted) {
     const bytes = read.get(id);
@@ -64,15 +64,42 @@ async function contents(r: Reader, ids: string[], check: (bytes: Uint8Array) => 
   return read;
 }
 
+type Pair = { path: string; old: Entry | null; new: Entry | null };
+/// How much one answer may open: shared by every diff it makes. `changes` and `what` say what is
+/// counted, as a refusal says it.
+type Budget = { changes: string; what: string; trees: number; files: number };
+const tooMany = (b: Budget, phrase: string) => new Refused(`${b.changes} ${phrase}: ${b.what} not worked out here`);
+const PULL: Omit<Budget, "trees" | "files"> = { changes: "the pull request changes", what: "what it changes is" };
+const COMMITS: Omit<Budget, "trees" | "files"> = { changes: "the pull request's commits change", what: "their patches are" };
+
 /// What `head` changes against where it left `base`, a file at a time, in the order Git writes
 /// them. Throws `Refused` where it is not worked out.
 export async function pullDiff(r: Reader, differ: Differ, head: string, base: string): Promise<PullDiff> {
   const said = await r.stub.pullChanges(head, base, PULL_COMMITS_MAX, PULL_PATHS_MAX);
   if ("why" in said) throw new Refused(said.why);
-  const changes = said.changes as PullChange[];
+  const budget: Budget = { ...PULL, trees: 0, files: 0 };
+  const [files] = await filesOf(r, differ, [await pairsOf(r, said.changes as PullChange[], budget)], budget);
+  return { files: files!, additions: files!.reduce((n, f) => n + f.additions, 0), deletions: files!.reduce((n, f) => n + f.deletions, 0) };
+}
+
+/// The commits of `head` that `base` does not have, oldest first, each with what it changes
+/// against its parent, a file at a time. Throws `Refused` where that is not worked out.
+export async function pullCommitDiffs(r: Reader, differ: Differ, head: string, base: string): Promise<{ id: string; rest: Uint8Array; files: FileDiff[] }[]> {
+  const said = await r.stub.pullCommits(head, base, PULL_COMMITS_MAX, PULL_PATHS_MAX);
+  if ("why" in said) throw new Refused(said.why);
+  const budget: Budget = { ...COMMITS, trees: 0, files: 0 };
+  const pairs: Pair[][] = [];
+  for (const c of said.commits) pairs.push(await pairsOf(r, c.changes as PullChange[], budget));
+  const files = await filesOf(r, differ, pairs, budget);
+  return said.commits.map((c, i) => ({ id: c.id, rest: c.rest, files: files[i]! }));
+}
+
+/// Each file a list of changes changes, with what it was and is, in the order Git writes them.
+async function pairsOf(r: Reader, changes: PullChange[], budget: Budget): Promise<Pair[]> {
   // A file found in a directory set whole has its mode in that directory's tree.
   const within = [...new Set(changes.flatMap((c) => [c.old?.within, c.new?.within].filter((t): t is string => typeof t === "string")))];
-  if (within.length > PULL_TREES_MAX) throw new Refused(`the pull request changes files in more than ${PULL_TREES_MAX.toLocaleString("en-US")} directories: what it changes is not worked out here`);
+  budget.trees += within.length;
+  if (budget.trees > PULL_TREES_MAX) throw tooMany(budget, `files in more than ${PULL_TREES_MAX.toLocaleString("en-US")} directories`);
   const holding = await contents(r, within, (bytes) => objectId(KIND_TREE, bytes));
   const entry = (path: string, side: PullSide): Entry | null => {
     if (!side) return null;
@@ -93,15 +120,14 @@ export async function pullDiff(r: Reader, differ: Differ, head: string, base: st
     .sort((a, b) => a.depth - b.depth || byBytes(a.path, b.path));
   const pairs = new Map<string, { old: Entry | null; new: Entry | null }>();
   const opened: { path: string; old: Entry | null; new: Entry | null }[] = [];
-  let trees = 0;
   const below = async (path: string, old: Entry | null, now: Entry | null): Promise<[string, Entry | null, Entry | null][]> => {
     // Two directories, level by level, what is the same in both left unopened.
     const out: [string, Entry | null, Entry | null][] = [];
     let level: { path: string; old: Entry | null; new: Entry | null }[] = [{ path, old, new: now }];
     while (level.length > 0) {
       const ids = level.flatMap((l) => [l.old, l.new].filter((e): e is Entry => e !== null && e.mode === MODE_DIR).map((e) => e.id));
-      trees += new Set(ids).size;
-      if (trees > PULL_TREES_MAX) throw new Refused(`the pull request changes files in more than ${PULL_TREES_MAX.toLocaleString("en-US")} directories: what it changes is not worked out here`);
+      budget.trees += new Set(ids).size;
+      if (budget.trees > PULL_TREES_MAX) throw tooMany(budget, `files in more than ${PULL_TREES_MAX.toLocaleString("en-US")} directories`);
       const read = await contents(r, ids, (bytes) => objectId(KIND_TREE, bytes));
       const next: typeof level = [];
       for (const l of level) {
@@ -125,7 +151,7 @@ export async function pullDiff(r: Reader, differ: Differ, head: string, base: st
           const file = (e: Entry | null) => (e && e.mode !== MODE_DIR ? e : null);
           if (name !== "" && (dir(pair.old) || dir(pair.new))) next.push({ path: at, old: dir(pair.old), new: dir(pair.new) });
           if (file(pair.old) || file(pair.new)) out.push([at, file(pair.old), file(pair.new)]);
-          if (out.length > PULL_FILES_MAX) throw new Refused(`the pull request changes more than ${PULL_FILES_MAX.toLocaleString("en-US")} files: what it changes is not worked out here`);
+          if (budget.files + out.length > PULL_FILES_MAX) throw tooMany(budget, `more than ${PULL_FILES_MAX.toLocaleString("en-US")} files`);
         }
       }
       level = next;
@@ -140,13 +166,18 @@ export async function pullDiff(r: Reader, differ: Differ, head: string, base: st
     if (same(c.old, c.new)) continue;
     if (c.old?.mode === MODE_DIR || c.new?.mode === MODE_DIR) opened.push(c);
     for (const [path, old, now] of await below(c.path, c.old, c.new)) pairs.set(path, { old, new: now });
-    if (pairs.size > PULL_FILES_MAX) throw new Refused(`the pull request changes more than ${PULL_FILES_MAX.toLocaleString("en-US")} files: what it changes is not worked out here`);
+    if (budget.files + pairs.size > PULL_FILES_MAX) throw tooMany(budget, `more than ${PULL_FILES_MAX.toLocaleString("en-US")} files`);
   }
+  budget.files += pairs.size;
+  return [...pairs].map(([path, p]) => ({ path, ...p })).sort((a, b) => byBytes(a.path, b.path));
+}
 
-  const files = [...pairs].map(([path, p]) => ({ path, ...p })).sort((a, b) => byBytes(a.path, b.path));
-  const ids = files.flatMap((f) => [f.old, f.new].filter((e): e is Entry => e !== null && e.mode !== MODE_GITLINK).map((e) => e.id));
+/// Each list of files diffed, their contents read once for all of them, at most
+/// `PULL_BYTES_MAX` of them in all.
+async function filesOf(r: Reader, differ: Differ, lists: Pair[][], budget: Budget): Promise<FileDiff[][]> {
+  const ids = lists.flat().flatMap((f) => [f.old, f.new].filter((e): e is Entry => e !== null && e.mode !== MODE_GITLINK).map((e) => e.id));
   // Each content once, however many files have it.
-  const read = await contents(r, ids, blobId, PULL_BYTES_MAX);
+  const read = await contents(r, ids, blobId, PULL_BYTES_MAX, budget);
   // Git's id of each content, once: the platform's SHA-1, which is not JavaScript's.
   const shas = new Map<string, string>();
   await Promise.all(
@@ -167,27 +198,24 @@ export async function pullDiff(r: Reader, differ: Differ, head: string, base: st
     }
     return { ...e, bytes: read.get(e.id)!, sha: shas.get(e.id)! };
   };
-  let additions = 0;
-  let deletions = 0;
-  const out: FileDiff[] = files.map((f) => {
-    const [old, now] = [sideOf(f.old), sideOf(f.new)];
-    const empty = new Uint8Array();
-    const [a, b] = [old?.bytes ?? empty, now?.bytes ?? empty];
-    const isBinary = binary(a) || binary(b);
-    const hunks = isBinary ? null : differ.hunks(a, b);
-    // What `--numstat` counts: each line of the hunks that one side has and the other not.
-    let [added, removed] = [0, 0];
-    if (hunks) {
-      for (let i = 0; i < hunks.length; i = hunks.indexOf(10, i) + 1 || hunks.length) {
-        if (hunks[i] === 0x2b) added++;
-        else if (hunks[i] === 0x2d) removed++;
+  return lists.map((files) =>
+    files.map((f) => {
+      const [old, now] = [sideOf(f.old), sideOf(f.new)];
+      const empty = new Uint8Array();
+      const [a, b] = [old?.bytes ?? empty, now?.bytes ?? empty];
+      const isBinary = binary(a) || binary(b);
+      const hunks = isBinary ? null : differ.hunks(a, b);
+      // What `--numstat` counts: each line of the hunks that one side has and the other not.
+      let [added, removed] = [0, 0];
+      if (hunks) {
+        for (let i = 0; i < hunks.length; i = hunks.indexOf(10, i) + 1 || hunks.length) {
+          if (hunks[i] === 0x2b) added++;
+          else if (hunks[i] === 0x2d) removed++;
+        }
       }
-    }
-    additions += added;
-    deletions += removed;
-    return { path: f.path, old, new: now, additions: added, deletions: removed, binary: isBinary, hunks };
-  });
-  return { files: out, additions, deletions };
+      return { path: f.path, old, new: now, additions: added, deletions: removed, binary: isBinary, hunks };
+    }),
+  );
 }
 
 /// A name as Git writes it in a diff, with `core.quotePath` as Git has it by default: in quotes,

@@ -287,8 +287,9 @@ of more than 1 MiB, 100,000 tokens, 24 levels, 50,000 fields once its
 fragments are spread (counted as it is checked: fragments that spread
 one another twice over are a billion fields from a few lines) or 100,000
 values answered is refused, and so is a directive or a subscription. A field it has but
-does not answer (a pull request's commits) is an error at that field, in
-words, with the rest answered. `/api/v3/meta` says the server is GitHub
+does not answer (who may be assigned, or the commits of a head that has
+more than 10,000 its base has not) is an error at that field, in words,
+with the rest answered. `/api/v3/meta` says the server is GitHub
 Enterprise Server 3.17.0, which is what `gh` decides from that projects
 (classic) and its newer search are not there.
 
@@ -385,8 +386,12 @@ files, took 397 and 415 ms on `cf dev` in two runs (medians of 7, a
 4-core Linux VM; in a run with each step timed, reading the 2,000
 contents was 200 ms of it, the repository's object 100 ms, the diffs
 30 ms) and 344 ms in node's stand-in; one file of 58,000 lines with 100
-of them changed took 53 and 59 ms, and 26 ms. It is worked out once for a request, whatever
-fields ask for it, and is not kept.
+of them changed took 53 and 59 ms, and 26 ms. Those numbers are from
+before the repository's object held what it asks of each ref for the
+length of one reading, rather than asking again for each path: since,
+the 1,000 files took 224 ms in node's stand-in (a median of 7, one run),
+and `cf dev` has not been measured again. It is worked out once for a
+request, whatever fields ask for it, and is not kept.
 
 It is refused in words where it is not worked out, and then `additions`,
 `deletions` and `changedFiles` are null (which `gh` shows as 0): where
@@ -394,9 +399,7 @@ It is refused in words where it is not worked out, and then `additions`,
 commits `base` has not, where those change more than 20,000 paths
 (directories on the way counted), 3,000 files, or files in 4,096
 directories, where the contents to compare are more than 16 MiB, and
-where what a path was is not in the server's index of a ref. The commits
-of a pull request as patches (`gh pr diff --patch`) are refused, and so
-is which commits it has. Not done yet: a file moved is a removal and an
+where what a path was is not in the server's index of a ref. Not done yet: a file moved is a removal and an
 addition, where Git, which looks for renames by default, shows a rename;
 `.gitattributes` is not read, so a file marked `-diff` or `binary` is
 compared as text unless it holds a NUL in its first 8,000 bytes; and a
@@ -404,6 +407,51 @@ merged pull request is compared as it is now, its head against a base
 that has its commits, which is no change at all, where GitHub keeps the
 diff it had. A REST listing of pull requests says nothing of their
 lines and files, as GitHub's does not; one read alone does.
+
+**A pull request's commits are Git's `base..head`, and its patches are
+`git format-patch`'s.** `gh pr view --json commits`, the `commits` of a
+pull request in GraphQL, and REST's `pulls/<n>/commits` list the commits
+of `head`'s line that `base`'s has not, oldest first, as `git log
+--reverse base..head` lists them; a head that shares no commit with its
+base has all of its line listed, as Git lists it. Each commit is named
+by nv's id (`oid`, `sha`), and says what the commit says: its author and
+committer, their times, and its message, whose `messageHeadline` and
+`messageBody` are Git's `%s` and `%b` (the first paragraph joined into
+one line, and the rest). `authors` is the author alone: a
+`Co-authored-by` line is left in the message, and no commit is tied to
+an account (`user` and REST's `author` are null). REST's commit has its
+parents and no tree.
+
+`gh pr diff --patch`, and REST's `pulls/<n>` with `Accept: ...patch`,
+are the commits as `git -c diff.renames=false format-patch --stdout
+--no-signature base..head` writes them, byte for byte: each a mail with
+Git's id of the commit in its `From` line, its author as Git quotes and
+encodes a name, the date in the author's own zone, the subject as
+`[PATCH n/m]` with Git's wrapping and its RFC 2047 encoding where the
+subject is not ASCII, MIME headers where the message is not, then the
+body, Git's `--stat` at its width of 72, the summary, and each file's
+diff as the pull request's diff makes it (above). Git's id of each
+commit is worked out as a fetch works it out ([Through Git](#through-git))
+and kept, so the first patches of a long history are slow and the next
+are not. A test makes eleven commits in nv and in Git (an author and a
+subject beyond ASCII, a subject of two lines with spaces at their ends,
+an empty commit, a name that has to be quoted, every kind of change, an
+escape in a message, `=?` in a subject, and five more to put the count
+at two digits) and compares both answers with `git format-patch`'s,
+and the commits with `git log`'s.
+
+Refused in words, where Git would write something nv does not make: a
+file that is binary on either side and changed (Git writes a `GIT binary
+patch`, whose compressed bytes are its own; `gh pr diff` without
+`--patch` shows it), a commit that holds a NUL, or one that says it is
+in an encoding other than UTF-8. The limits are the diff's, counted over
+all the commits together: 10,000 commits, 20,000 paths, 3,000 files,
+4,096 directories, 16 MiB of contents. A file changed by two commits is
+two files of the count, and its contents are read once. What it costs is
+the commits and the paths each changed: in node's stand-in, 100 commits
+each changing 10 of 2,000 files of 200 lines took 428 and 485 ms (medians
+of 6, a 4-core Linux VM) and 725 ms the first time, when Git's ids of the
+commits were worked out. Not measured on `cf dev`.
 
 How many
 commits `head` has that `base` has not is counted by walking `head`'s
@@ -525,6 +573,10 @@ through `nv push`.
 8. A pull request's diff, as `git diff base...head` has it
    ([above](#through-gh)): `gh pr diff`, `gh pr view --json files`, and
    `pulls/<n>/files`.
+9. A pull request's commits, as `git log base..head` has them, and its
+   patches, as `git format-patch` writes them ([above](#through-gh)):
+   `gh pr view --json commits`, `gh pr diff --patch`, and
+   `pulls/<n>/commits`.
 
 `nv issue show` and `list` show what others wrote without the control
 characters a terminal takes for commands (an escape, a carriage return,
@@ -539,8 +591,10 @@ server gives as something else is refused before the review is written.
 
 - `git push` (`git-receive-pack`).
 - Through `gh`: what [Through `gh`](#through-gh) lists as refused, and
-  `gh issue status` and `gh pr status`. In a pull request's diff, renames,
-  `.gitattributes`, and the diff a merged pull request had.
+  `gh issue status` and `gh pr status`. In a pull request's diff and its
+  patches, renames, `.gitattributes`, and the diff a merged pull request
+  had; in its patches, binary files, a message with a NUL, and an
+  encoding other than UTF-8.
 - The first fetch of a long history works every commit's Git id out in
   that one request, and a Worker's limit on time can cut it short: what
   was worked out is kept, and the next request goes on from there. A Git

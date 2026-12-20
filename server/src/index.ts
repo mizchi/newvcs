@@ -1324,6 +1324,11 @@ const worker = {
           stub: (owner, name) => (naming(owner, name) ? repos.get(repos.idFromName(`${owner}/${name}`)) : null),
           index: repos.get(repos.idFromName(KEY_INDEX)),
           read: (placed) => read(env, placed),
+          direct: async (c) => {
+            const object = await env.OBJECTS.get(`objects/${hex(c.id)}`);
+            if (!object) throw new Error(`content ${hex(c.id)} is not in the bucket`);
+            return object.body;
+          },
           differ: merger,
           self: (asked) => worker.fetch(asked, given),
           body: (asked, max) => readBody(asked, { ...BODY, max }),
