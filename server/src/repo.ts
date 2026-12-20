@@ -286,6 +286,8 @@ export class Repo extends DurableObject<Env> {
   private schema(): void {
     if (this.made) return;
     this.made = true;
+    // Whether the store is older than the table of labels, and the times an item keeps (`gh`).
+    const labelsKept = this.ctx.storage.sql.exec("SELECT 1 FROM sqlite_master WHERE name = 'comm_labels'").toArray().length > 0;
     this.ctx.storage.sql.exec(`
       CREATE TABLE IF NOT EXISTS refs (name TEXT PRIMARY KEY, tip BLOB NOT NULL, seq INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS history (ref TEXT NOT NULL, seq INTEGER NOT NULL, id BLOB NOT NULL, PRIMARY KEY (ref, seq));
@@ -342,6 +344,20 @@ export class Repo extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS git_named (sha BLOB PRIMARY KEY, id BLOB NOT NULL, kind INTEGER NOT NULL) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS git_trees (sha BLOB NOT NULL, n INTEGER NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY (sha, n)) WITHOUT ROWID;
     `);
+    // Made by an older build, once: the labels its issues have now are the ones known, and an
+    // item's times are those of its files, as they landed (the reason of a close is not read).
+    if (!labelsKept) {
+      const sql = this.ctx.storage.sql;
+      sql.exec("INSERT OR IGNORE INTO comm_labels (ref, name) SELECT i.ref, j.value FROM comm_items i, json_each(i.item, '$.labels') j");
+      sql.exec(
+        `UPDATE comm_items SET item = json_set(item,
+           '$.at', (SELECT min(f.at) FROM comm_files f WHERE f.ref = comm_items.ref AND f.number = comm_items.number),
+           '$.changed', (SELECT max(f.at) FROM comm_files f WHERE f.ref = comm_items.ref AND f.number = comm_items.number),
+           '$.closedAt', CASE WHEN state = 'open' THEN NULL ELSE (SELECT max(f.at) FROM comm_files f WHERE f.ref = comm_items.ref AND f.number = comm_items.number AND f.kind IN ('close', 'merge')) END,
+           '$.reason', NULL)
+         WHERE json_type(item, '$.at') IS NULL`,
+      );
+    }
     // The spellings of a ref kept under an older fold than this build's are folded again.
     refoldLive(this.ctx.storage.sql as unknown as Sql);
     // And the paths each ref changed, by their folded spelling.
@@ -2320,6 +2336,9 @@ export class Repo extends DurableObject<Env> {
       assignee: string | null;
       head?: string | null;
       base?: string | null;
+      /// Which way from `from` the page goes, where not the way it is taken (`desc`): newest
+      /// first, or oldest.
+      after?: boolean;
     },
   ): { items: CommItem[]; more: boolean; total: number } | null {
     this.schema();
@@ -2334,7 +2353,7 @@ export class Repo extends DurableObject<Env> {
     if (q.assignee !== null) (where.push("EXISTS (SELECT 1 FROM json_each(item, '$.assignees') WHERE value = ?)"), args.push(q.assignee));
     if (q.by !== null) (where.push("json_extract(item, '$.by') = ?"), args.push(q.by));
     const total = sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM comm_items WHERE ${where.join(" AND ")}`, ...args).toArray()[0]!.n;
-    const page = q.from === null ? where : [...where, q.desc ? "number < ?" : "number > ?"];
+    const page = q.from === null ? where : [...where, (q.after ?? q.desc) ? "number < ?" : "number > ?"];
     const pageArgs = q.from === null ? args : [...args, q.from];
     const rows = sql
       .exec<{ item: string }>(`SELECT item FROM comm_items WHERE ${page.join(" AND ")} ORDER BY number ${q.desc ? "DESC" : "ASC"} LIMIT ? OFFSET ?`, ...pageArgs, q.first + 1, q.skip ?? 0)
@@ -2344,17 +2363,40 @@ export class Repo extends DurableObject<Env> {
   }
 
   /// How many commits of `head`'s line `base` does not have: counted back from `head`'s tip to
-  /// the first `base` has, at most `max` of them (`null` past that, or for a ref that is not).
+  /// the first `base`'s line has, at most `max` of them (`null` past that, or for a ref that is
+  /// not). A ref started on another's commit goes on in that one, from where it was started, for
+  /// both.
   ahead(head: string, base: string, max: number): number | null {
     this.schema();
     const sql = this.ctx.storage.sql;
-    if (!this.head(head) || !this.head(base)) return null;
+    const heads = this.lineOf(head);
+    const bases = this.lineOf(base);
+    if (!heads || !bases) return null;
+    const onBase = (id: ArrayBuffer) => bases.some((s) => sql.exec("SELECT 1 FROM history WHERE ref = ? AND id = ? AND seq BETWEEN ? AND ? LIMIT 1", s.ref, id, s.lo, s.hi).toArray().length > 0);
     let n = 0;
-    for (const row of sql.exec<{ id: ArrayBuffer }>("SELECT id FROM history WHERE ref = ? ORDER BY seq DESC LIMIT ?", head, max + 1).toArray()) {
-      if (sql.exec("SELECT 1 FROM history WHERE ref = ? AND id = ? LIMIT 1", base, row.id).toArray().length > 0) return n;
-      if (++n > max) return null;
+    for (const s of heads) {
+      for (const row of sql.exec<{ id: ArrayBuffer }>("SELECT id FROM history WHERE ref = ? AND seq BETWEEN ? AND ? ORDER BY seq DESC LIMIT ?", s.ref, s.lo, s.hi, max + 1 - n).toArray()) {
+        if (onBase(row.id)) return n;
+        if (++n > max) return null;
+      }
     }
     return n;
+  }
+
+  /// Where a ref's line lies, newest first: the ref up to its tip, and each ref it was started on,
+  /// up to where it was started.
+  private lineOf(ref: string): { ref: string; lo: number; hi: number }[] | null {
+    const sql = this.ctx.storage.sql;
+    const [tip] = sql.exec<{ seq: number }>("SELECT seq FROM refs WHERE name = ?", ref).toArray();
+    if (!tip) return null;
+    const segments: { ref: string; lo: number; hi: number }[] = [];
+    let at: { ref: string; seq: number } | undefined = { ref, seq: tip.seq };
+    for (let n = 0; at && n <= STARTS_MAX + 1; n++) {
+      segments.push({ ref: at.ref, lo: 1, hi: at.seq });
+      const started: { origin: string; seq: number } | undefined = sql.exec<{ origin: string; seq: number }>("SELECT origin, seq FROM ref_origin WHERE ref = ?", at.ref).toArray()[0];
+      at = started ? { ref: started.origin, seq: started.seq } : undefined;
+    }
+    return segments;
   }
 
   /// The labels ever put on an issue or a pull request of a ref under the rule `comm`, by name.

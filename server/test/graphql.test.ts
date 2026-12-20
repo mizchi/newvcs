@@ -111,3 +111,39 @@ test("of a mutation's fields, each runs after the one before it", async () => {
   assert.deepEqual(answer, { data: { a: { name: "w" }, b: { name: "w" } } });
   assert.deepEqual(log, ['{"n":1}', '{"n":2,"s":"x\\n y"}']);
 });
+
+test("an escaped triple quote does not end a block string", async () => {
+  const log: string[] = [];
+  const answer = await execute(schema(log), `mutation { write(input: {s: """a \\""" b"""}) { name } }`, {}, null, {});
+  assert.deepEqual(answer, { data: { write: { name: "w" } } });
+  assert.deepEqual(log, ['{"s":"a \\"\\"\\" b"}']);
+});
+
+test("fragments that spread one another twice over are bounded as they are expanded, not when they run", async () => {
+  const fragments = [`fragment F0 on Query { __typename }`];
+  for (let n = 1; n <= 30; n++) fragments.push(`fragment F${n} on Query { ...F${n - 1} ...F${n - 1} }`);
+  const started = Date.now();
+  const answer = await execute(schema(), `${fragments.join("\n")}\n{ ...F30 }`, {}, null, {});
+  assert.ok(Date.now() - started < 2_000, "refused at once");
+  assert.equal(answer.data, undefined);
+  assert.match(answer.errors![0]!.message, /fields/);
+});
+
+test("every operation of a document is checked, not only the one that runs", async () => {
+  const log: string[] = [];
+  const answer = await execute(schema(log), `mutation W { write(input: {n: 1}) { name } } query Bad { noSuchField }`, {}, "W", {});
+  assert.deepEqual(answer.errors?.map((e) => e.message), ["Field 'noSuchField' doesn't exist on type 'Query'"]);
+  assert.deepEqual(log, [], "the mutation did not run");
+});
+
+test("two fields under one name are one field: with other arguments or another field, they are refused", async () => {
+  const log: string[] = [];
+  const answer = await execute(schema(log), `mutation { x: write(input: {n: 1}) { name } x: write(input: {n: 2}) { owner } }`, {}, null, {});
+  assert.match(answer.errors![0]!.message, /Field 'x' conflict/);
+  assert.deepEqual(log, [], "nothing ran");
+  const other = await execute(schema(), `{ x: boom x: repository(owner: "o", name: "r") { name } }`, {}, null, {});
+  assert.match(other.errors![0]!.message, /Field 'x' conflict/);
+  // The same field asked twice with the same arguments is one, its selections merged.
+  const same = await execute(schema(), `{ r: repository(owner: "o", name: "r") { name } r: repository(name: "r", owner: "o") { owner } }`, {}, null, {});
+  assert.deepEqual(same, { data: { r: { name: "r", owner: "o" } } });
+});

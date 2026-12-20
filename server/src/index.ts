@@ -161,7 +161,7 @@ const DIR_BYTES_MAX = 16 << 20;
 /// `z=1` on a write of a content, was passed over, and a client that meant something by it was
 /// answered as if it had not said it).
 const PARAMETERS: Record<string, readonly string[]> = {
-  "POST push": ["after", "commits", "stated", "z", "inline", "under", "sending"],
+  "POST push": ["after", "commits", "stated", "z", "inline", "under", "sending", "rule"],
   "POST withdraw": ["sent", "sending"],
   "POST locate": [],
   "POST own": [],
@@ -1312,9 +1312,10 @@ const worker = {
     } catch {
       return json({ error: "a part of that address is not a well-formed escape" }, 400);
     }
-    // `gh`, as it asks a GitHub Enterprise host (`docs/comm.md`, "Through `gh`"): the owner `api`
-    // is its, and names no repository.
-    if (parts[0] === "api") {
+    // `gh`, as it asks a GitHub Enterprise host (`docs/comm.md`, "Through `gh`"): `/api/graphql`
+    // and `/api/v3/`, of which only the roots `gh` reads (`meta`, `user`, `repos`) are its, as
+    // none of them is an operation here: a repository of the owner `api` is reached as it was.
+    if (parts[0] === "api" && (parts.length <= 2 || (parts[1] === "v3" && ["meta", "user", "repos"].includes(parts[2]!)))) {
       const admin = (env as { NV_ADMIN?: string }).NV_ADMIN ?? "";
       if (admin.length < ADMIN_AT_LEAST) return json({ message: `this server was given no key of its own (the secret NV_ADMIN, ${ADMIN_AT_LEAST} characters or more): it takes nothing until it has one` }, 503);
       const repos = env.REPO as unknown as DurableObjectNamespace<Repo>;
@@ -1544,6 +1545,11 @@ const worker = {
       // The rule of the ref a push or a withdrawal is to, asked once: a write to a ref under the
       // rule `comm` is a comment's, which a commenter's key may make.
       const rule = request.method === "POST" && (what === "push" || what === "withdraw") ? await repo.rule(arg) : null;
+      // A push that is meant for a ref under a rule says so, and is refused before its body is
+      // read where the ref is not: one made by the server for `gh` lands as an issue's or not at
+      // all. Taken away while it is on its way, the rule is asked again where it lands.
+      const ruleSaid = what === "push" ? url.searchParams.get("rule") : null;
+      if (ruleSaid !== null && ruleSaid !== (rule ?? "none")) return json({ error: `\`${arg}\` is not under the rule \`${ruleSaid.slice(0, 32)}\`` }, 412);
       const writes =
         (request.method === "POST" && (what === "push" || what === "adopt" || what === "scope" || what === "withdraw")) ||
         (request.method === "PUT" && what === "objects") ||

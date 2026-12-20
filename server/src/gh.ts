@@ -191,7 +191,7 @@ class Ask {
           if (f.kind === "edit" && f.headers.of === "open.md") {
             if (f.headers.body !== "kept") body = f.body;
             edited = f;
-          } else if (f.kind === "edit") bodies.set(f.headers.of!.replace(/\.md$/, ""), f);
+          } else if (f.kind === "edit" && f.headers.body !== "kept") bodies.set(f.headers.of!.replace(/\.md$/, ""), f);
           else if (f.kind === "hide") hidden.set(f.headers.of!.replace(/\.md$/, ""), f);
         }
         return { item, open, body, edited, comments: files.filter((f) => f.kind === "comment"), reviews: files.filter((f) => f.kind === "review"), bodies, hidden };
@@ -219,14 +219,18 @@ class Ask {
         at += 4 + p.length;
       }
       const pushed = await this.host.self(
-        new Request(`https://nv.internal/${encodeURIComponent(r.owner)}/${encodeURIComponent(r.name)}/push/${GH_REF}?after=${head?.seq ?? 0}`, {
+        new Request(`https://nv.internal/${encodeURIComponent(r.owner)}/${encodeURIComponent(r.name)}/push/${GH_REF}?after=${head?.seq ?? 0}&rule=comm`, {
           method: "POST",
           headers: { authorization: `Bearer ${this.who.key}`, "content-type": "application/octet-stream" },
           body,
         }),
       );
       const said = (await pushed.json().catch(() => ({}))) as { error?: string; numbers?: Record<string, number> };
-      if (pushed.status === 200) return said.numbers ?? {};
+      if (pushed.status === 200) {
+        // What was read of an issue before it was written to is not what it is now.
+        this.fulls.clear();
+        return said.numbers ?? {};
+      }
       if (pushed.status === 409 && tries < 4) continue;
       throw new GraphQLError(said.error ?? `the push was refused (${pushed.status})`, pushed.status === 403 ? "FORBIDDEN" : "UNPROCESSABLE");
     }
@@ -513,6 +517,7 @@ function itemObject(a: Ask, r: RepoAt, it: CommItem): Record<string, unknown> {
     mergeStateStatus: "UNKNOWN",
     autoMergeRequest: null,
     isInMergeQueue: false,
+    isMergeQueueEnabled: false,
     // The server does not diff a pull request's head against its base: what it would have to say
     // of lines and files is said as not known (`docs/comm.md`).
     additions: null,
@@ -591,6 +596,8 @@ async function list(a: Ask, r: RepoAt, kind: "issue" | "pull" | null, args: Reco
     kind,
     states,
     desc,
+    // A cursor is a place in the order asked for, whichever end the page is taken from.
+    after: newestFirst,
     from: cursor(args.after),
     first: first ?? last ?? 0,
     label: q.label ?? word(names[0], "a label"),
@@ -602,7 +609,7 @@ async function list(a: Ask, r: RepoAt, kind: "issue" | "pull" | null, args: Reco
   if (found === null) throw notKept(r);
   const items = last !== null ? found.items.reverse() : found.items;
   const nodes = items.map((it) => itemObject(a, r, it));
-  const end = found.items.length > 0 ? String(found.items[found.items.length - 1]!.number) : null;
+  const end = items.length > 0 ? String(items[items.length - 1]!.number) : null;
   return {
     nodes,
     edges: nodes.map((node) => ({ node, cursor: String(node.number) })),
@@ -742,6 +749,10 @@ async function open(a: Ask, i: Record<string, unknown>, kind: "issue" | "pull") 
     headers.push(["head", head], ["base", line("`baseRefName`", i.baseRefName, 256)]);
     if (i.draft === true) throw new GraphQLError("a pull request here is not a draft", "UNPROCESSABLE");
   }
+  // Not on a ref that keeps no issues: there the push would land as any file, number nothing,
+  // and leave the ref with a commit, so that the rule could no longer be set on it. The push
+  // itself is held to the rule too, as it may be taken away on the way (`land`).
+  if ((await r.stub.rule(GH_REF)) !== "comm") throw notKept(r);
   const dir = `${kind === "issue" ? "issues" : "pulls"}/${ulid()}`;
   const it = { dir, labels: [], assignees: [] } as unknown as CommItem;
   const files: [string, Uint8Array][] = [[`${dir}/open.md`, fileOf(headers, text("A body", i.body))], ...sets(it, await labelNames(r, i.labelIds), userNames(i.assigneeIds))];
@@ -763,7 +774,8 @@ async function edit(a: Ask, id: unknown, i: Record<string, unknown>, kinds: stri
     files.push(event(it, "edit", headers, bodied ? text("A body", i.body) : ""));
   }
   files.push(...sets(it, i.labelIds === undefined || i.labelIds === null ? null : await labelNames(r, i.labelIds), i.assigneeIds === undefined || i.assigneeIds === null ? null : userNames(i.assigneeIds)));
-  if (i.state === "CLOSED" && it.state === "open") files.push(event(it, "close"));
+  if (i.state === "CLOSED" && it.state === "open") files.push(event(it, "close", reasonOf(i.stateReason)));
+  else if (i.stateReason !== undefined && i.stateReason !== null) throw new GraphQLError(`a reason is said as #${it.number} is closed, and it is ${it.state === "open" ? "not being closed" : "closed already"}`, "UNPROCESSABLE");
   else if (i.state === "OPEN" && it.state === "closed") files.push(event(it, "reopen"));
   else if (i.state !== undefined && i.state !== null && !["OPEN", "CLOSED"].includes(i.state as string)) throw new GraphQLError("`state` is OPEN or CLOSED", "UNPROCESSABLE");
   if (i.baseRefName !== undefined && i.baseRefName !== null && i.baseRefName !== it.base) throw new GraphQLError("a pull request's base is the one it was opened with here", "UNPROCESSABLE");
@@ -771,14 +783,17 @@ async function edit(a: Ask, id: unknown, i: Record<string, unknown>, kinds: stri
   return fresh(a, r, it.number);
 }
 
+/// The header of a close for the reason given, if one is.
+function reasonOf(reason: unknown): [string, string][] {
+  if (reason === undefined || reason === null) return [];
+  if (!["COMPLETED", "NOT_PLANNED", "DUPLICATE"].includes(reason as string)) throw new GraphQLError("`stateReason` is COMPLETED, NOT_PLANNED or DUPLICATE", "UNPROCESSABLE");
+  return [["reason", (reason as string).toLowerCase().replaceAll("_", "-")]];
+}
+
 async function closeOrReopen(a: Ask, id: unknown, kinds: string[], close: boolean, reason?: unknown) {
   const { r, it } = await subject(a, id, kinds);
   if (it.state === "merged") throw new GraphQLError(`#${it.number} is merged`, "UNPROCESSABLE");
-  const headers: [string, string][] = [];
-  if (close && reason !== undefined && reason !== null) {
-    if (!["COMPLETED", "NOT_PLANNED", "DUPLICATE"].includes(reason as string)) throw new GraphQLError("`stateReason` is COMPLETED, NOT_PLANNED or DUPLICATE", "UNPROCESSABLE");
-    headers.push(["reason", (reason as string).toLowerCase().replaceAll("_", "-")]);
-  }
+  const headers = close ? reasonOf(reason) : [];
   if ((close && it.state === "open") || (!close && it.state === "closed")) await a.land(r, [event(it, close ? "close" : "reopen", headers)], `${close ? "close" : "reopen"} #${it.number}`);
   return fresh(a, r, it.number);
 }
@@ -1099,7 +1114,7 @@ export const SCHEMA: Schema = {
       fields: {
         ...shared,
         ...fields(["headRefName", "baseRefName", "headRefOid", "baseRefOid", "mergedAt", "mergeable", "mergeStateStatus", "reviewDecision"]),
-        ...fields(["isCrossRepository", "isDraft", "maintainerCanModify", "merged", "isInMergeQueue"], "Boolean"),
+        ...fields(["isCrossRepository", "isDraft", "maintainerCanModify", "merged", "isInMergeQueue", "isMergeQueueEnabled"], "Boolean"),
         ...fields(["additions", "deletions", "changedFiles"], "Int"),
         headRef: S("Ref"),
         baseRef: S("Ref"),
@@ -1330,6 +1345,10 @@ async function rest(a: Ask, request: Request, path: string, url: URL, host: Host
       if ((url.searchParams.get("sort") ?? "created") !== "created" || !["asc", "desc"].includes(direction)) return message(422, "issues are listed in the order they were opened here: `sort=created`");
       const kind = area === "pulls" ? "pull" : null;
       const states = state === "all" ? ["open", "closed", "merged"] : state === "open" ? ["open"] : ["closed", "merged"];
+      // A head is `owner:branch`, as GitHub takes it; every head here is a ref of this repository.
+      const headSaid = area === "pulls" ? url.searchParams.get("head") : null;
+      const [headOwner, headRef] = headSaid === null ? [null, null] : headSaid.includes(":") ? [headSaid.slice(0, headSaid.indexOf(":")), headSaid.slice(headSaid.indexOf(":") + 1)] : [r.owner, headSaid];
+      if (headOwner !== null && headOwner !== r.owner) return gh(200, []);
       const found = await r.stub.commList(GH_REF, {
         kind,
         states,
@@ -1340,6 +1359,8 @@ async function rest(a: Ask, request: Request, path: string, url: URL, host: Host
         label: labels[0] ?? null,
         by: url.searchParams.get("creator"),
         assignee: url.searchParams.get("assignee"),
+        head: headRef,
+        base: area === "pulls" ? url.searchParams.get("base") : null,
       });
       if (found === null) throw notKept(r);
       const out = await Promise.all(found.items.map((it) => (area === "pulls" ? pullJson(a, r, it) : issueJson(a, r, it))));
@@ -1368,9 +1389,15 @@ async function rest(a: Ask, request: Request, path: string, url: URL, host: Host
     }
     if (method === "PATCH" && area === "issues") {
       const i = await restBody(request, host);
+      // What is not taken here is refused, rather than answered as if it had been.
+      const other = Object.keys(i).filter((k) => !["title", "body", "state", "state_reason", "labels", "assignees"].includes(k));
+      if (other.length > 0) return message(422, `an issue is changed here in its title, body, state, state_reason, labels and assignees, not ${other.map((k) => `\`${k.slice(0, 32)}\``).join(", ")}`);
       const state = i.state === undefined ? undefined : i.state === "open" ? "OPEN" : i.state === "closed" ? "CLOSED" : "?";
       const labelIds = Array.isArray(i.labels) ? i.labels.map((n: unknown) => nodeId("LA", [r.owner, r.name, line("a label", n)])) : undefined;
-      await edit(a, nodeId(it.kind === "issue" ? "I" : "PR", [r.owner, r.name, it.number]), { title: i.title, body: i.body, state, labelIds }, ["I", "PR"]);
+      const assigneeIds = i.assignees === undefined ? undefined : Array.isArray(i.assignees) ? i.assignees.map((n: unknown) => nodeId("U", [line("an assignee", n)])) : "?";
+      if (assigneeIds === "?") return message(422, "`assignees` is a list of logins");
+      const stateReason = i.state_reason === undefined || i.state_reason === null ? undefined : String(i.state_reason).toUpperCase();
+      await edit(a, nodeId(it.kind === "issue" ? "I" : "PR", [r.owner, r.name, it.number]), { title: i.title, body: i.body, state, labelIds, assigneeIds, stateReason }, ["I", "PR"]);
       return gh(200, await issueJson(a, r, await new Ask(host, a.who, a.origin).item(r, it.number)));
     }
     if (method !== "GET") return message(405, "an issue is read with GET and changed with PATCH");

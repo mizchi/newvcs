@@ -227,8 +227,10 @@ gh api repos/o/r/issues/1/comments
 ```
 
 It reads and writes through `https://<server>/api/v3/` (REST) and
-`https://<server>/api/graphql`, so the owner `api` names no repository
-on the server. The key goes as `Authorization: token <key>`, as `gh`
+`https://<server>/api/graphql`. Only `/api/graphql`, `/api/v3/` and what
+`gh` reads under it (`meta`, `user`, `repos`) are its, none of which is an
+operation of a repository: a repository whose owner is `api` is reached
+as it was. The key goes as `Authorization: token <key>`, as `gh`
 sends it; a request with none is 401, and so is one with a key that opens
 no repository. Issues and pull requests are those of the ref `comm`
 under the rule `comm`: a repository whose `comm` is not under it answers
@@ -239,9 +241,13 @@ builds its queries from lists of fields, so the server does not match
 strings: it parses the query, holds every field, argument, fragment and
 variable to a schema of the part it answers (`server/src/gh.ts`), and
 refuses the whole query, as GitHub does and in its words (`Field 'x'
-doesn't exist on type 'T'`), before anything is read. A query of more
-than 1 MiB, 100,000 tokens, 24 levels or 100,000 values answered is
-refused, and so is a directive or a subscription. A field it has but
+doesn't exist on type 'T'`), before anything is read. Every operation of
+a document is checked, not only the one that runs, and two fields asked
+under one name must be the same field with the same arguments. A query
+of more than 1 MiB, 100,000 tokens, 24 levels, 50,000 fields once its
+fragments are spread (counted as it is checked: fragments that spread
+one another twice over are a billion fields from a few lines) or 100,000
+values answered is refused, and so is a directive or a subscription. A field it has but
 does not answer (a pull request's files) is an error at that field, in
 words, with the rest answered. `/api/v3/meta` says the server is GitHub
 Enterprise Server 3.17.0, which is what `gh` decides from that projects
@@ -255,13 +261,23 @@ own push path with the key that asked, so the label kept for the file is
 that key's, the checks are the ones every push meets, and a push that
 lost a race to another is made again on the new tip, four times at most.
 An issue opened with labels and assignees is one commit. A key that may
-not comment is refused (403) before anything is written.
+not comment is refused (403) before anything is written. Nothing is
+opened on a repository whose `comm` is not under the rule (where the
+push would land as any file, number nothing, and leave `comm` a commit
+that the rule could no longer be set on); the server's push says it is
+meant for the rule (`rule=comm`), and is refused (412) before its body
+is read where the ref is not under it, should the rule be taken away
+on the way.
 
 **Edits from `gh`.** `gh issue edit --title` alone writes an `edit` of
 `open.md` with the header `body: kept`, which changes the title and
 leaves the body; an `edit` without it replaces the body, and with
-`title` changes the title too. `gh issue close --reason` writes the
-reason (`completed`, `not-planned`, `duplicate`) on the `close`. `gh`
+`title` changes the title too; an edit of a comment with `body: kept`
+leaves it as it was. `gh issue close --reason` writes the reason
+(`completed`, `not-planned`, `duplicate`) on the `close`, as does a REST
+`PATCH` with `state_reason`. A REST `PATCH` of an issue takes its title,
+body, state, `state_reason`, labels and assignees, and refuses (422)
+anything else rather than answer as if it had been done. `gh`
 shows a body with its last edit applied, and a comment named by a `hide`
 as hidden (`isMinimized`), where `nv issue show` shows the files.
 
@@ -278,11 +294,14 @@ check.
 server keeps the names as `label` files land. A label is not made by
 `gh label create` (not answered); it is made known by putting it on an issue
 once (`nv issue label`), after which `gh issue edit --add-label` and
-`--label` filters find it. Every label is the colour `ededed`.
+`--label` filters find it. Every label is the colour `ededed`. A store
+made before the table of names fills it in once, from the labels its
+issues have then, and its items' times from when their files landed.
 
 **Listing.** `gh issue list` and `gh pr list` read the fold table, by
 state, by number from either end, and by one label, author, assignee,
-head or base, with `totalCount`. The state filter is the table's own;
+head or base, with `totalCount` (REST's `head` is `owner:branch`; an
+owner other than the repository's has none). The state filter is the table's own;
 a filter by label, author or assignee, and a count under one, looks at
 every issue of the state asked for (`json_each` on the fold), which is
 the cost of a listing and not of a push. The order is by number, which
@@ -297,7 +316,8 @@ head against its base, so `gh pr diff` is 406, `files` and the list of a
 pull request's commits are errors in words, and `additions`,
 `deletions` and `changedFiles` are null, which `gh` shows as 0. How many
 commits `head` has that `base` has not is counted by walking `head`'s
-history until a commit `base` has, 10,000 at most. A review names the
+line, through the refs it was started on, until a commit of `base`'s
+line, 10,000 at most. A review names the
 commit given, or the tip of `head` when it asks.
 
 **Refused in words**, the query and the repository as they were:

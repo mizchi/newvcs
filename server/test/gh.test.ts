@@ -9,12 +9,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { after, before, test } from "node:test";
-import { blobIdOf, encode, type Commit } from "../src/commit.ts";
+import { blobIdOf, encode, idOf, type Commit } from "../src/commit.ts";
 import { bucket, registerWorkerd, storage, stub } from "./durable.ts";
 
 registerWorkerd();
 const { Repo } = await import("../src/repo.ts");
 const worker = (await import("../src/index.ts")).default;
+const { nodeId } = await import("../src/gh.ts");
 
 const ADMIN = "a-key-of-the-tests-own-not-a-secret";
 const has = (cmd: string, args: string[]) => {
@@ -163,9 +164,14 @@ test("gh opens, lists, shows, comments on, closes and reopens an issue", { skip 
 
 /// A label put on an issue as `nv issue label` puts one: a file pushed to `comm`.
 async function labelled(number: string, name: string) {
+  await landed(number, `kind: label\nname: ${name}\n\n`);
+}
+
+/// A file of an issue's, pushed as a client would push it.
+async function landed(number: string, content: string) {
   const item = (await (await ask(`/o/r/comm/comm?number=${number}`)).json()) as { dir: string };
   const head = (await (await ask("/o/r/refs/comm")).json()) as { tip: string; seq: number };
-  const bytes = text(`kind: label\nname: ${name}\n\n`);
+  const bytes = text(content);
   const c = encode({
     parents: [new Uint8Array(head.tip.match(/../g)!.map((b) => parseInt(b, 16)))],
     rest: text("author t <t@example.com> 1 +0000\ncommitter t <t@example.com> 1 +0000\n\nm\n"),
@@ -224,8 +230,10 @@ test("gh is refused what the key may not do, and what this server does not answe
   assert.match(nobody.err, /401|Bad credentials|opens nothing/);
   const other = await gh(keys.carol!, "issue", "list", "-R", "o/elsewhere");
   assert.notEqual(other.code, 0);
-  const merge = await gh(keys.alice!, "pr", "merge", "1", "-R", "o/r", "--merge");
+  const pull = JSON.parse(await ok(keys.carol!, "pr", "list", "-R", "o/r", "--state", "all", "--json", "number"))[0].number;
+  const merge = await gh(keys.alice!, "pr", "merge", String(pull), "-R", "o/r", "--merge");
   assert.notEqual(merge.code, 0);
+  assert.match(merge.err, /merging a pull request is not built yet/);
   const lock = await gh(keys.alice!, "issue", "lock", "1", "-R", "o/r");
   assert.notEqual(lock.code, 0);
   assert.match(lock.err, /an issue here is not locked/);
@@ -276,4 +284,116 @@ test("every field gh lists or shows is answered, but the commits and files of a 
     assert.notEqual(refused.code, 0, field);
     assert.match(refused.err, /not answered here/, field);
   }
+});
+
+const graphql = async (key: string, query: string) => JSON.parse(await ok(key, "api", "graphql", "-f", `query=${query}`));
+
+test("what the review of the gh change found, through gh api", { skip }, async () => {
+  const n = (await ok(keys.bob!, "issue", "create", "-R", "o/r", "-t", "reviewed", "-b", "the body")).trim().split("/").pop()!;
+  const id = JSON.parse(await ok(keys.carol!, "issue", "view", n, "-R", "o/r", "--json", "id")).id;
+
+  // An edit of a comment that keeps its body keeps it.
+  await ok(keys.bob!, "issue", "comment", n, "-R", "o/r", "-b", "said once");
+  const comment = ((await (await ask(`/o/r/comm/comm?number=${n}`)).json()) as { files: { path: string; kind: string }[] }).files.find((f) => f.kind === "comment")!;
+  await landed(n, `kind: edit\nof: ${comment.path.split("/").pop()}\nbody: kept\n\n`);
+  const comments = await graphql(keys.carol!, `{ repository(owner: "o", name: "r") { issue(number: ${n}) { comments(first: 10) { nodes { body } } } } }`);
+  assert.deepEqual(comments.data.repository.issue.comments.nodes, [{ body: "said once" }]);
+
+  // Two writes in one document: the second answers what the second wrote.
+  const twice = await graphql(keys.bob!, `mutation { a: updateIssue(input: {id: "${id}", body: "first"}) { issue { body } } b: updateIssue(input: {id: "${id}", body: "second"}) { issue { body } } }`);
+  assert.deepEqual(twice.data, { a: { issue: { body: "first" } }, b: { issue: { body: "second" } } });
+
+  // The last of what comes after a cursor, in the order asked for.
+  const all = (await graphql(keys.carol!, `{ repository(owner: "o", name: "r") { issues(first: 100, states: [OPEN, CLOSED]) { nodes { number } } } }`)).data.repository.issues.nodes.map((i: { number: number }) => i.number);
+  assert.ok(all.length >= 4);
+  const tail = await graphql(keys.carol!, `{ repository(owner: "o", name: "r") { issues(last: 2, after: "${all[0]}", states: [OPEN, CLOSED]) { nodes { number } } } }`);
+  assert.deepEqual(tail.data.repository.issues.nodes.map((i: { number: number }) => i.number), all.slice(-2));
+
+  // A pull request's REST listing by head and by base.
+  await ok(keys.alice!, "pr", "create", "-R", "o/r", "--head", "main", "--base", "feature", "-t", "the other way", "-b", "");
+  const heads = JSON.parse(await ok(keys.carol!, "api", "repos/o/r/pulls?state=all&head=o:feature"));
+  assert.ok(heads.length > 0 && heads.every((p: { head: { ref: string } }) => p.head.ref === "feature"));
+  const bases = JSON.parse(await ok(keys.carol!, "api", "repos/o/r/pulls?state=all&base=feature"));
+  assert.deepEqual(bases.map((p: { title: string }) => p.title), ["the other way"]);
+  assert.deepEqual(JSON.parse(await ok(keys.carol!, "api", "repos/o/r/pulls?state=all&head=someone:feature")), []);
+
+  // A REST change of an issue's state takes its reason, and of its assignees, takes them.
+  await ok(keys.bob!, "api", "-X", "PATCH", `repos/o/r/issues/${n}`, "-f", "state=closed", "-f", "state_reason=not_planned", "-f", "assignees[]=bob");
+  const after = JSON.parse(await ok(keys.carol!, "api", `repos/o/r/issues/${n}`));
+  assert.equal(after.state_reason, "not_planned");
+  assert.deepEqual(after.assignees.map((u: { login: string }) => u.login), ["bob"]);
+});
+
+test("an issue is not opened on a repository whose comm keeps none, and nothing is written there", { skip }, async () => {
+  const a = text("a\n");
+  assert.equal((await ask("/o/plain/push/main?after=0", { method: "POST", body: frame(commit(null, [["a", a]]), a) })).status, 200);
+  const made = await ask(`/o/plain/keys/dave?may=write`, { method: "POST" });
+  const dave = ((await made.json()) as { key: string }).key;
+  const opened = await graphql(dave, `mutation { createIssue(input: {repositoryId: "${nodeId("R", ["o", "plain"])}", title: "t", body: "b"}) { issue { number } } }`).catch((e) => ({ errors: [{ message: String(e) }] }));
+  assert.match(JSON.stringify(opened.errors), /keeps no issues/);
+  const posted = await gh(dave, "api", "-X", "POST", "repos/o/plain/issues", "-f", "title=t");
+  assert.notEqual(posted.code, 0);
+  // The server's own push for `gh` is held to the rule where it lands, should the rule go on the way.
+  const open = text("kind: open\ntitle: t\n\n");
+  const c = encode({ parents: [], rest: text("author t <t@example.com> 1 +0000\ncommitter t <t@example.com> 1 +0000\n\nm\n"), changes: [{ path: text("issues/01JFQ3V8Y6T0G3K2M9B7C5D4E1/open.md"), entry: { mode: 0o100644, id: blobIdOf(open) } }] });
+  const held = await ask("/o/plain/push/comm?after=0&rule=comm", { method: "POST", body: frame(c, open), key: dave });
+  assert.equal(held.status, 412, await held.clone().text());
+  assert.match(await held.text(), /not under the rule `comm`/);
+  assert.equal((await ask("/o/plain/refs/comm")).status, 404, "no ref `comm` was made");
+});
+
+test("a pull request's commits are counted through the refs its head was started on", async () => {
+  const blob = (s: string) => text(`${s}\n`);
+  const one = (parent: Uint8Array | null, name: string) => {
+    const c = commit(parent, [[name, blob(name)]]);
+    return { c, id: idOf(c), body: frame(c, blob(name)) };
+  };
+  const A = one(null, "a");
+  assert.equal((await ask("/o/forks/push/main?after=0", { method: "POST", body: A.body })).status, 200);
+  const B = one(A.id, "b");
+  const started = await ask("/o/forks/push/first?after=0", { method: "POST", body: B.body });
+  assert.equal(started.status, 200, await started.text());
+  const C = one(B.id, "c");
+  assert.equal((await ask("/o/forks/push/first?after=1", { method: "POST", body: C.body })).status, 200);
+  const D = one(C.id, "d");
+  assert.equal((await ask("/o/forks/push/second?after=0", { method: "POST", body: D.body })).status, 200);
+  const repo = env.REPO.get("o/forks") as { ahead(h: string, b: string, max: number): Promise<number | null> };
+  assert.equal(await repo.ahead("second", "main", 100), 3);
+  assert.equal(await repo.ahead("first", "main", 100), 2);
+  assert.equal(await repo.ahead("main", "second", 100), 0);
+});
+
+test("a repository whose owner is `api` is still reached where it was", async () => {
+  const a = text("a\n");
+  assert.equal((await ask("/api/r/push/main?after=0", { method: "POST", body: frame(commit(null, [["a", a]]), a) })).status, 200);
+  const ref = await ask("/api/r/refs/main");
+  assert.equal(ref.status, 200, await ref.clone().text());
+  assert.equal(((await ref.json()) as { seq: number }).seq, 1);
+});
+
+test("a store from before the gh change has its labels and times filled in when it is opened", async () => {
+  const kept = storage();
+  objects.set("o/old", stub(new Repo({ storage: kept } as never, {} as never)));
+  assert.equal((await ask("/o/old/rule/comm?rule=comm", { method: "POST" })).status, 200);
+  const open = text("kind: open\ntitle: old\n\nfrom before\n");
+  const label = text("kind: label\nname: ancient\n\n");
+  const c = encode({
+    parents: [],
+    rest: text("author t <t@example.com> 1 +0000\ncommitter t <t@example.com> 1 +0000\n\nm\n"),
+    changes: [
+      { path: text("issues/01JFQ3V8Y6T0G3K2M9B7C5D4E1/open.md"), entry: { mode: 0o100644, id: blobIdOf(open) } },
+      { path: text("issues/01JFQ3V8Y6T0G3K2M9B7C5D4E1/01JFQ3V8Y6T0G3K2M9B7C5D4E2.md"), entry: { mode: 0o100644, id: blobIdOf(label) } },
+    ],
+  });
+  const pushed = await ask("/o/old/push/comm?after=0", { method: "POST", body: frame(c, open, label) });
+  assert.equal(pushed.status, 200, await pushed.text());
+  // As an older build left it: no table of labels, and items without their times.
+  kept.sql.exec("DROP TABLE comm_labels");
+  kept.sql.exec("UPDATE comm_items SET item = json_remove(item, '$.at', '$.changed', '$.closedAt', '$.reason')");
+  objects.set("o/old", stub(new Repo({ storage: kept } as never, {} as never)));
+  const repo = env.REPO.get("o/old") as { commLabels(ref: string): Promise<string[]>; commItem(ref: string, n: number): Promise<{ at?: number; changed?: number }> };
+  assert.deepEqual(await repo.commLabels("comm"), ["ancient"]);
+  const item = await repo.commItem("comm", 1);
+  assert.equal(typeof item.at, "number");
+  assert.equal(typeof item.changed, "number");
 });

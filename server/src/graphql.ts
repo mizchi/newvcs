@@ -47,6 +47,10 @@ type Document = { operations: Operation[]; fragments: Map<string, Fragment> };
 export const DEPTH_MAX = 24;
 export const RESOLVED_MAX = 100_000;
 const TOKENS_MAX = 100_000;
+/// How many fields a document comes to with its fragments spread, counted as it is checked: a
+/// fragment spread twice in one that is spread twice is four times its fields, and thirty such
+/// are a billion from a few lines.
+export const EXPANDED_MAX = 50_000;
 
 const PUNCT = new Set(["!", "$", "(", ")", ":", "=", "@", "[", "]", "{", "|", "}", "&"]);
 
@@ -104,7 +108,9 @@ function tokens(source: string): Token[] {
     }
     if (c === '"') {
       if (source.startsWith('"""', i)) {
-        const end = source.indexOf('"""', i + 3);
+        // The first `"""` that is not escaped ends it: `\"""` is three quotes of the string.
+        let end = source.indexOf('"""', i + 3);
+        while (end > 0 && source[end - 1] === "\\") end = source.indexOf('"""', end + 3);
         if (end < 0) fail("a block string that does not end");
         out.push({ kind: "string", text: '"""', value: blockString(source.slice(i + 3, end).replaceAll('\\"""', '"""')), at });
         i = end + 3;
@@ -320,7 +326,16 @@ function unwrap(type: string): { list: boolean; inner: string } {
   return { list: false, inner: t };
 }
 
-/// Check a document against the schema, and pick the operation to run.
+/// A value as text that is the same for the same value, however its object's keys are ordered.
+function canonical(v: Value): string {
+  if ("var" in v) return `$${v.var}`;
+  if ("list" in v) return `[${v.list.map(canonical).join(",")}]`;
+  if ("object" in v) return `{${Object.keys(v.object).sort().map((k) => `${k}:${canonical(v.object[k]!)}`).join(",")}}`;
+  return JSON.stringify(v.literal);
+}
+
+/// Check a document against the schema, every operation of it and not only the one to run, and
+/// pick the operation to run.
 function validate(schema: Schema, doc: Document, operationName: string | null): Operation {
   const errors: GraphQLError[] = [];
   const ops = doc.operations;
@@ -328,64 +343,111 @@ function validate(schema: Schema, doc: Document, operationName: string | null): 
   if (operationName) op = ops.find((o) => o.name === operationName);
   else if (ops.length === 1) op = ops[0];
   if (!op) throw new GraphQLError(operationName ? `No operation named "${operationName}"` : "An operation name is needed where a document has more than one operation");
-  if (ops.filter((o) => o.name !== null && o.name === op.name).length > 1) throw new GraphQLError(`The operation \`${op.name}\` is defined twice`);
-  const root = op.kind === "query" ? schema.query : schema.mutation;
-  if (!root) throw new GraphQLError("Mutations are not answered here");
-  const used = new Set<string>();
-  const usedVars = new Set<string>();
-  const inFlight = new Set<string>();
-  const varsOf = (v: Value) => {
-    if ("var" in v) usedVars.add(v.var);
-    else if ("list" in v) v.list.forEach(varsOf);
-    else if ("object" in v) Object.values(v.object).forEach(varsOf);
+  const names = new Set<string>();
+  for (const o of ops) {
+    if (o.name === null) continue;
+    if (names.has(o.name)) throw new GraphQLError(`The operation \`${o.name}\` is defined twice`);
+    names.add(o.name);
+  }
+  if (ops.length > 1 && ops.some((o) => o.name === null)) throw new GraphQLError("An operation without a name is the only one of its document");
+  let expanded = 0;
+  const count = () => {
+    if (++expanded > EXPANDED_MAX) throw new GraphQLError(`A document comes to at most ${EXPANDED_MAX.toLocaleString("en-US")} fields with its fragments spread`, "MAX_NODE_LIMIT_EXCEEDED");
   };
-  const walk = (typeName: string, sels: Selection[]) => {
-    const type = schema.types[typeName];
-    for (const s of sels) {
-      if (s.kind === "spread") {
-        const f = doc.fragments.get(s.name);
-        if (!f) {
-          errors.push(new GraphQLError(`Fragment ${s.name} was used, but not defined`));
+  const inFlight = new Set<string>();
+  const check = (o: Operation) => {
+    const root = o.kind === "query" ? schema.query : schema.mutation;
+    if (!root) throw new GraphQLError("Mutations are not answered here");
+    const usedVars = new Set<string>();
+    const varsOf = (v: Value) => {
+      if ("var" in v) usedVars.add(v.var);
+      else if ("list" in v) v.list.forEach(varsOf);
+      else if ("object" in v) Object.values(v.object).forEach(varsOf);
+    };
+    const walk = (typeName: string, sels: Selection[]) => {
+      const type = schema.types[typeName];
+      for (const s of sels) {
+        count();
+        if (s.kind === "spread") {
+          const f = doc.fragments.get(s.name);
+          if (!f) {
+            errors.push(new GraphQLError(`Fragment ${s.name} was used, but not defined`));
+            continue;
+          }
+          if (inFlight.has(s.name)) {
+            errors.push(new GraphQLError(`Fragment ${s.name} contains an infinite loop`));
+            continue;
+          }
+          inFlight.add(s.name);
+          if (schema.types[f.on]) walk(f.on, f.selections);
+          inFlight.delete(s.name);
           continue;
         }
-        used.add(s.name);
-        if (inFlight.has(s.name)) {
-          errors.push(new GraphQLError(`Fragment ${s.name} contains an infinite loop`));
+        if (s.kind === "inline") {
+          // A condition on a type this schema does not have is never met: there is nothing of it.
+          const on = s.on ?? typeName;
+          if (schema.types[on]) walk(on, s.selections);
           continue;
         }
-        inFlight.add(s.name);
-        if (schema.types[f.on]) walk(f.on, f.selections);
-        inFlight.delete(s.name);
-        continue;
+        Object.values(s.args).forEach(varsOf);
+        if (s.name === "__typename") {
+          if (s.selections || Object.keys(s.args).length > 0) errors.push(new GraphQLError("`__typename` takes no arguments and no selection"));
+          continue;
+        }
+        const def = type?.fields[s.name];
+        if (!def) {
+          errors.push(new GraphQLError(`Field '${s.name}' doesn't exist on type '${typeName}'`, "undefinedField"));
+          continue;
+        }
+        for (const arg of Object.keys(s.args)) {
+          if (!def.args?.includes(arg)) errors.push(new GraphQLError(`Field '${s.name}' doesn't accept argument '${arg}'`, "argumentNotAccepted"));
+        }
+        const inner = unwrap(def.type).inner;
+        const object = schema.types[inner] !== undefined;
+        if (object && !s.selections) errors.push(new GraphQLError(`Field must have selections (field '${s.name}' returns ${inner} but has no selections.)`, "selectionMismatch"));
+        else if (!object && s.selections) errors.push(new GraphQLError(`Selections can't be made on scalars (field '${s.name}' returns ${inner} but has selections [${s.selections.length}])`, "selectionMismatch"));
+        else if (object) walk(inner, s.selections!);
       }
-      if (s.kind === "inline") {
-        // A condition on a type this schema does not have is never met: there is nothing of it.
-        const on = s.on ?? typeName;
-        if (schema.types[on]) walk(on, s.selections);
-        continue;
+    };
+    walk(root, o.selections);
+    for (const name of usedVars) if (!o.vars.some((v) => v.name === name)) errors.push(new GraphQLError(`Variable $${name} is used by ${o.name ?? "anonymous query"} but not declared`));
+    if (errors.length === 0) merges(root, o.selections);
+  };
+  // Fields asked under one name in one place are answered as one: the same field with the same
+  // arguments, their selections taken together and held to the same, all the way down. Under
+  // conditions on two different types, two fields are never both there.
+  const merges = (typeName: string, sels: Selection[]) => {
+    const byKey = new Map<string, { field: Field; on: string; type: string }[]>();
+    const gather = (on: string, list: Selection[]) => {
+      for (const s of list) {
+        count();
+        if (s.kind === "field") {
+          const key = s.alias ?? s.name;
+          const def = s.name === "__typename" ? null : (schema.types[on]?.fields[s.name] ?? schema.types[typeName]?.fields[s.name]);
+          byKey.set(key, [...(byKey.get(key) ?? []), { field: s, on, type: def ? unwrap(def.type).inner : "String" }]);
+        } else if (s.kind === "inline") {
+          if (schema.types[s.on ?? on]) gather(s.on ?? on, s.selections);
+        } else {
+          const f = doc.fragments.get(s.name)!;
+          if (schema.types[f.on]) gather(f.on, f.selections);
+        }
       }
-      Object.values(s.args).forEach(varsOf);
-      if (s.name === "__typename") {
-        if (s.selections || Object.keys(s.args).length > 0) errors.push(new GraphQLError("`__typename` takes no arguments and no selection"));
-        continue;
+    };
+    gather(typeName, sels);
+    for (const [key, found] of byKey) {
+      const [first, ...rest] = found;
+      for (const other of rest) {
+        const apart = first!.on !== other.on && first!.on !== typeName && other.on !== typeName;
+        if (apart) continue;
+        const args = (f: Field) => canonical({ object: f.args });
+        if (other.field.name !== first!.field.name || args(other.field) !== args(first!.field)) {
+          throw new Aggregate([new GraphQLError(`Field '${key}' conflict because they are different fields or have different arguments. Use different aliases on the fields to fetch both if this was intentional.`, "fieldConflict")]);
+        }
       }
-      const def = type?.fields[s.name];
-      if (!def) {
-        errors.push(new GraphQLError(`Field '${s.name}' doesn't exist on type '${typeName}'`, "undefinedField"));
-        continue;
-      }
-      for (const arg of Object.keys(s.args)) {
-        if (!def.args?.includes(arg)) errors.push(new GraphQLError(`Field '${s.name}' doesn't accept argument '${arg}'`, "argumentNotAccepted"));
-      }
-      const inner = unwrap(def.type).inner;
-      const object = schema.types[inner] !== undefined;
-      if (object && !s.selections) errors.push(new GraphQLError(`Field must have selections (field '${s.name}' returns ${inner} but has no selections.)`, "selectionMismatch"));
-      else if (!object && s.selections) errors.push(new GraphQLError(`Selections can't be made on scalars (field '${s.name}' returns ${inner} but has selections [${s.selections.length}])`, "selectionMismatch"));
-      else if (object) walk(inner, s.selections!);
+      if (schema.types[first!.type]) merges(first!.type, found.flatMap((f) => f.field.selections ?? []));
     }
   };
-  walk(root, op.selections);
-  for (const name of usedVars) if (!op.vars.some((v) => v.name === name)) errors.push(new GraphQLError(`Variable $${name} is used by ${op.name ?? "anonymous query"} but not declared`));
+  for (const o of ops) check(o);
   if (errors.length > 0) throw new Aggregate(errors);
   return op;
 }
