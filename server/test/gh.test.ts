@@ -318,7 +318,7 @@ const ISSUE_FIELDS = "assignees,author,body,closed,closedAt,closedByPullRequests
 const PR_FIELDS =
   "additions,assignees,author,autoMergeRequest,baseRefName,baseRefOid,body,changedFiles,closed,closedAt,closingIssuesReferences,comments,createdAt,deletions,fullDatabaseId,headRefName,headRefOid,headRepository,headRepositoryOwner,id,isCrossRepository,isDraft,labels,latestReviews,maintainerCanModify,mergeCommit,mergeStateStatus,mergeable,mergedAt,mergedBy,milestone,number,potentialMergeCommit,projectCards,projectItems,reactionGroups,reviewDecision,reviewRequests,reviews,state,statusCheckRollup,title,updatedAt,url";
 
-test("every field gh lists or shows is answered, but the commits of a pull request, which are refused in words", { skip }, async () => {
+test("every field gh lists or shows is answered", { skip }, async () => {
   const issue = (await ok(keys.bob!, "issue", "create", "-R", "o/r", "-t", "fields", "-b", "all of them"))
     .trim()
     .split("/")
@@ -341,10 +341,8 @@ test("every field gh lists or shows is answered, but the commits of a pull reque
   // The head is the base's own commit: it changes nothing.
   const changed = JSON.parse(await ok(keys.carol!, "pr", "view", pull, "-R", "o/r", "--json", "files,additions,deletions,changedFiles"));
   assert.deepEqual([changed.files, changed.additions, changed.deletions, changed.changedFiles], [[], 0, 0, 0]);
-  // Which commits a pull request has is refused, not answered as none.
-  const refused = await gh(keys.carol!, "pr", "view", pull, "-R", "o/r", "--json", "commits");
-  assert.notEqual(refused.code, 0);
-  assert.match(refused.err, /not answered here/);
+  // Nor has it any commit the base has not.
+  assert.deepEqual(JSON.parse(await ok(keys.carol!, "pr", "view", pull, "-R", "o/r", "--json", "commits")).commits, []);
 });
 
 const graphql = async (key: string, query: string) => JSON.parse(await ok(key, "api", "graphql", "-f", `query=${query}`));
@@ -494,7 +492,12 @@ let parts = 0;
 const padded = (sha: string) => Uint8Array.from([...Buffer.from(sha, "hex"), ...new Uint8Array(12)]);
 
 /// One commit's changes, on the server and in a Git repository.
-async function both(repo: string, ref: string, after: number, parent: Uint8Array | null, gitDir: string, changes: Record<string, Put>): Promise<Uint8Array> {
+/// Who made a commit, when, and what it says: the same on both sides, so that Git's ids of the
+/// server's commits are the twin's.
+type Meta = { name: string; email: string; time: number; tz: string; message: string };
+const META: Meta = { name: "t", email: "t@example.com", time: 1, tz: "+0000", message: "m\n" };
+const restOf = (m: Meta) => text(`author ${m.name} <${m.email}> ${m.time} ${m.tz}\ncommitter ${m.name} <${m.email}> ${m.time} ${m.tz}\n\n${m.message}`);
+async function both(repo: string, ref: string, after: number, parent: Uint8Array | null, gitDir: string, changes: Record<string, Put>, meta: Meta = META): Promise<Uint8Array> {
   const commitChanges: Commit["changes"] = [];
   const contents: Uint8Array[] = [];
   for (const [path, put] of Object.entries(changes)) {
@@ -530,8 +533,10 @@ async function both(repo: string, ref: string, after: number, parent: Uint8Array
     }
   }
   execFileSync("git", ["-C", gitDir, "add", "-A"]);
-  execFileSync("git", ["-C", gitDir, "commit", "-q", "--allow-empty", "-m", "m"]);
-  const c = encode({ parents: parent ? [parent] : [], rest: text("author t <t@example.com> 1 +0000\ncommitter t <t@example.com> 1 +0000\n\nm\n"), changes: commitChanges });
+  const who = { GIT_AUTHOR_NAME: meta.name, GIT_AUTHOR_EMAIL: meta.email, GIT_AUTHOR_DATE: `@${meta.time} ${meta.tz}` };
+  const env = { ...process.env, ...who, GIT_COMMITTER_NAME: meta.name, GIT_COMMITTER_EMAIL: meta.email, GIT_COMMITTER_DATE: `@${meta.time} ${meta.tz}` };
+  execFileSync("git", ["-C", gitDir, "commit", "-q", "--allow-empty", "--allow-empty-message", "--cleanup=verbatim", "--no-verify", "-F", "-"], { input: meta.message, env });
+  const c = encode({ parents: parent ? [parent] : [], rest: restOf(meta), changes: commitChanges });
   const pushed = await ask(`/${repo}/push/${ref}?after=${after}`, { method: "POST", body: frame(c, ...contents) });
   assert.equal(pushed.status, 200, await pushed.clone().text());
   return idOf(c);
@@ -642,6 +647,101 @@ test("a pull request's diff is Git's diff of its head against where it left its 
   assert.equal(diff.out, expected);
 });
 
+test("a pull request's commits are Git's, and its patches are git format-patch's", { skip: skip || (!has("git", ["--version"]) ? "git is not installed" : false) }, async () => {
+  const gitDir = join(dir, "twin-commits");
+  mkdirSync(gitDir);
+  execFileSync("git", ["init", "-q", "-b", "main", gitDir]);
+  // Unsigned, as the server's commits are: a signature is part of what Git's id is of.
+  for (const [k, v] of [["user.name", "t"], ["user.email", "t@example.com"], ["core.autocrlf", "false"], ["commit.gpgsign", "false"]]) execFileSync("git", ["-C", gitDir, "config", k, v]);
+  assert.equal((await ask("/o/p/rule/comm?rule=comm", { method: "POST" })).status, 200);
+  const B0 = await both("o/p", "main", 0, null, gitDir, {
+    "edit.txt": file(lines(40)),
+    "run.sh": file("echo\n"),
+    typed: file("a file\n"),
+    "gone.txt": file("bye\n"),
+    "noeol.txt": file("a\nb"),
+    module: { gitlink: sub },
+    "vendor/lib": { dir: { "x.rs": file("fn x() {}\n") } },
+  });
+  execFileSync("git", ["-C", gitDir, "branch", "topic"]);
+  await both("o/p", "main", 1, B0, gitDir, { "edit.txt": file(lines(40, { 1: "first on main" })) });
+  execFileSync("git", ["-C", gitDir, "checkout", "-q", "topic"]);
+  const by = (name: string, email: string, time: number, tz: string, message: string): Meta => ({ name, email, time, tz, message });
+  const steps: [Record<string, Put>, Meta][] = [
+    // A name and a subject Git writes in RFC 2047's words, folded; a body that is not ASCII.
+    [{ "edit.txt": file(lines(40, { 3: "third" })) }, by("Jöhn Dœ", "j@example.org", 1_700_000_100, "-0130", "Ünïcode subject that is fairly long so that it will need folding past the column limit of seventy-eight\n\nbody line ü\n")],
+    // A subject of two lines, made one; spaces at the ends of lines; blank lines kept and dropped.
+    [{ "run.sh": file("echo\n", 0o100755) }, by("Dr. Who, Jr.", "who@example.org", 1_700_000_200, "+0900", "mode   \nsecond line of subject\n\n\n  body with trailing spaces   \n\n\nmore\n\n")],
+    // Nothing changed: a patch with no diff.
+    [{}, by("t", "t@example.com", 1_700_000_300, "+0000", "\n\nempty after blank lines\n")],
+    // A long name in quotes, folded; a long subject folded at its spaces.
+    [{ "noeol.txt": file("a\nc") }, by('An Extraordinarily "Long" Author Name With \\ Many Words (and specials) In It', "long@example.org", 1_700_000_400, "-0800", `${"w ".repeat(50).trim()}\n`)],
+    // Every kind of change at once, a long name in the stat, and a bar that has to be scaled.
+    [
+      {
+        typed: file("edit.txt", 0o120000),
+        "gone.txt": null,
+        "new file.txt": file("brand new\n"),
+        "ünï.txt": file("uni\n"),
+        module: { gitlink: "abcdef1234567890abcdef1234567890abcdef12" },
+        "vendor/lib": { dir: { "x.rs": file("fn x() { 1 }\n"), "y.rs": file("fn y() {}\n") } },
+        "a/very/long/path/name/that/goes/on/and/on/past/the/column/the/stat/gives/names.txt": file(lines(120)),
+      },
+      by("t", "t@example.com", 1_700_000_500, "+0000", "many kinds\n\nFrom here a line starts with From\n\x1b[1mbold\x1b[m\n"),
+    ],
+    // Words that look like RFC 2047's own are written in its words.
+    [{ "edit.txt": file(lines(40, { 3: "third", 5: "fifth" })) }, by("t", "t@example.com", 1_700_000_600, "+0000", "a =?x?q?y?= trick\tand a tab\n")],
+  ];
+  // Enough of them that their numbers have two digits.
+  for (let i = 0; i < 5; i++) steps.push([{ [`count${i}.txt`]: file(`${i}\n`) }, by("t", "t@example.com", 1_700_001_000 + i, "+0000", `count ${i}\n`)]);
+  const ids: Uint8Array[] = [];
+  for (const [changes, meta] of steps) ids.push(await both("o/p", "topic", ids.length, ids.at(-1) ?? B0, gitDir, changes, meta));
+  const made = await ask(`/o/p/keys/pat?may=write`, { method: "POST" });
+  const pat = ((await made.json()) as { key: string }).key;
+  const n = (await ok(pat, "pr", "create", "-R", "o/p", "--head", "topic", "--base", "main", "-t", "commits", "-b", "")).trim().split("/").pop()!;
+
+  const git = (...args: string[]) => execFileSync("git", ["-C", gitDir, "-c", "core.quotePath=true", "-c", "diff.renames=false", ...args], { encoding: "utf8" });
+  // The patches, as Git makes them of the same history, without Git's version under each.
+  assert.equal(await ok(pat, "pr", "diff", n, "-R", "o/p", "--patch", "--color", "never"), git("format-patch", "--stdout", "--no-signature", "main..topic"));
+  const patch = await gh(pat, "api", `repos/o/p/pulls/${n}`, "-H", "Accept: application/vnd.github.v3.patch");
+  assert.equal(patch.out, git("format-patch", "--stdout", "--no-signature", "main..topic"));
+
+  // The commits, oldest first: nv's ids, and what Git says of each.
+  const logged = git("log", "--reverse", "--format=%s%x01%b%x01%an%x01%ae%x01%at%x01%ct%x02", "main..topic")
+    .split("\x02")
+    .slice(0, -1)
+    .map((entry) => entry.replace(/^\n/, "").split("\x01"));
+  const at = (s: string) => new Date(Number(s) * 1000).toISOString().replace(/\.000Z$/, "Z");
+  const viewed = JSON.parse(await ok(pat, "pr", "view", n, "-R", "o/p", "--json", "commits")).commits;
+  assert.deepEqual(
+    viewed.map((c: { oid: string; messageHeadline: string; messageBody: string; authoredDate: string; committedDate: string; authors: { name: string; email: string }[] }) => [
+      c.oid,
+      c.messageHeadline,
+      c.messageBody,
+      c.authoredDate,
+      c.committedDate,
+      c.authors.map((a) => [a.name, a.email]),
+    ]),
+    // `gh` shows an escape as `^[`, so that what it prints moves no terminal.
+    logged.map(([s, b, an, ae, aT, cT], i) => [Buffer.from(ids[i]!).toString("hex"), s, b!.replace(/\n+$/, "").replaceAll("\x1b", "^["), at(aT!), at(cT!), [[an, ae]]]),
+  );
+  const counted = await graphql(pat, `{ repository(owner: "o", name: "p") { pullRequest(number: ${n}) { commits(last: 2) { totalCount nodes { commit { oid messageHeadline } } } } } }`);
+  assert.deepEqual(counted.data.repository.pullRequest.commits, {
+    totalCount: steps.length,
+    nodes: logged.slice(-2).map(([s], i) => ({ commit: { oid: Buffer.from(ids[steps.length - 2 + i]!).toString("hex"), messageHeadline: s } })),
+  });
+
+  // Over REST, a page at a time: each commit's message as it was written, and its parent.
+  const listed = [
+    ...JSON.parse(await ok(pat, "api", `repos/o/p/pulls/${n}/commits?per_page=6`)),
+    ...JSON.parse(await ok(pat, "api", `repos/o/p/pulls/${n}/commits?per_page=6&page=2`)),
+  ];
+  assert.deepEqual(
+    listed.map((c: { sha: string; parents: { sha: string }[]; commit: { message: string; author: { name: string; email: string; date: string } } }) => [c.sha, c.parents.map((p) => p.sha), c.commit.message, c.commit.author.name, c.commit.author.date]),
+    steps.map(([, meta], i) => [Buffer.from(ids[i]!).toString("hex"), [Buffer.from(i === 0 ? B0 : ids[i - 1]!).toString("hex")], meta.message.replaceAll("\x1b", "^["), meta.name, at(String(meta.time))]),
+  );
+});
+
 test("a diff not worked out is refused in words, and how much it changes is not said", { skip }, async () => {
   assert.equal((await ask("/o/u/rule/comm?rule=comm", { method: "POST" })).status, 200);
   const a = text("a\n");
@@ -674,10 +774,24 @@ test("a diff not worked out is refused in words, and how much it changes is not 
     const counted = await graphql(uma, `{ repository(owner: "o", name: "u") { pullRequest(number: ${n}) { additions deletions changedFiles } } }`);
     assert.deepEqual(counted.data.repository.pullRequest, { additions: null, deletions: null, changedFiles: null });
   }
-  // Its commits as patches are not answered, and say what is.
+  // Its commits as patches are not made where its diff is not, nor where Git's would hold a
+  // binary patch; its commits are listed all the same, those of a head with nothing in common
+  // with the base too, as Git's `main..lonely` lists them.
   const patch = await gh(uma, "pr", "diff", wide, "-R", "o/u", "--patch");
   assert.notEqual(patch.code, 0);
-  assert.match(patch.err, /as patches are not answered here: its diff is/);
+  assert.match(patch.err, /the pull request's commits change more than 3,000 files: their patches are not worked out here/);
+  const bin = Uint8Array.from([0, 1, 2]);
+  assert.equal((await ask("/o/u/push/binary?after=0", { method: "POST", body: frame(commit(idOf(A), [["b.bin", bin]]), bin) })).status, 200);
+  const binary = (await ok(uma, "pr", "create", "-R", "o/u", "--head", "binary", "--base", "main", "-t", "binary", "-b", "")).trim().split("/").pop()!;
+  const binaryPatch = await gh(uma, "pr", "diff", binary, "-R", "o/u", "--patch");
+  assert.notEqual(binaryPatch.code, 0);
+  assert.match(binaryPatch.err, /`b.bin` is binary: Git gives it as a binary patch, which is not made here/);
+  assert.equal((await ok(uma, "pr", "diff", binary, "-R", "o/u")).includes("Binary files /dev/null and b/b.bin differ"), true);
+  for (const [n, count] of [[wide, 1], [lonely, 1], [binary, 1]] as const) {
+    assert.equal(JSON.parse(await ok(uma, "pr", "view", n, "-R", "o/u", "--json", "commits")).commits.length, count);
+  }
+  const rootPatch = await ok(uma, "pr", "diff", lonely, "-R", "o/u", "--patch");
+  assert.match(rootPatch, /^From [0-9a-f]{40} Mon Sep 17 00:00:00 2001\n[^]*\ndiff --git a\/b b\/b\nnew file mode 100644\n/);
   // The files of an issue are not asked for under `pulls`.
   const issue = (await ok(uma, "issue", "create", "-R", "o/u", "-t", "an issue", "-b", "")).trim().split("/").pop()!;
   const notPull = await gh(uma, "api", `repos/o/u/pulls/${issue}/files`);

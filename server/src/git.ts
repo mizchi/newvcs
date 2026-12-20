@@ -729,6 +729,18 @@ export async function fetchPack(r: Reading, args: string[]): Promise<ReadableStr
   });
 }
 
+/// Git's ids of these commits of the line `tip` ends, worked out where they are not yet (each
+/// commit of the line before them too) and kept, as a fetch works them out.
+export async function commitShas(r: Reading, tip: Uint8Array, ids: Uint8Array[]): Promise<Map<string, string>> {
+  await new Deriving(r).commitsTo(tip);
+  const out = new Map<string, string>();
+  for (let from = 0; from < ids.length; from += IDS_PER_CALL) {
+    for (const k of await r.repo.gitKnown(ids.slice(from, from + IDS_PER_CALL))) if (k.kind === 3) out.set(k.id, hex(k.sha));
+  }
+  for (const id of ids) if (!out.has(hex(id))) throw new Error(`commit ${hex(id)} has no Git id after its line was worked out`);
+  return out;
+}
+
 async function namedOf(r: Reading, shas: string[]) {
   const out: { sha: string; id: Uint8Array; kind: number }[] = [];
   const all = [...new Set(shas)].map(unhexed);

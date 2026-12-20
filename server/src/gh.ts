@@ -7,10 +7,12 @@
 // checks) is answered as there being none of it; what cannot be answered truly is refused, in
 // words, before anything is written.
 import { execute, GraphQLError, type FieldDef, type Schema } from "./graphql.ts";
-import { blobIdOf, encode, hex, unhex } from "./commit.ts";
+import { blobIdOf, encode, hex, parentOf, restOf, unhex } from "./commit.ts";
 import { commFile, type CommItem } from "./comm.ts";
 import { enough, type May, type Placed, type Repo } from "./repo.ts";
-import { diffBytes, type Differ, type FileDiff, type PullDiff, pullDiff, Refused } from "./pulldiff.ts";
+import { diffBytes, type Differ, type FileDiff, type PullDiff, pullCommitDiffs, pullDiff, PULL_COMMITS_MAX, Refused } from "./pulldiff.ts";
+import { isoOf, headline, patches, said } from "./formatpatch.ts";
+import { commitShas } from "./git.ts";
 
 /// The ref `gh` reads and writes: the one `nv issue` and `nv pr` use.
 export const GH_REF = "comm";
@@ -22,7 +24,7 @@ const REST_MAX = 512 << 10;
 const VIEWER_REPOS = 16;
 /// The most commits of a pull request's head that are counted: past it, how many is not said.
 const AHEAD_MAX = 10_000;
-/// The most files of a pull request listed over REST, as GitHub lists them.
+/// The most files or commits of a pull request listed over REST in a page, as GitHub lists them.
 const FILES_PAGE_MAX = 100;
 /// What `gh` is told this server is, at `/api/v3/meta`: a version of GitHub Enterprise Server
 /// whose requests are the ones answered here (no projects of the first kind, the search syntax of
@@ -36,6 +38,8 @@ export type Host = {
   /// The object that knows every key's grants.
   index: DurableObjectStub<Repo>;
   read(placed: Placed[]): Promise<Map<string, Uint8Array>>;
+  /// A content kept by itself, as it is in the bucket.
+  direct(placed: Placed): Promise<ReadableStream<Uint8Array>>;
   /// Git's line diff, from the merger.
   differ: Differ;
   /// The Worker itself, for the push a write becomes.
@@ -46,6 +50,7 @@ export type Host = {
 };
 
 type Who = { admin: boolean; hash: string; key: string };
+type PullCommit = { id: string; parent: string | null; rest: Uint8Array };
 type RepoAt = { owner: string; name: string; full: string; stub: DurableObjectStub<Repo>; may: May | "admin"; label: string };
 type File = { name: string; kind: string; headers: Record<string, string>; body: string; by: string; at: number };
 type Full = { item: CommItem; open: File; body: string; edited: File | null; comments: File[]; reviews: File[]; bodies: Map<string, File>; hidden: Map<string, File> };
@@ -131,6 +136,7 @@ class Ask {
   private repos = new Map<string, Promise<RepoAt>>();
   private fulls = new Map<string, Promise<Full>>();
   private diffs = new Map<string, Promise<PullDiff | Refused>>();
+  private listed = new Map<string, Promise<PullCommit[] | Refused>>();
   readonly host: Host;
   readonly who: Who;
   readonly origin: string;
@@ -184,6 +190,40 @@ class Ask {
       this.diffs.set(key, found);
     }
     return found;
+  }
+
+  /// The commits of a pull request, oldest first, as Git's `base..head` has them; `Refused` past
+  /// as many as are worked out.
+  commits(r: RepoAt, it: CommItem): Promise<PullCommit[] | Refused> {
+    const key = `${r.full}#${it.number}`;
+    let found = this.listed.get(key);
+    if (!found) {
+      found = (async () => {
+        const said = await r.stub.pullCommits(it.head!, it.base!, PULL_COMMITS_MAX, null);
+        return "why" in said ? new Refused(said.why) : (said.commits as PullCommit[]);
+      })();
+      this.listed.set(key, found);
+    }
+    return found;
+  }
+
+  /// A pull request's commits as patches, as `git format-patch --stdout --no-signature
+  /// base..head` writes them; `Refused` where they are not made.
+  async patch(r: RepoAt, it: CommItem): Promise<Uint8Array | Refused> {
+    try {
+      const reader = { stub: r.stub, read: (placed: Placed[]) => this.host.read(placed) };
+      const commits = await pullCommitDiffs(reader, this.host.differ, it.head!, it.base!);
+      if (commits.length === 0) return new Uint8Array();
+      const reading = { repo: r.stub, read: (placed: Placed[]) => this.host.read(placed), direct: (placed: Placed) => this.host.direct(placed) };
+      const shas = await commitShas(reading, unhex(commits.at(-1)!.id), commits.map((c) => unhex(c.id)));
+      return patches(
+        this.host.differ,
+        commits.map((c) => ({ sha: shas.get(c.id)!, rest: c.rest, files: c.files })),
+      );
+    } catch (error) {
+      if (error instanceof Refused) return error;
+      throw error;
+    }
   }
 
   /// One whole, with what each of its files says: its contents read from the bucket and each held
@@ -564,13 +604,21 @@ function itemObject(a: Ask, r: RepoAt, it: CommItem): Record<string, unknown> {
         args,
       );
     },
-    // The commits of `head` that `base` does not have are counted, and the last is named; which
-    // they are is not answered (`docs/comm.md`).
+    // The commits of `head` that `base` does not have, oldest first, as Git's `base..head`. Past
+    // as many as are listed, only how many there are (none said past that) and the head's last.
     commits: async (args: Record<string, unknown>) => {
-      if (args.first != null || (args.last != null && args.last !== 1)) throw new GraphQLError("the commits of a pull request are not answered here, only how many there are and its head's last (`commits(last: 1)`)");
+      const listed = await a.commits(r, it);
+      const node = (c: PullCommit) => ({ __typename: "PullRequestCommit", id: nodeId("PRC", [r.owner, r.name, it.number, c.id]), commit: commitObject(c) });
+      if (!(listed instanceof Refused)) {
+        return conn(listed.map(node), args);
+      }
+      const lastOnly = args.last === 1 && args.first == null && args.after == null && args.before == null;
+      if (!lastOnly) throw new GraphQLError(listed.message);
       const totalCount = await r.stub.ahead(head, base, AHEAD_MAX);
-      const oid = args.last === 1 ? ((await r.stub.head(head))?.tip ?? null) : null;
-      return { nodes: oid ? [{ __typename: "PullRequestCommit", commit: { __typename: "Commit", oid, statusCheckRollup: null } }] : [], totalCount, pageInfo: pageInfo(false, null) };
+      const tip = (await r.stub.head(head))?.tip ?? null;
+      const bytes = tip ? await r.stub.commit(unhex(tip)) : null;
+      const nodes = tip && bytes ? [node({ id: tip, parent: parentOf(bytes) ? hex(parentOf(bytes)!) : null, rest: restOf(bytes) })] : [];
+      return { nodes, edges: nodes.map((n) => ({ node: n, cursor: null })), totalCount, pageInfo: pageInfo(false, null) };
     },
     reviews: async (args: Record<string, unknown>) => {
       const f = await full();
@@ -586,6 +634,43 @@ function itemObject(a: Ask, r: RepoAt, it: CommItem): Record<string, unknown> {
     },
     reviewRequests: empty,
     closingIssuesReferences: empty,
+  };
+}
+
+/// A commit, as GitHub's GraphQL has it: Git's `%s` and `%b` of its message, its author as the one
+/// who wrote it (no `Co-authored-by` read), and no account behind them.
+function commitObject(c: PullCommit) {
+  const commit = said(c.rest);
+  const { subject, body } = headline(commit.message);
+  const text = (b: Uint8Array) => new TextDecoder().decode(b);
+  return {
+    __typename: "Commit",
+    oid: c.id,
+    statusCheckRollup: null,
+    messageHeadline: subject,
+    messageBody: body.replace(/\n+$/, ""),
+    authoredDate: isoOf(commit.author),
+    committedDate: isoOf(commit.committer),
+    authors: (args: Record<string, unknown>) => conn(commit.author ? [{ __typename: "GitActor", name: text(commit.author.name), email: text(commit.author.mail), user: null }] : [], args),
+  };
+}
+
+/// A commit of a pull request over REST: its message as it was written, its author and committer
+/// as they were, and its parent; no tree, and no account behind them.
+function commitJson(a: Ask, r: RepoAt, c: PullCommit) {
+  const commit = said(c.rest);
+  const text = (b: Uint8Array) => new TextDecoder().decode(b);
+  const person = (i: typeof commit.author) => (i ? { name: text(i.name), email: text(i.mail), date: isoOf(i) } : null);
+  const api = `${a.origin}/api/v3/repos/${r.full}/commits`;
+  return {
+    sha: c.id,
+    node_id: nodeId("C", [r.owner, r.name, c.id]),
+    commit: { author: person(commit.author), committer: person(commit.committer), message: text(commit.message), url: `${api}/${c.id}`, comment_count: 0 },
+    url: `${api}/${c.id}`,
+    html_url: `${a.origin}/${r.full}/commit/${c.id}`,
+    author: null,
+    committer: null,
+    parents: c.parent ? [{ sha: c.parent, url: `${api}/${c.parent}`, html_url: `${a.origin}/${r.full}/commit/${c.parent}` }] : [],
   };
 }
 
@@ -1270,7 +1355,7 @@ export const SCHEMA: Schema = {
     PullRequestReviewEdge: edge("PullRequestReview"),
     PullRequestCommitConnection: connection("PullRequestCommit"),
     PullRequestCommitEdge: edge("PullRequestCommit"),
-    PullRequestCommit: { fields: { commit: S("Commit") } },
+    PullRequestCommit: { fields: { id: S("ID"), commit: S("Commit") } },
     PullRequestChangedFileConnection: connection("PullRequestChangedFile"),
     PullRequestChangedFileEdge: edge("PullRequestChangedFile"),
     PullRequestChangedFile: { fields: { ...fields(["path", "changeType"]), ...fields(["additions", "deletions"], "Int") } },
@@ -1413,19 +1498,18 @@ async function pullJson(a: Ask, r: RepoAt, it: CommItem, whole = false) {
 
 async function rest(a: Ask, request: Request, path: string, url: URL, host: Host): Promise<Response> {
   const method = request.method;
-  // A diff or a patch of a pull request is asked for by what is accepted. A diff is answered, of
-  // a pull request; its commits as patches are not, and no JSON is answered in place of either.
+  // A diff or a patch of a pull request is asked for by what is accepted, and answered of a pull
+  // request alone; no JSON is answered in place of either.
   const accept = request.headers.get("accept") ?? "";
   const asked = /patch/.test(accept) ? "patch" : /diff/.test(accept) ? "diff" : null;
-  if (asked === "patch") return message(406, "a pull request's commits as patches are not answered here: its diff is (`gh pr diff` without `--patch`)");
-  if (asked === "diff" && !(method === "GET" && /^\/repos\/[^/]+\/[^/]+\/pulls\/[1-9][0-9]{0,15}\/?$/.test(path))) return message(406, "a diff is answered here of a pull request alone: `GET /repos/<owner>/<repo>/pulls/<number>`");
+  if (asked !== null && !(method === "GET" && /^\/repos\/[^/]+\/[^/]+\/pulls\/[1-9][0-9]{0,15}\/?$/.test(path))) return message(406, `a ${asked} is answered here of a pull request alone: \`GET /repos/<owner>/<repo>/pulls/<number>\``);
   try {
     if (path === "/meta" && method === "GET") return gh(200, { installed_version: GHES_VERSION, verifiable_password_authentication: false });
     // The root is where `gh auth status` reads a token's scopes from. A key has no OAuth
     // scopes, and an answer without the header is what tells `gh` not to look for them.
     if ((path === "" || path === "/") && method === "GET") return gh(200, { current_user_url: `${a.origin}/api/v3/user` });
     if (path === "/user" && method === "GET") return gh(200, userJson(a, await a.viewer()));
-    const m = /^\/repos\/([^/]+)\/([^/]+)(?:\/(issues|pulls)(?:\/([1-9][0-9]{0,15})(?:\/(comments|files))?)?)?\/?$/.exec(path);
+    const m = /^\/repos\/([^/]+)\/([^/]+)(?:\/(issues|pulls)(?:\/([1-9][0-9]{0,15})(?:\/(comments|files|commits))?)?)?\/?$/.exec(path);
     if (!m) return message(404, `Not Found: \`${path.slice(0, 128)}\` is not answered here`);
     const [, owner, name, area, num, sub] = m;
     const r = await a.repo(decodeURIComponent(owner!), decodeURIComponent(name!), method === "GET" ? "read" : "comment");
@@ -1486,6 +1570,26 @@ async function rest(a: Ask, request: Request, path: string, url: URL, host: Host
       const d = await a.diff(r, it);
       if (d instanceof Refused) return message(406, d.message);
       return new Response(diffBytes(host.differ, d), { status: 200, headers: { "content-type": "text/plain; charset=utf-8" } });
+    }
+    if (asked === "patch") {
+      const p = await a.patch(r, it);
+      if (p instanceof Refused) return message(406, p.message);
+      return new Response(p, { status: 200, headers: { "content-type": "text/plain; charset=utf-8" } });
+    }
+    if (sub === "commits") {
+      if (area !== "pulls") return message(404, "Not Found: the commits of a pull request are under `pulls/<number>/commits`");
+      if (method !== "GET") return message(405, "the commits of a pull request are read with GET");
+      const per = Math.min(Math.max(Number(url.searchParams.get("per_page") ?? 30) || 30, 1), FILES_PAGE_MAX);
+      const page = Math.max(Number(url.searchParams.get("page") ?? 1) || 1, 1);
+      const listed = await a.commits(r, it);
+      if (listed instanceof Refused) return message(406, listed.message);
+      const headers: Record<string, string> = {};
+      if (page * per < listed.length) {
+        const next = new URL(url);
+        next.searchParams.set("page", String(page + 1));
+        headers.link = `<${next.toString()}>; rel="next"`;
+      }
+      return gh(200, listed.slice((page - 1) * per, page * per).map((c) => commitJson(a, r, c)), headers);
     }
     if (sub === "files") {
       if (area !== "pulls") return message(404, "Not Found: the files of a pull request are under `pulls/<number>/files`");

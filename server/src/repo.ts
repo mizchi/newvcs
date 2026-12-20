@@ -274,6 +274,9 @@ export const ROW_MAX = 1 << 20;
 /// it holds, whether a link may be below it (1) or not (0), and where it is in the pack (-1: it
 /// was placed before).
 export const ADOPT_NOTES = 4;
+/// What is asked of a ref by every reading of a path in it.
+type RefFacts = { indexed: boolean; started: () => { origin: string; seq: number } | null; startedUnknown: () => boolean };
+
 
 export class Repo extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
@@ -1365,14 +1368,34 @@ export class Repo extends DurableObject<Env> {
     return known;
   }
 
+  /// What `entryOf` asks of a ref whatever the path: whether the index of it is whole, where it
+  /// was started, and whether it was started on a commit before where it was first noted, each
+  /// asked once it is needed. Held for the length of one reading of many paths (`sides`), which
+  /// writes nothing.
+  private held: Map<string, RefFacts> | null = null;
+  private factsOf(ref: string): RefFacts {
+    const known = this.held?.get(ref);
+    if (known) return known;
+    const sql = this.ctx.storage.sql;
+    let started: [{ origin: string; seq: number } | null] | undefined;
+    let unknown: boolean | undefined;
+    const facts: RefFacts = {
+      indexed: sql.exec<{ since: number }>("SELECT since FROM indexed WHERE ref = ?", ref).toArray()[0]?.since === 0,
+      started: () => (started ??= [sql.exec<{ origin: string; seq: number }>("SELECT origin, seq FROM ref_origin WHERE ref = ?", ref).toArray()[0] ?? null])[0],
+      startedUnknown: () => (unknown ??= sql.exec("SELECT 1 FROM history WHERE ref = ? AND seq = 0", ref).toArray().length > 0),
+    };
+    this.held?.set(ref, facts);
+    return facts;
+  }
+
   /// What `path` was at position `seq` of `ref`: the last change at or before it to the path or to a
   /// directory above it says, and below a directory set whole, the directory's tree; where the
   /// ref's own history says nothing, what the ref was started on. `null` where nothing was there,
   /// `undefined` where it cannot be known. `set` where the path itself was set as a directory.
   private entryOf(ref: string, path: string, seq: number, depth = 0): { mode: number; id: Uint8Array; set: boolean; within?: Uint8Array } | null | undefined {
     const sql = this.ctx.storage.sql;
-    const [indexed] = sql.exec<{ since: number }>("SELECT since FROM indexed WHERE ref = ?", ref).toArray();
-    if (!indexed || indexed.since !== 0) return undefined;
+    const facts = this.factsOf(ref);
+    if (!facts.indexed) return undefined;
     const parts = path.split("/");
     let best: { n: number; seq: number; mode: number | null; id: ArrayBuffer | null } | null = null;
     for (let n = 1; n <= parts.length; n++) {
@@ -1393,14 +1416,14 @@ export class Repo extends DurableObject<Env> {
     const setBelow = (after: number) =>
       sql.exec("SELECT 1 FROM path_index WHERE ref = ? AND path > ? AND path < ? AND seq > ? AND seq <= ? LIMIT 1", ref, `${path}/`, `${path}0`, after, seq).toArray().length > 0;
     if (!best) {
-      const [started] = sql.exec<{ origin: string; seq: number }>("SELECT origin, seq FROM ref_origin WHERE ref = ?", ref).toArray();
+      const started = facts.started();
       if (started && depth < 64) {
         const there = this.entryOf(started.origin, path, started.seq, depth + 1);
         return there && there.mode !== MODE_DIR && setBelow(-1) ? null : there;
       }
       // A ref started on nothing has its whole history in the index; one started on a commit
       // before where it started was noted does not.
-      return sql.exec("SELECT 1 FROM history WHERE ref = ? AND seq = 0", ref).toArray().length === 0 ? null : undefined;
+      return facts.startedUnknown() ? undefined : null;
     }
     if (best.mode === null || best.id === null) return null;
     let entry: { mode: number; id: Uint8Array; set: boolean; within?: Uint8Array } = { mode: best.mode, id: new Uint8Array(best.id), set: best.n === parts.length && best.mode === MODE_DIR };
@@ -2401,14 +2424,77 @@ export class Repo extends DurableObject<Env> {
   /// its commits change more than `maxPaths` paths, and where what a path was is not known.
   pullChanges(head: string, base: string, maxCommits: number, maxPaths: number): { changes: PullChange[] } | { why: string } {
     this.schema();
+    const found = this.aheadOf(head, base, maxCommits);
+    if ("why" in found) return found;
+    const { ahead, left, tip } = found;
+    if (!left) return { why: `\`${head}\` and \`${base}\` have no commit in common: there is nothing to compare its changes with` };
+    const paths = new Set<string>();
+    for (const c of ahead) {
+      const bytes = this.commit(new Uint8Array(c.id));
+      if (!bytes) return { why: "a commit of the pull request's head is not in the repository" };
+      if (!this.pathsOf(bytes, paths, maxPaths)) return { why: `the commits of \`${head}\` change more than ${maxPaths.toLocaleString("en-US")} paths: what they change is not worked out here` };
+    }
+    return this.sides(paths, left, tip);
+  }
+
+  /// The commits of a pull request of `head` into `base`, as Git's `base..head` has them: those of
+  /// `head`'s line that `base`'s does not have, oldest first, each with its id, its parent's and
+  /// what Git's commit says after its tree and parents. With `maxPaths`, each with what it
+  /// changes against its parent, as `pullChanges` says it, all of them changing at most
+  /// `maxPaths` paths. Refused, in words, past `maxCommits` commits.
+  pullCommits(
+    head: string,
+    base: string,
+    maxCommits: number,
+    maxPaths: number | null,
+  ): { commits: { id: string; parent: string | null; rest: Uint8Array; changes: PullChange[] | null }[] } | { why: string } {
+    this.schema();
+    const found = this.aheadOf(head, base, maxCommits);
+    if ("why" in found) return found;
+    const sql = this.ctx.storage.sql;
+    const commits: { id: string; parent: string | null; rest: Uint8Array; changes: PullChange[] | null }[] = [];
+    let counted = 0;
+    for (const c of [...found.ahead].reverse()) {
+      const bytes = this.commit(new Uint8Array(c.id));
+      if (!bytes) return { why: "a commit of the pull request's head is not in the repository" };
+      const parent = parentOf(bytes);
+      let changes: PullChange[] | null = null;
+      if (maxPaths !== null) {
+        const paths = new Set<string>();
+        if (!this.pathsOf(bytes, paths, maxPaths - counted)) return { why: `the commits of \`${head}\` change more than ${maxPaths.toLocaleString("en-US")} paths: what they change is not worked out here` };
+        counted += paths.size;
+        // Where its parent is: the commit before it on its ref, or where the ref was started.
+        let before: { ref: string; seq: number } | null = null;
+        if (parent) {
+          if (c.seq > 1) before = { ref: c.ref, seq: c.seq - 1 };
+          else {
+            const started = sql.exec<{ origin: string; seq: number }>("SELECT origin, seq FROM ref_origin WHERE ref = ?", c.ref).toArray()[0];
+            before = started ? { ref: started.origin, seq: started.seq } : { ref: c.ref, seq: 0 };
+          }
+        }
+        const said = this.sides(paths, before, { ref: c.ref, hi: c.seq });
+        if ("why" in said) return said;
+        changes = said.changes;
+      }
+      commits.push({ id: hex(new Uint8Array(c.id)), parent: parent ? hex(parent) : null, rest: restOf(bytes).slice(), changes });
+    }
+    return { commits };
+  }
+
+  /// The commits of `head`'s line that `base`'s does not have, newest first, where they are, and
+  /// where `head` left `base` (none where the two share no commit).
+  private aheadOf(
+    head: string,
+    base: string,
+    maxCommits: number,
+  ): { ahead: { ref: string; seq: number; id: ArrayBuffer }[]; left: { ref: string; seq: number } | null; tip: { ref: string; hi: number } } | { why: string } {
     const sql = this.ctx.storage.sql;
     const heads = this.lineOf(head);
     const bases = this.lineOf(base);
     if (!heads) return { why: `there is no ref \`${head}\`` };
     if (!bases) return { why: `there is no ref \`${base}\`` };
     const onBase = (id: ArrayBuffer) => bases.some((s) => sql.exec("SELECT 1 FROM history WHERE ref = ? AND id = ? AND seq BETWEEN ? AND ? LIMIT 1", s.ref, id, s.lo, s.hi).toArray().length > 0);
-    // The commits of `head` that `base` does not have, newest first, and where it left `base`.
-    const ahead: ArrayBuffer[] = [];
+    const ahead: { ref: string; seq: number; id: ArrayBuffer }[] = [];
     let left: { ref: string; seq: number } | null = null;
     found: for (const s of heads) {
       for (const row of sql.exec<{ seq: number; id: ArrayBuffer }>("SELECT seq, id FROM history WHERE ref = ? AND seq BETWEEN ? AND ? ORDER BY seq DESC LIMIT ?", s.ref, s.lo, s.hi, maxCommits + 1 - ahead.length).toArray()) {
@@ -2416,29 +2502,38 @@ export class Repo extends DurableObject<Env> {
           left = { ref: s.ref, seq: row.seq };
           break found;
         }
-        ahead.push(row.id);
+        ahead.push({ ref: s.ref, seq: row.seq, id: row.id });
         if (ahead.length > maxCommits) return { why: `\`${head}\` has more than ${maxCommits.toLocaleString("en-US")} commits \`${base}\` does not: what they change is not worked out here` };
       }
     }
-    if (!left) return { why: `\`${head}\` and \`${base}\` have no commit in common: there is nothing to compare its changes with` };
-    const tip = heads[0]!;
-    const paths = new Set<string>();
-    for (const id of ahead) {
-      const bytes = this.commit(new Uint8Array(id));
-      if (!bytes) return { why: "a commit of the pull request's head is not in the repository" };
-      for (const change of changesOf(bytes)) {
-        const parts = nameText.decode(change.path).split("/");
-        for (let n = 1; n <= parts.length; n++) paths.add(parts.slice(0, n).join("/"));
-        if (paths.size > maxPaths) return { why: `the commits of \`${head}\` change more than ${maxPaths.toLocaleString("en-US")} paths: what they change is not worked out here` };
-      }
+    return { ahead, left, tip: heads[0]! };
+  }
+
+  /// Each path a commit changed, and each directory above one, into `paths`: `false` past `most`.
+  private pathsOf(bytes: Uint8Array, paths: Set<string>, most: number): boolean {
+    for (const change of changesOf(bytes)) {
+      const parts = nameText.decode(change.path).split("/");
+      for (let n = 1; n <= parts.length; n++) paths.add(parts.slice(0, n).join("/"));
+      if (paths.size > most) return false;
     }
+    return true;
+  }
+
+  /// What each of `paths` was at `was` (nothing at all where `was` is none: a commit with no
+  /// parent) and is at `is`.
+  private sides(paths: Set<string>, was: { ref: string; seq: number } | null, is: { ref: string; hi: number }): { changes: PullChange[] } | { why: string } {
     const side = (e: { mode: number; id: Uint8Array; within?: Uint8Array } | null): PullSide => (e ? { mode: e.mode, id: hex(e.id), within: e.within ? hex(e.within) : null } : null);
     const changes: PullChange[] = [];
-    for (const path of paths) {
-      const was = this.entryOf(left.ref, path, left.seq);
-      const is = this.entryOf(tip.ref, path, tip.hi);
-      if (was === undefined || is === undefined) return { why: `what \`${path}\` was is not known to this server: the history of \`${was === undefined ? left.ref : tip.ref}\` before it was first pushed here is not in its index` };
-      changes.push({ path, old: side(was), new: side(is) });
+    this.held = new Map();
+    try {
+      for (const path of paths) {
+        const before = was ? this.entryOf(was.ref, path, was.seq) : null;
+        const after = this.entryOf(is.ref, path, is.hi);
+        if (before === undefined || after === undefined) return { why: `what \`${path}\` was is not known to this server: the history of \`${before === undefined ? was!.ref : is.ref}\` before it was first pushed here is not in its index` };
+        changes.push({ path, old: side(before), new: side(after) });
+      }
+    } finally {
+      this.held = null;
     }
     return { changes };
   }
