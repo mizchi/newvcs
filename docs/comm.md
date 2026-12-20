@@ -15,6 +15,9 @@ nv grant <url> bob commenter                       # a key that writes issues an
 nv issue open <url> 'it crashes' 'on start'         # prints 1
 nv issue comment <url> 1 'me too'
 nv issue label <url> 1 bug
+nv issue edit <url> 1 open 'on start, every time'  # the text of what opened it; or of a comment, by its id
+nv issue hide <url> 1 <comment> spam               # a comment shown as hidden, its text not shown
+nv issue retitle <url> 1 'it crashes on start'
 nv pr open <url> 'fix the crash' fix main 'closes #1' # prints 2
 nv pr review <url> 2 approve 'good'
 nv pr pin <url> 2 <policy>                          # a supervisor: prints the candidate, 3
@@ -99,12 +102,12 @@ Looks good, but the test does not cover the empty case.
 | --- | --- | --- |
 | `open` | `title`; for a pull request `head`, `base` | Opens it. Only in `open.md`. |
 | `comment` | `reply-to` (optional) | Adds a comment. |
-| `edit` | `of` (the file edited), `title` (optional), `body: kept` (optional) | Replaces the body of `open.md` or of a comment, and changes the title it names. With `body: kept`, the body stays as it was. |
+| `edit` | `of` (the file edited), `title` (optional), `body: kept` (optional) | Replaces the body of `open.md` or of a comment, and changes the title it names. With `body: kept`, the body stays as it was. Of any other file it is kept and changes nothing. |
 | `close`, `reopen` | `reason` on a close (optional: `completed`, `not-planned`, `duplicate`) | Changes its state. |
 | `label`, `unlabel` | `name` | Adds or takes away a label. |
 | `assign`, `unassign` | `who` (a key's label) | |
 | `review` | `verdict` (`approve`, `request-changes`, `comment`), `commit` | A review of the pull request at that commit. |
-| `hide` | `of` | Is to hide a comment from what is shown; the file stays. Not applied yet ([Not built yet](#not-built-yet)). |
+| `hide` | `of`, `reason` (optional: `spam`, `abuse`, `off-topic`, `outdated`, `duplicate`, `resolved`) | Hides a comment: it is shown as hidden, by whom and why, without its text. The file stays. Of any other file, `open.md` among them, it is kept and changes nothing. |
 | `merge` | `candidate`, `commit` (where `base` was taken to), `base` | Written by the server alone, under the label `server`, as `base` takes `head` ([Merging](#merging)). A push that carries one is refused. |
 
 A kind a reader does not know is kept and passed over, so that later kinds
@@ -320,7 +323,7 @@ assignees given as a whole set (REST `labels` and `assignees`, GraphQL
 same request, to that set: a label another writer landed between that
 read and this write is kept, not taken off. `gh`
 shows a body with its last edit applied, and a comment named by a `hide`
-as hidden (`isMinimized`), where `nv issue show` shows the files.
+as hidden (`isMinimized`), as `nv issue show` does.
 
 **Who `gh` says the key is.** The label of the key in a repository
 (`gh` takes it for `@me` and for `viewerDidAuthor`). A key has a label
@@ -470,6 +473,8 @@ through `nv push`.
    tested with the `gh` binary against the server.
 6. Merging by promotion ([above](#merging)): `nv pr pin`, the server's
    `merge` on `comm` in the step that moves `base`, and `gh pr merge`.
+7. Edits and hides applied by `nv issue show` and `nv pr show` as `gh`
+   applies them, and written with `nv issue edit`, `retitle` and `hide`.
 
 `nv issue show` and `list` show what others wrote without the control
 characters a terminal takes for commands (an escape, a carriage return,
@@ -482,12 +487,6 @@ server gives as something else is refused before the review is written.
 
 ## Not built yet
 
-- `edit` lands and is kept, and changes the title it names; what
-  `nv issue show` shows of a body is the first, with the edit after it
-  (`gh` shows the body edited).
-- `hide` lands and is kept, but nothing is hidden: `nv issue show` and
-  `nv pr show` show the comment it names, and the `hide` after it (`gh`
-  shows it hidden).
 - `git push` (`git-receive-pack`).
 - Through `gh`: what [Through `gh`](#through-gh) lists as refused, and
   above all a pull request's diff, which needs the server to compare two
