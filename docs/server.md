@@ -586,6 +586,18 @@ paths and not others; a limit on how much or how often a key may write;
 a record of which key pushed which commit; a key anyone may read a
 public repository with.
 
+## Git reads from it
+
+Git clones and fetches from the server by its own smart HTTP
+(`GET /<owner>/<repo>/info/refs?service=git-upload-pack`, then `POST
+/<owner>/<repo>/git-upload-pack`), version 2 of its protocol only; it does
+not push. A key goes as a bearer, as for nv, or as the password of Basic,
+and with none the answer is 401 with `WWW-Authenticate: Basic` so that
+Git asks for one. Git's names for nv's commits, trees and contents are
+worked out in the Worker the first time a ref is asked for and kept in
+the repository's object, never by a push. What it costs and what it
+leaves out are in [comm.md](comm.md#through-git).
+
 ## Checking a deployment
 
 Every number and check on this page was made against `cf dev` or node's

@@ -26,14 +26,15 @@
   for a reported file the index does not have, where the file system
   folds case and nowhere else.
 
-- The server speaks nv's protocol and no other. Git cannot clone from it
-  or push to it (Git's smart HTTP, `git-upload-pack` and
-  `git-receive-pack`, is not there): Git meets nv at the client, through
-  `nv git clone`, `nv import` and `nv adopt`. Issues and pull requests are
-  kept on a ref under the rule [`comm`](comm.md) and written with
-  `nv issue` and `nv pr`, but a pull request is not merged through them,
-  a `hide` is kept but hides nothing from `show`, and `gh` cannot speak
-  to the server. Any key that may comment may close or label any issue:
+- Git clones and fetches from the server (Git's smart HTTP, version 2 of
+  its protocol: [comm.md](comm.md#through-git)), but does not push to it
+  (`git-receive-pack` is not there): Git's commits reach the server
+  through nv, by `nv adopt` and `nv push`. A pack it is sent holds no
+  deltas, and the first fetch of a long history works its Git ids out in
+  one request. Issues and pull requests are kept on a ref under the rule
+  [`comm`](comm.md) and written with `nv issue` and `nv pr`, but a pull
+  request is not merged through them, a `hide` is kept but hides nothing
+  from `show`, and `gh` cannot speak to the server. Any key that may comment may close or label any issue:
   who opened one does not own it.
 
 - A deployed server has not been measured, nor checked by anyone but its
