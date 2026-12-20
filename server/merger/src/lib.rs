@@ -1,6 +1,7 @@
 //! nv's union merge for the Worker. The merge and the attribute rule are `src/union.rs` of nv
 //! itself, included as they are: one implementation, so that what the server merges is what a
-//! sync would have.
+//! sync would have. And nv's line diff, `src/textdiff.rs`, so that the diff the server shows of a
+//! pull request is the one `git diff` and `nv git diff` print.
 //!
 //! The host writes its input into memory it asked for with `alloc`, calls, and reads the answer
 //! at `answer()`, `answer_len()` bytes long, before its next call.
@@ -8,6 +9,10 @@
 #[path = "../../../src/union.rs"]
 #[allow(dead_code)]
 mod union;
+
+#[path = "../../../src/textdiff.rs"]
+#[allow(dead_code)]
+mod textdiff;
 
 static mut ANSWER: Vec<u8> = Vec::new();
 
@@ -74,4 +79,14 @@ pub extern "C" fn is_union(path: *const u8, path_len: usize, files: *const u8, f
   let pairs: Vec<(&[u8], &[u8])> = frames.chunks(2).map(|pair| (pair[0], pair[1])).collect();
   let found = |dir: &[u8]| pairs.iter().find(|(d, _)| *d == dir).map(|(_, bytes)| bytes.to_vec());
   u32::from(union::is_union(found, path))
+}
+
+/// The hunks of a unified diff from `a` to `b`, as `git diff` writes them after the `+++` line;
+/// the answer is those bytes.
+#[unsafe(no_mangle)]
+pub extern "C" fn diff_hunks(a: *const u8, a_len: usize, b: *const u8, b_len: usize) -> usize {
+  let hunks = textdiff::hunks(slice(a, a_len), slice(b, b_len));
+  let len = hunks.len();
+  unsafe { *std::ptr::addr_of_mut!(ANSWER) = hunks };
+  len
 }

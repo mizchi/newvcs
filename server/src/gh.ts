@@ -10,6 +10,7 @@ import { execute, GraphQLError, type FieldDef, type Schema } from "./graphql.ts"
 import { blobIdOf, encode, hex, unhex } from "./commit.ts";
 import { commFile, type CommItem } from "./comm.ts";
 import { enough, type May, type Placed, type Repo } from "./repo.ts";
+import { diffBytes, type Differ, type FileDiff, type PullDiff, pullDiff, Refused } from "./pulldiff.ts";
 
 /// The ref `gh` reads and writes: the one `nv issue` and `nv pr` use.
 export const GH_REF = "comm";
@@ -21,6 +22,8 @@ const REST_MAX = 512 << 10;
 const VIEWER_REPOS = 16;
 /// The most commits of a pull request's head that are counted: past it, how many is not said.
 const AHEAD_MAX = 10_000;
+/// The most files of a pull request listed over REST, as GitHub lists them.
+const FILES_PAGE_MAX = 100;
 /// What `gh` is told this server is, at `/api/v3/meta`: a version of GitHub Enterprise Server
 /// whose requests are the ones answered here (no projects of the first kind, the search syntax of
 /// before 3.18).
@@ -33,6 +36,8 @@ export type Host = {
   /// The object that knows every key's grants.
   index: DurableObjectStub<Repo>;
   read(placed: Placed[]): Promise<Map<string, Uint8Array>>;
+  /// Git's line diff, from the merger.
+  differ: Differ;
   /// The Worker itself, for the push a write becomes.
   self(request: Request): Promise<Response>;
   body(request: Request, max: number): Promise<Uint8Array>;
@@ -125,6 +130,7 @@ function ulid(): string {
 class Ask {
   private repos = new Map<string, Promise<RepoAt>>();
   private fulls = new Map<string, Promise<Full>>();
+  private diffs = new Map<string, Promise<PullDiff | Refused>>();
   readonly host: Host;
   readonly who: Who;
   readonly origin: string;
@@ -163,6 +169,21 @@ class Ask {
     if (found === undefined) throw notKept(r);
     if (found === null) throw new GraphQLError(`Could not resolve to an issue or pull request with the number of ${number}.`, "NOT_FOUND");
     return found as never;
+  }
+
+  /// What a pull request changes, worked out once for the request; `Refused` where it is not
+  /// worked out, with why.
+  diff(r: RepoAt, it: CommItem): Promise<PullDiff | Refused> {
+    const key = `${r.full}#${it.number}`;
+    let found = this.diffs.get(key);
+    if (!found) {
+      found = pullDiff({ stub: r.stub, read: (placed) => this.host.read(placed) }, this.host.differ, it.head!, it.base!).catch((error) => {
+        if (error instanceof Refused) return error;
+        throw error;
+      });
+      this.diffs.set(key, found);
+    }
+    return found;
   }
 
   /// One whole, with what each of its files says: its contents read from the bucket and each held
@@ -520,13 +541,28 @@ function itemObject(a: Ask, r: RepoAt, it: CommItem): Record<string, unknown> {
     autoMergeRequest: null,
     isInMergeQueue: false,
     isMergeQueueEnabled: false,
-    // The server does not diff a pull request's head against its base: what it would have to say
-    // of lines and files is said as not known (`docs/comm.md`).
-    additions: null,
-    deletions: null,
-    changedFiles: null,
-    files: () => {
-      throw new GraphQLError("the files a pull request changes are not answered here: the server does not diff its head against its base");
+    // What it changes is its head against where the head left its base, as Git's `base...head`;
+    // where that is not worked out, how many lines and files is not said, and which files is
+    // refused in words (`docs/comm.md`).
+    additions: async () => {
+      const d = await a.diff(r, it);
+      return d instanceof Refused ? null : d.additions;
+    },
+    deletions: async () => {
+      const d = await a.diff(r, it);
+      return d instanceof Refused ? null : d.deletions;
+    },
+    changedFiles: async () => {
+      const d = await a.diff(r, it);
+      return d instanceof Refused ? null : d.files.length;
+    },
+    files: async (args: Record<string, unknown>) => {
+      const d = await a.diff(r, it);
+      if (d instanceof Refused) throw new GraphQLError(d.message);
+      return conn(
+        d.files.map((f) => ({ __typename: "PullRequestChangedFile", path: f.path, additions: f.additions, deletions: f.deletions, changeType: changeType(f) })),
+        args,
+      );
     },
     // The commits of `head` that `base` does not have are counted, and the last is named; which
     // they are is not answered (`docs/comm.md`).
@@ -550,6 +586,35 @@ function itemObject(a: Ask, r: RepoAt, it: CommItem): Record<string, unknown> {
     },
     reviewRequests: empty,
     closingIssuesReferences: empty,
+  };
+}
+
+/// What GitHub calls a change to a file: one whose kind or mode alone changed is `CHANGED`.
+function changeType(f: FileDiff): string {
+  if (!f.old) return "ADDED";
+  if (!f.new) return "DELETED";
+  return f.old.mode !== f.new.mode ? "CHANGED" : "MODIFIED";
+}
+
+/// A file of a pull request, as GitHub's REST lists it: its hunks as `patch`, where it has lines.
+function fileJson(a: Ask, r: RepoAt, it: CommItem, f: FileDiff) {
+  const side = f.new ?? f.old!;
+  const status = { ADDED: "added", DELETED: "removed", CHANGED: "changed", MODIFIED: "modified" }[changeType(f)];
+  const at = `${a.origin}/${r.full}`;
+  const ref = encodeURIComponent(f.new ? it.head! : it.base!);
+  const path = f.path.split("/").map(encodeURIComponent).join("/");
+  const hunks = f.hunks;
+  return {
+    sha: side.sha,
+    filename: f.path,
+    status,
+    additions: f.additions,
+    deletions: f.deletions,
+    changes: f.additions + f.deletions,
+    blob_url: `${at}/blob/${ref}/${path}`,
+    raw_url: `${at}/raw/${ref}/${path}`,
+    contents_url: `${a.origin}/api/v3/repos/${r.full}/contents/${path}?ref=${ref}`,
+    ...(hunks && hunks.length > 0 ? { patch: new TextDecoder().decode(hunks).replace(/\n$/, "") } : {}),
   };
 }
 
@@ -1322,7 +1387,9 @@ function userJson(a: Ask, login: string) {
   return { login, id: null, node_id: nodeId("U", [login]), type: "User", site_admin: false, html_url: `${a.origin}/${login}` };
 }
 
-async function pullJson(a: Ask, r: RepoAt, it: CommItem) {
+/// A pull request over REST; `whole`, as one is read alone, with how many lines and files it
+/// changes (not of each one listed, as GitHub's lists have them not).
+async function pullJson(a: Ask, r: RepoAt, it: CommItem, whole = false) {
   const issue = await issueJson(a, r, it);
   const side = async (ref: string) => ({ label: `${r.owner}:${ref}`, ref, sha: (await r.stub.head(ref))?.tip ?? null, user: userJson(a, r.owner), repo: { full_name: r.full, name: r.name } });
   return {
@@ -1336,21 +1403,29 @@ async function pullJson(a: Ask, r: RepoAt, it: CommItem) {
     merged_at: it.state === "merged" ? iso(it.closedAt) : null,
     merge_commit_sha: null,
     requested_reviewers: [],
+    ...(await (async () => {
+      if (!whole) return {};
+      const d = await a.diff(r, it);
+      return d instanceof Refused ? { additions: null, deletions: null, changed_files: null } : { additions: d.additions, deletions: d.deletions, changed_files: d.files.length };
+    })()),
   };
 }
 
 async function rest(a: Ask, request: Request, path: string, url: URL, host: Host): Promise<Response> {
   const method = request.method;
-  // A diff or a patch of a pull request is asked for by what is accepted: the server does not
-  // diff, and answers no JSON in its place.
-  if (/diff|patch/.test(request.headers.get("accept") ?? "")) return message(406, "a pull request's diff is not answered here: the server does not diff its head against its base");
+  // A diff or a patch of a pull request is asked for by what is accepted. A diff is answered, of
+  // a pull request; its commits as patches are not, and no JSON is answered in place of either.
+  const accept = request.headers.get("accept") ?? "";
+  const asked = /patch/.test(accept) ? "patch" : /diff/.test(accept) ? "diff" : null;
+  if (asked === "patch") return message(406, "a pull request's commits as patches are not answered here: its diff is (`gh pr diff` without `--patch`)");
+  if (asked === "diff" && !(method === "GET" && /^\/repos\/[^/]+\/[^/]+\/pulls\/[1-9][0-9]{0,15}\/?$/.test(path))) return message(406, "a diff is answered here of a pull request alone: `GET /repos/<owner>/<repo>/pulls/<number>`");
   try {
     if (path === "/meta" && method === "GET") return gh(200, { installed_version: GHES_VERSION, verifiable_password_authentication: false });
     // The root is where `gh auth status` reads a token's scopes from. A key has no OAuth
     // scopes, and an answer without the header is what tells `gh` not to look for them.
     if ((path === "" || path === "/") && method === "GET") return gh(200, { current_user_url: `${a.origin}/api/v3/user` });
     if (path === "/user" && method === "GET") return gh(200, userJson(a, await a.viewer()));
-    const m = /^\/repos\/([^/]+)\/([^/]+)(?:\/(issues|pulls)(?:\/([1-9][0-9]{0,15})(?:\/(comments))?)?)?\/?$/.exec(path);
+    const m = /^\/repos\/([^/]+)\/([^/]+)(?:\/(issues|pulls)(?:\/([1-9][0-9]{0,15})(?:\/(comments|files))?)?)?\/?$/.exec(path);
     if (!m) return message(404, `Not Found: \`${path.slice(0, 128)}\` is not answered here`);
     const [, owner, name, area, num, sub] = m;
     const r = await a.repo(decodeURIComponent(owner!), decodeURIComponent(name!), method === "GET" ? "read" : "comment");
@@ -1407,6 +1482,27 @@ async function rest(a: Ask, request: Request, path: string, url: URL, host: Host
     }
     const it = await a.item(r, Number(num));
     if (area === "pulls" && it.kind !== "pull") return message(404, `Not Found: #${it.number} is an issue`);
+    if (asked === "diff") {
+      const d = await a.diff(r, it);
+      if (d instanceof Refused) return message(406, d.message);
+      return new Response(diffBytes(host.differ, d), { status: 200, headers: { "content-type": "text/plain; charset=utf-8" } });
+    }
+    if (sub === "files") {
+      if (area !== "pulls") return message(404, "Not Found: the files of a pull request are under `pulls/<number>/files`");
+      if (method !== "GET") return message(405, "the files of a pull request are read with GET");
+      const per = Math.min(Math.max(Number(url.searchParams.get("per_page") ?? 30) || 30, 1), FILES_PAGE_MAX);
+      const page = Math.max(Number(url.searchParams.get("page") ?? 1) || 1, 1);
+      const d = await a.diff(r, it);
+      if (d instanceof Refused) return message(406, d.message);
+      const files = d.files.slice((page - 1) * per, page * per);
+      const headers: Record<string, string> = {};
+      if (page * per < d.files.length) {
+        const next = new URL(url);
+        next.searchParams.set("page", String(page + 1));
+        headers.link = `<${next.toString()}>; rel="next"`;
+      }
+      return gh(200, files.map((f) => fileJson(a, r, it, f)), headers);
+    }
     if (sub === "comments") {
       if (method === "POST") {
         const i = await restBody(request, host);
@@ -1434,7 +1530,7 @@ async function rest(a: Ask, request: Request, path: string, url: URL, host: Host
       return gh(200, await issueJson(a, r, await new Ask(host, a.who, a.origin).item(r, it.number)));
     }
     if (method !== "GET") return message(405, "an issue is read with GET and changed with PATCH");
-    return gh(200, area === "pulls" ? await pullJson(a, r, it) : await issueJson(a, r, it));
+    return gh(200, area === "pulls" ? await pullJson(a, r, it, true) : await issueJson(a, r, it));
   } catch (error) {
     if (!(error instanceof GraphQLError)) throw error;
     const status = error.type === "NOT_FOUND" ? 404 : error.type === "FORBIDDEN" ? 403 : 422;

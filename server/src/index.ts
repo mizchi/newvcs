@@ -1324,6 +1324,7 @@ const worker = {
           stub: (owner, name) => (naming(owner, name) ? repos.get(repos.idFromName(`${owner}/${name}`)) : null),
           index: repos.get(repos.idFromName(KEY_INDEX)),
           read: (placed) => read(env, placed),
+          differ: merger,
           self: (asked) => worker.fetch(asked, given),
           body: (asked, max) => readBody(asked, { ...BODY, max }),
           who: async (key) => {

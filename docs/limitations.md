@@ -35,11 +35,14 @@
   [`comm`](comm.md) and written with `nv issue` and `nv pr`; a pull
   request is merged only by promoting a candidate pinned for it, onto a
   ref under the rule `promoted`. `gh` speaks to the server as to GitHub Enterprise
-  ([comm.md](comm.md#through-gh)) for issues and pull requests, but not
-  for a pull request's diff or files, `gh issue status`, `gh pr status`,
+  ([comm.md](comm.md#through-gh)) for issues and pull requests, a pull
+  request's diff included, but not for which commits a pull request has
+  or its commits as patches, `gh issue status`, `gh pr status`,
   free-text search, a merge other than by promotion (squash, rebase, a
   message of its own) or anything that removes. Any key that may comment may close or label any issue:
-  who opened one does not own it.
+  who opened one does not own it. A pull request's diff shows a moved file
+  as removed and added, where Git shows a rename; it does not read
+  `.gitattributes`; and a merged one's is empty.
 
 - A deployed server has not been measured, nor checked by anyone but its
   deployer: `tools/check-server.sh` is what a deployer runs
