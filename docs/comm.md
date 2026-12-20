@@ -282,7 +282,10 @@ Contents are read from the bucket as nv's fetch reads them, and a large
 one kept by itself streams through. No object is a delta.
 
 On `cf dev` on a 4-core Linux VM, for a history of 301 commits of 2,000
-files in 100 directories (6,003 Git objects; 0.54 s to push with nv):
+files in 100 directories (6,003 Git objects; 0.54 s to push with nv),
+measured at 6b38df8. Since then a tree is looked through once for each
+tree it is compared with rather than once, which adds work only where a
+tree comes back, and `ls-refs` works out only the refs asked for:
 
 | | |
 | --- | --- |

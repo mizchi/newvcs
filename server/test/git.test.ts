@@ -13,7 +13,7 @@ import { blobIdOf, encode, type Commit, unhex } from "../src/commit.ts";
 import { bucket, registerWorkerd, storage, stub } from "./durable.ts";
 
 registerWorkerd();
-const { Repo } = await import("../src/repo.ts");
+const { Repo, ROW_MAX: ROW_MAX_ } = await import("../src/repo.ts");
 const worker = (await import("../src/index.ts")).default;
 const { command, GitRefusal, pkt, FLUSH, DELIM, gitHash } = await import("../src/git.ts");
 
@@ -175,6 +175,57 @@ test("Git clones a history pushed as nv pushes it, with the ids Git gives the sa
   assert.match(await ok(["-C", "clone", "count-objects"]), /^3 objects/);
   await ok(["-C", "clone", "fsck", "--strict", "--no-dangling"]);
   assert.equal((await ok(["-C", "clone", "rev-parse", "FETCH_HEAD~1"])).trim(), (await ok(["-C", oracle, "rev-parse", "HEAD~2"])).trim());
+});
+
+test("a tree that comes back is sent whole by a clone, whatever it was last compared with", async () => {
+  // Newest first, the third commit's tree is the first's, against the second's; the second's adds
+  // to the first's. What neither of those sends is in the first commit's tree alone.
+  await push("o/back", "main", [
+    { changes: [["a", "a\n"], ["d/x", "x\n"]], message: "first" },
+    { changes: [["b", "b\n"], ["d/y", "y\n"]], message: "second" },
+    { changes: [["b", null], ["d/y", null]], message: "back" },
+  ]);
+  await ok([...bearer, "clone", "-q", `http://127.0.0.1:${port}/o/back`, "back"]);
+  await ok(["-C", "back", "fsck", "--strict", "--no-dangling"]);
+  assert.equal(readFileSync(join(dir, "back/a"), "utf8"), "a\n");
+  assert.equal(await ok(["-C", "back", "rev-parse", "HEAD^{tree}"]), await ok(["-C", "back", "rev-parse", "HEAD~2^{tree}"]));
+});
+
+test("refs not asked for are not worked out, nor need to be", async () => {
+  await push("o/sel", "main", [{ changes: [["m", "only main has this\n"]], message: "main" }]);
+  const before = new Set(env.OBJECTS.objects.keys());
+  await push("o/sel", "lost", [{ changes: [["l", "only the lost ref has this\n"]], message: "lost" }]);
+  for (const key of env.OBJECTS.objects.keys()) if (!before.has(key)) env.OBJECTS.objects.delete(key);
+  const r = await ask("/o/sel/git-upload-pack", {
+    method: "POST",
+    headers: { "git-protocol": "version=2" },
+    body: cat(pkt("command=ls-refs\n"), DELIM, pkt("symrefs\n"), pkt("ref-prefix HEAD\n"), pkt("ref-prefix refs/heads/main\n"), FLUSH),
+  });
+  const said_ = new TextDecoder().decode(new Uint8Array(await r.arrayBuffer()));
+  assert.match(said_, / HEAD symref-target:refs\/heads\/main\n/);
+  assert.match(said_, / refs\/heads\/main\n/);
+  assert.doesNotMatch(said_, /lost/);
+  // Git fetching one ref by its name asks for that one, and is answered.
+  await ok(["init", "-q", "sel"]);
+  await ok([...bearer, "-C", "sel", "fetch", "-q", `http://127.0.0.1:${port}/o/sel`, "main"]);
+  await ok(["-C", "sel", "fsck", "--strict", "--no-dangling"]);
+});
+
+test("a Git tree is kept whole or not at all", () => {
+  const held = storage();
+  const exec = held.sql.exec.bind(held.sql);
+  let full = true;
+  held.sql.exec = ((query: string, ...args: unknown[]) => {
+    if (full && query.startsWith("INSERT OR IGNORE INTO git_trees") && args[1] === 1) throw new Error("the object is full");
+    return exec(query, ...args);
+  }) as typeof held.sql.exec;
+  const repo = new Repo({ storage: held } as never, {} as never);
+  const bytes = new Uint8Array(ROW_MAX_ + 10).map((_, i) => i & 0xff);
+  const sha = new Uint8Array(20).fill(7);
+  assert.throws(() => repo.gitKeep([], [{ sha, bytes }]), /full/);
+  full = false;
+  repo.gitKeep([], [{ sha, bytes }]);
+  assert.deepEqual(repo.gitTrees([sha], 1 << 30)[0], bytes);
 });
 
 test("a key goes as Basic's password, and with none Git is asked for one", async () => {

@@ -482,6 +482,9 @@ async function plan(d: Deriving, wants: Uint8Array[], haves: Uint8Array[]): Prom
   const commits = Array.from({ length: count }, (_, i) => walk.ids.slice(32 * i, 32 * i + 32));
   const trees: Uint8Array[] = [];
   const treeSet = new Set<string>();
+  // A tree is sent once, but looked through once for each tree it is compared with: what it has
+  // that one does not, another may have, and the first look may have been the one that was spared.
+  const looked = new Set<string>();
   const blobShas: Uint8Array[] = [];
   const blobSet = new Set<string>();
   const none = new Uint8Array(20);
@@ -494,9 +497,14 @@ async function plan(d: Deriving, wants: Uint8Array[], haves: Uint8Array[]): Prom
     await d.load(queue.flatMap(([a, b]) => (b ? [a, b] : [a])));
     const next: [Uint8Array, Uint8Array | null][] = [];
     for (const [a, b] of queue) {
-      if ((b && same(a, b)) || treeSet.has(hex(a))) continue;
-      treeSet.add(hex(a));
-      trees.push(a);
+      if (b && same(a, b)) continue;
+      const pair = b ? `${hex(a)} ${hex(b)}` : hex(a);
+      if (looked.has(pair)) continue;
+      looked.add(pair);
+      if (!treeSet.has(hex(a))) {
+        treeSet.add(hex(a));
+        trees.push(a);
+      }
       const theirs = b ? parseGitTree(d.tree(b)) : new Map<string, GitEntry>();
       for (const [name, e] of parseGitTree(d.tree(a))) {
         const t = theirs.get(name);
@@ -653,20 +661,21 @@ export async function lsRefs(r: Reading, args: string[]): Promise<Uint8Array> {
     else if (arg.startsWith("ref-prefix ")) prefixes.push(arg.slice("ref-prefix ".length));
     else throw new GitRefusal(`ls-refs takes no \`${arg.slice(0, 64)}\``);
   }
-  const refs = await r.repo.gitRefs();
-  const d = new Deriving(r);
-  for (const { tip } of refs) await d.commitsTo(tip);
-  const known = new Map<string, Uint8Array>();
-  for (let from = 0; from < refs.length; from += IDS_PER_CALL) {
-    for (const k of await r.repo.gitKnown(refs.slice(from, from + IDS_PER_CALL).map((ref) => ref.tip))) known.set(k.id, k.sha);
-  }
+  const all = await r.repo.gitRefs();
   const wanted = (name: string) => prefixes.length === 0 || prefixes.some((p) => name.startsWith(p));
-  const out: Uint8Array[] = [];
-  const head = refs.find((ref) => ref.name === "main") ?? refs[0];
-  if (head && wanted("HEAD")) out.push(pkt(`${hex(known.get(hex(head.tip))!)} HEAD${symrefs ? ` symref-target:refs/heads/${head.name}` : ""}\n`));
-  for (const { name, tip } of refs) {
-    if (wanted(`refs/heads/${name}`)) out.push(pkt(`${hex(known.get(hex(tip))!)} refs/heads/${name}\n`));
+  // Only the refs asked for are worked out: one that cannot be is no reason not to name another.
+  const head = all.find((ref) => ref.name === "main") ?? all[0];
+  const named = all.filter(({ name }) => wanted(`refs/heads/${name}`));
+  const tips = [...(head && wanted("HEAD") ? [head.tip] : []), ...named.map((ref) => ref.tip)];
+  const d = new Deriving(r);
+  for (const tip of tips) await d.commitsTo(tip);
+  const known = new Map<string, Uint8Array>();
+  for (let from = 0; from < tips.length; from += IDS_PER_CALL) {
+    for (const k of await r.repo.gitKnown(tips.slice(from, from + IDS_PER_CALL))) known.set(k.id, k.sha);
   }
+  const out: Uint8Array[] = [];
+  if (head && wanted("HEAD")) out.push(pkt(`${hex(known.get(hex(head.tip))!)} HEAD${symrefs ? ` symref-target:refs/heads/${head.name}` : ""}\n`));
+  for (const { name, tip } of named) out.push(pkt(`${hex(known.get(hex(tip))!)} refs/heads/${name}\n`));
   out.push(FLUSH);
   return cat(...out);
 }

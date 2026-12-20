@@ -336,9 +336,10 @@ fn a_sync_of_more_files_than_one_request_names_brings_them_all() {
 }
 
 /// Git, cloning `url` over smart HTTP, has the commit nv's store makes of `tip`, id for id, and
-/// what it holds whole by `fsck` (`docs/comm.md`, step 4). Without `NV_TOKEN`, nothing is checked.
-fn git_clones_as_nv_has_it(root: &Path, url: &str, store: &mut Store, tip: &Id) {
-  let Ok(admin) = std::env::var("NV_TOKEN") else { return };
+/// what it holds whole by `fsck` (`docs/comm.md`, step 4), in `root/git-clone`. Without
+/// `NV_TOKEN`, nothing is checked, and it says so.
+fn git_clones_as_nv_has_it(root: &Path, url: &str, store: &mut Store, tip: &Id) -> bool {
+  let Ok(admin) = std::env::var("NV_TOKEN") else { return false };
   let expected = git::git_commit_of(store, tip, &mut git::TreeMemo::default(), &mut |_, _| Ok(())).unwrap();
   let dir = root.join("git-clone");
   let _ = std::fs::remove_dir_all(&dir);
@@ -350,6 +351,7 @@ fn git_clones_as_nv_has_it(root: &Path, url: &str, store: &mut Store, tip: &Id) 
   );
   assert_eq!(code, 0, "{said}");
   assert!(said.ends_with(&format!("{}\n", newvcs::hex(&expected))), "{said}");
+  true
 }
 
 #[test]
@@ -542,8 +544,9 @@ fn a_linked_directory_is_pushed_as_one_change_and_its_files_are_not_sent_again()
   assert_eq!(two.read("third/all/lib/src/f29.rs").as_deref(), Some("pub fn f29() {}\n"));
   // Git has the directories set whole as directories, the library's files in them.
   let tip = app.base.unwrap();
-  git_clones_as_nv_has_it(&root, &app_url, &mut one.store, &tip);
-  assert_eq!(std::fs::read(root.join("git-clone/vendor/lib/data.bin")).unwrap(), big);
+  if git_clones_as_nv_has_it(&root, &app_url, &mut one.store, &tip) {
+    assert_eq!(std::fs::read(root.join("git-clone/vendor/lib/data.bin")).unwrap(), big);
+  }
 
   // Twenty-sixth round: a link not committed yet is the writer's change like any other, and a
   // sync puts it back on top of what arrives. It was written as one file, the directory's own

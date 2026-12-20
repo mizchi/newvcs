@@ -2847,17 +2847,21 @@ export class Repo extends DurableObject<Env> {
   gitKeep(named: { id: Uint8Array; sha: Uint8Array; kind: number; tree?: Uint8Array }[], trees: { sha: Uint8Array; bytes: Uint8Array }[]): void {
     this.schema();
     const sql = this.ctx.storage.sql;
-    for (const { sha, bytes } of trees) {
-      if (sql.exec("SELECT 1 FROM git_trees WHERE sha = ? AND n = 0", sha).toArray().length > 0) continue;
-      for (let n = 0; n === 0 || n * ROW_MAX < bytes.length; n++) {
-        sql.exec("INSERT OR IGNORE INTO git_trees (sha, n, bytes) VALUES (?, ?, ?)", sha, n, bytes.slice(n * ROW_MAX, (n + 1) * ROW_MAX));
+    // All of it or none: a tree is taken as kept by its first part, so a tree whose later parts
+    // did not go in would be kept cut short.
+    this.ctx.storage.transactionSync(() => {
+      for (const { sha, bytes } of trees) {
+        if (sql.exec("SELECT 1 FROM git_trees WHERE sha = ? AND n = 0", sha).toArray().length > 0) continue;
+        for (let n = 0; n === 0 || n * ROW_MAX < bytes.length; n++) {
+          sql.exec("INSERT OR IGNORE INTO git_trees (sha, n, bytes) VALUES (?, ?, ?)", sha, n, bytes.slice(n * ROW_MAX, (n + 1) * ROW_MAX));
+        }
       }
-    }
-    for (const { id, sha, kind, tree } of [...named].sort((a, b) => a.kind - b.kind)) {
-      if (kind === 3 && !tree) throw new Error("a commit's Git id is kept with its tree's");
-      sql.exec("INSERT OR IGNORE INTO git_of (id, sha, kind, tree) VALUES (?, ?, ?, ?)", id, sha, kind, tree ?? null);
-      if (kind !== 2) sql.exec("INSERT OR IGNORE INTO git_named (sha, id, kind) VALUES (?, ?, ?)", sha, id, kind);
-    }
+      for (const { id, sha, kind, tree } of [...named].sort((a, b) => a.kind - b.kind)) {
+        if (kind === 3 && !tree) throw new Error("a commit's Git id is kept with its tree's");
+        sql.exec("INSERT OR IGNORE INTO git_of (id, sha, kind, tree) VALUES (?, ?, ?, ?)", id, sha, kind, tree ?? null);
+        if (kind !== 2) sql.exec("INSERT OR IGNORE INTO git_named (sha, id, kind) VALUES (?, ?, ?)", sha, id, kind);
+      }
+    });
   }
 
   /// The commits Git is to be sent for `wants`, newest first, each with Git's ids of it, of its
