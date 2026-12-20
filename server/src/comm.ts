@@ -4,6 +4,9 @@
 
 /// The rule of a ref that holds issues and pull requests.
 export const COMM = "comm";
+/// The ref that holds them: what `nv issue`, `nv pr` and `gh` read and write, and where the
+/// server lands the `merge` of a pull request whose base took its head.
+export const COMM_REF = "comm";
 /// The most a file of one may be.
 export const COMM_FILE_MAX = 64 << 10;
 /// The most a value of a header line may be, in characters.
@@ -52,8 +55,9 @@ export function commTooBig(path: string, size: number): string | null {
 const header = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 /// A file's header read, and held to what a file of its kind, where it is, may say: the reason in
-/// words where it may not. Refs a pull request names are asked of `isRef` by the caller after.
-export function commFile(path: string, bytes: Uint8Array): CommFile | string {
+/// words where it may not. Refs a pull request names are asked of `isRef` by the caller after. A
+/// `merge` is read as the server's own (`server`), and is refused in anything a client sent.
+export function commFile(path: string, bytes: Uint8Array, server = false): CommFile | string {
   const where = commPath(path);
   if (!where) return `\`${path.slice(0, 256)}\` is not a file of an issue or a pull request: ${COMM_PATHS}`;
   const big = commTooBig(path, bytes.length);
@@ -99,8 +103,15 @@ export function commFile(path: string, bytes: Uint8Array): CommFile | string {
       if (lacks) return missing(lacks);
       break;
     }
-    case "merge":
-      return `\`${path}\`: a \`merge\` is written by the server alone, as a pull request's base takes its head`;
+    case "merge": {
+      if (!server) return `\`${path}\`: a \`merge\` is written by the server alone, as a pull request's base takes its head`;
+      if (where.area !== "pulls") return `\`${path}\`: a \`merge\` is of a pull request`;
+      const lacks = needs("candidate", "commit", "base");
+      if (lacks) return missing(lacks);
+      if (!/^[1-9][0-9]{0,15}$/.test(headers.candidate!)) return `\`${path}\`: a merge's \`candidate\` is its number`;
+      if (!/^[0-9a-f]{64}$/.test(headers.commit!)) return `\`${path}\`: a merge's \`commit\` is an id: 64 lowercase hex digits`;
+      break;
+    }
     case "edit":
     case "hide": {
       const lacks = needs("of");
@@ -193,6 +204,8 @@ export function fold(item: CommItem, file: CommFile, seq: number, at: number): v
       break;
     case "merge":
       item.state = "merged";
+      item.closedAt = at;
+      item.reason = null;
       break;
     case "label":
     case "unlabel":
@@ -203,4 +216,37 @@ export function fold(item: CommItem, file: CommFile, seq: number, at: number): v
       toggle(item.assignees, h.who!, file.kind === "assign");
       break;
   }
+}
+
+/// The file of the `merge` the server lands when candidate `candidate`, pinned for a pull request,
+/// is promoted: which candidate, the commit the base was moved to, and the base. The same bytes
+/// for the same candidate, so that the Worker can write the content before the repository lands
+/// the file that names it.
+export function mergeFile(candidate: number, commit: string, base: string): Uint8Array {
+  return new TextEncoder().encode(`kind: merge\ncandidate: ${candidate}\ncommit: ${commit}\nbase: ${base}\n\n`);
+}
+
+const CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+/// A ULID: 48 bits of milliseconds and 80 of `random`, in Crockford base 32, as a file of an issue
+/// or a pull request is named.
+export function ulidOf(ms: number, random: Uint8Array): string {
+  let out = "";
+  let time = ms;
+  for (let i = 0; i < 10; i++) {
+    out = CROCKFORD[time % 32] + out;
+    time = Math.floor(time / 32);
+  }
+  let bits = 0;
+  let held = 0;
+  for (const byte of random.subarray(0, 10)) {
+    held = (held << 8) | byte;
+    bits += 8;
+    while (bits >= 5) {
+      bits -= 5;
+      out += CROCKFORD[(held >> bits) & 31];
+    }
+    held &= (1 << bits) - 1;
+  }
+  return out;
 }

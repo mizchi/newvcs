@@ -704,7 +704,9 @@ in `nv team` (after the list).
   not promoted, is answered with that candidate and `again`, and no second
   `pinned` event (sixty-fourth round: it made a second candidate, and
   checkers following the events checked one commit twice).
-- **Check**: `POST /<o>/<r>/check/<n>?attempt=<name>&policy=<id>&outcome=pass|fail`,
+  With `pr=<n>` it is pinned for a pull request of `comm`: refused unless
+  that pull request is open and of `dev` into `main` (409; 404 where there
+  is none), and promoted, it merges it ([comm.md](comm.md#merging)).- **Check**: `POST /<o>/<r>/check/<n>?attempt=<name>&policy=<id>&outcome=pass|fail`,
   by a checker. Under the candidate's own policy, approved, on a
   candidate that is not stale and was not promoted, or refused (409); an
   attempt is recorded once, with who recorded it, and recorded again only
@@ -726,7 +728,11 @@ in `nv team` (after the list).
   is refused (409) with `main` where it was. Two promotions from the same
   tip advance it once: the second finds `main` moved. A promotion asked
   again after its answer was lost gets the receipt it had, and no second
-  event.
+  event. A candidate pinned for a pull request is refused here too if
+  the pull request was closed since; promoted, the same transaction lands
+  the server's `merge` on `comm`, and the receipt says `pr` and `merged`
+  (the ref, the commit and the file), both null for a candidate pinned
+  for none.
 - **Read**: `GET /<o>/<r>/candidate/<n>`, by any key that reads, gives the
   candidate as it was pinned (ref, source, commit, `expect`, policy, who
   pinned it and when), its checks (attempt, policy, outcome, the checker's

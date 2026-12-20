@@ -183,7 +183,7 @@ const PARAMETERS: Record<string, readonly string[]> = {
   "DELETE rule": [],
   "POST policy": [],
   "DELETE policy": [],
-  "POST pin": ["from", "commit", "expect", "policy"],
+  "POST pin": ["from", "commit", "expect", "policy", "pr"],
   "GET candidate": [],
   "POST check": ["attempt", "policy", "outcome"],
   "POST promote": [],
@@ -1581,7 +1581,9 @@ const worker = {
         const [commit, expect, policy] = ["commit", "expect", "policy"].map((k) => hex64(url.searchParams.get(k)));
         if (!refOk(arg) || !source || !refOk(source)) return json({ error: "a candidate is pinned for a ref, `from` another ref" }, 400);
         if (!commit || !expect || !policy) return json({ error: "`commit`, `expect` and `policy` are each an id: 64 lowercase hex digits" }, 400);
-        return answered(await repo.pin(who.admin ? null : who.hash, arg, source, commit, expect, policy));
+        const pr = url.searchParams.get("pr");
+        if (pr !== null && !/^[1-9][0-9]{0,15}$/.test(pr)) return json({ error: "a pull request is named by its number" }, 400);
+        return answered(await repo.pin(who.admin ? null : who.hash, arg, source, commit, expect, policy, pr === null ? null : Number(pr)));
       }
       if (what === "candidate" && request.method === "GET") {
         const id = candidateId();
@@ -1600,7 +1602,15 @@ const worker = {
       }
       if (what === "promote" && request.method === "POST") {
         const id = candidateId();
-        return id === null ? json({ error: "a candidate is named by its number" }, 400) : answered(await repo.promote(who.admin ? null : who.hash, id));
+        if (id === null) return json({ error: "a candidate is named by its number" }, 400);
+        // A candidate pinned for a pull request lands a `merge` on `comm` as it is promoted: its
+        // content is written first, so that nothing names it before it is there.
+        const merge = await repo.mergeFileOf(id);
+        if (merge) {
+          const key = `objects/${hex(blobId(merge))}`;
+          if (!(await env.OBJECTS.head(key))) await env.OBJECTS.put(key, merge);
+        }
+        return answered(await repo.promote(who.admin ? null : who.hash, id));
       }
       if (what === "say" && request.method === "POST") {
         const about = url.searchParams.get("candidate");

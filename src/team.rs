@@ -83,7 +83,8 @@ fn tip(at: &str, name: &str) -> Result<Option<String>> {
 /// Pin a commit of `from` (its tip, unless one is named) as a candidate for `target`, which is
 /// expected to stay where it is now until the candidate is promoted, to pass the checks of
 /// `policy`. The answer is the candidate's number. A later push to `from` is not this candidate.
-pub fn pin(url: &str, target: &str, from: &str, policy: &str, commit: Option<&str>) -> Result<(u64, String, String)> {
+/// Pinned for a pull request of `comm`, it merges that pull request as it is promoted.
+pub fn pin(url: &str, target: &str, from: &str, policy: &str, commit: Option<&str>, pr: Option<u64>) -> Result<(u64, String, String)> {
   let at = repository(url)?;
   id64(policy, "a policy")?;
   let expect = tip(&at, target)?.ok_or_else(|| format!("`{target}` is not a ref of {at}: a candidate is pinned for a ref that exists"))?;
@@ -94,7 +95,10 @@ pub fn pin(url: &str, target: &str, from: &str, policy: &str, commit: Option<&st
     }
     None => tip(&at, from)?.ok_or_else(|| format!("`{from}` is not a ref of {at}"))?,
   };
-  let query = format!("{at}/pin/{target}?from={from}&commit={commit}&expect={expect}&policy={policy}");
+  let mut query = format!("{at}/pin/{target}?from={from}&commit={commit}&expect={expect}&policy={policy}");
+  if let Some(pr) = pr {
+    query.push_str(&format!("&pr={pr}"));
+  }
   let (status, answer) = remote::send(("POST", &query), Some(b""))?;
   let pinned = answered("the server pinned nothing", status, &answer)?;
   let n = pinned["candidate"].as_u64().ok_or("the server's answer has no candidate in it")?;

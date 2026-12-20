@@ -28,8 +28,8 @@ import { eachEntry, MAX_FILES, MODE_DIR, MODE_GITLINK } from "./tree.ts";
 import { foldChanged, LIVE, refoldLive, spellChange, spellSets, type Sql, unspell } from "./live.ts";
 import { TAKEN_BACK } from "./body.ts";
 import { RPC_MAX, unframed } from "./steps.ts";
-import { objectId } from "./hash.ts";
-import { COMM, commChange, commPath, type CommFiles, type CommItem, fold } from "./comm.ts";
+import { blobId, objectId } from "./hash.ts";
+import { COMM, COMM_REF, commChange, commFile, commPath, type CommFiles, type CommItem, fold, mergeFile, ulidOf } from "./comm.ts";
 
 /// A commit's id, by the compiled BLAKE3: the JavaScript one is a twentieth of the speed, and a
 /// commit of a large message or many paths was hashed several times at that speed (round 32: 0.6 s
@@ -326,7 +326,7 @@ export class Repo extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS keys (label TEXT PRIMARY KEY, hash TEXT NOT NULL UNIQUE, may TEXT NOT NULL, made INTEGER NOT NULL) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS ref_rules (ref TEXT PRIMARY KEY, rule TEXT NOT NULL) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS policies (id TEXT PRIMARY KEY, made INTEGER NOT NULL) WITHOUT ROWID;
-      CREATE TABLE IF NOT EXISTS candidates (id INTEGER PRIMARY KEY AUTOINCREMENT, ref TEXT NOT NULL, source TEXT NOT NULL, commit_id TEXT NOT NULL, expect TEXT NOT NULL, policy TEXT NOT NULL, by TEXT NOT NULL, at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS candidates (id INTEGER PRIMARY KEY AUTOINCREMENT, ref TEXT NOT NULL, source TEXT NOT NULL, commit_id TEXT NOT NULL, expect TEXT NOT NULL, policy TEXT NOT NULL, by TEXT NOT NULL, at INTEGER NOT NULL, pr INTEGER);
       CREATE TABLE IF NOT EXISTS checks (candidate INTEGER NOT NULL, attempt TEXT NOT NULL, policy TEXT NOT NULL, outcome TEXT NOT NULL, checker TEXT NOT NULL, key TEXT, at INTEGER NOT NULL, PRIMARY KEY (candidate, attempt));
       CREATE TABLE IF NOT EXISTS promotions (candidate INTEGER PRIMARY KEY, receipt TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS stale (candidate INTEGER PRIMARY KEY);
@@ -357,6 +357,10 @@ export class Repo extends DurableObject<Env> {
            '$.reason', NULL)
          WHERE json_type(item, '$.at') IS NULL`,
       );
+    }
+    // A candidate made by an older build was pinned for no pull request.
+    if (this.ctx.storage.sql.exec("SELECT 1 FROM pragma_table_info('candidates') WHERE name = 'pr'").toArray().length === 0) {
+      this.ctx.storage.sql.exec("ALTER TABLE candidates ADD COLUMN pr INTEGER");
     }
     // The spellings of a ref kept under an older fold than this build's are folded again.
     refoldLive(this.ctx.storage.sql as unknown as Sql);
@@ -2491,8 +2495,9 @@ export class Repo extends DurableObject<Env> {
 
   /// Pin `commit` of `source` as a candidate for `ref`: the exact commit, the tip `ref` is expected
   /// to be at when it is promoted, and the check policy it is to pass under. A later push to
-  /// `source` is not this candidate; it is a later one's to pin.
-  pin(asker: string | null, ref: string, source: string, commit: string, expect: string, policy: string): Answer {
+  /// `source` is not this candidate; it is a later one's to pin. Pinned for pull request `pr` of
+  /// `comm`, open, from its head and for its base, its promotion merges it.
+  pin(asker: string | null, ref: string, source: string, commit: string, expect: string, policy: string, pr: number | null = null): Answer {
     this.schema();
     return this.ctx.storage.transactionSync(() => {
       this.hold(asker, "supervise");
@@ -2500,6 +2505,10 @@ export class Repo extends DurableObject<Env> {
       if (ref === source) return refusal(400, "a candidate comes from another ref than the one it is promoted to");
       if (this.rule(ref) === COMM) return refusal(409, `\`${ref}\` is under the rule \`comm\`: only pushes of new files of issues and pull requests move it`);
       if (sql.exec("SELECT 1 FROM policies WHERE id = ?", policy).toArray().length === 0) return refusal(409, `the check policy ${policy} is not approved here`);
+      if (pr !== null) {
+        const wrong = this.unmergeable(pr, source, ref);
+        if (wrong) return wrong;
+      }
       const at = sql.exec<{ tip: ArrayBuffer }>("SELECT tip FROM refs WHERE name = ?", ref).toArray()[0];
       if (!at) return refusal(409, this.unstarted(ref));
       if (hex(new Uint8Array(at.tip)) !== expect) return refusal(409, `\`${ref}\` is at ${hex(new Uint8Array(at.tip))}, not at the ${expect} expected`);
@@ -2517,29 +2526,61 @@ export class Repo extends DurableObject<Env> {
       // round: a pin sent twice made two candidates, and checkers checked one commit twice).
       const was = sql
         .exec<{ id: number }>(
-          "SELECT id FROM candidates WHERE ref = ? AND source = ? AND commit_id = ? AND expect = ? AND policy = ? AND by = ? AND id NOT IN (SELECT candidate FROM stale) AND id NOT IN (SELECT candidate FROM promotions) ORDER BY id DESC LIMIT 1",
+          "SELECT id FROM candidates WHERE ref = ? AND source = ? AND commit_id = ? AND expect = ? AND policy = ? AND by = ? AND pr IS ? AND id NOT IN (SELECT candidate FROM stale) AND id NOT IN (SELECT candidate FROM promotions) ORDER BY id DESC LIMIT 1",
           ref,
           source,
           commit,
           expect,
           policy,
           by,
+          pr,
         )
         .toArray()[0];
-      if (was) return { status: 200, body: { candidate: was.id, ref, source, commit, expect, policy, by, again: true } };
-      sql.exec("INSERT INTO candidates (ref, source, commit_id, expect, policy, by, at) VALUES (?, ?, ?, ?, ?, ?, ?)", ref, source, commit, expect, policy, by, Date.now());
+      if (was) return { status: 200, body: { candidate: was.id, ref, source, commit, expect, policy, by, pr, again: true } };
+      sql.exec("INSERT INTO candidates (ref, source, commit_id, expect, policy, by, at, pr) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", ref, source, commit, expect, policy, by, Date.now(), pr);
       const candidate = sql.exec<{ id: number }>("SELECT last_insert_rowid() AS id").toArray()[0]!.id;
-      const pinned = { candidate, ref, source, commit, expect, policy, by };
+      const pinned = { candidate, ref, source, commit, expect, policy, by, pr };
       const seq = this.event("pinned", pinned);
       return { status: 200, body: { ...pinned, event: seq } };
     });
+  }
+
+  /// Why pull request `pr` of `comm` is not one a candidate from `source` for `ref` merges, or
+  /// `null`: it is one, open, with that head and that base.
+  private unmergeable(pr: number, source: string, ref: string): Answer | null {
+    const [row] = this.ctx.storage.sql.exec<{ item: string }>("SELECT item FROM comm_items WHERE ref = ? AND number = ?", COMM_REF, pr).toArray();
+    if (!row || this.rule(COMM_REF) !== COMM) return refusal(404, `there is no pull request #${pr} here`);
+    const item = JSON.parse(row.item) as CommItem;
+    if (item.kind !== "pull") return refusal(409, `#${pr} is an issue: a candidate merges a pull request`);
+    if (item.state !== "open") return refusal(409, `#${pr} is ${item.state}: a candidate merges a pull request that is open`);
+    if (item.head !== source || item.base !== ref) return refusal(409, `#${pr} is \`${item.head}\` into \`${item.base}\`, and this candidate is \`${source}\` for \`${ref}\``);
+    return null;
+  }
+
+  /// The file of the `merge` that promoting this candidate lands on `comm`, where it was pinned for
+  /// a pull request and is not promoted yet: what the Worker writes before it asks for the promotion.
+  mergeFileOf(id: number): Uint8Array | null {
+    this.schema();
+    const sql = this.ctx.storage.sql;
+    const [c] = sql.exec<{ ref: string; commit_id: string; pr: number | null }>("SELECT ref, commit_id, pr FROM candidates WHERE id = ?", id).toArray();
+    if (!c || c.pr === null || sql.exec("SELECT 1 FROM promotions WHERE candidate = ?", id).toArray().length > 0) return null;
+    return mergeFile(id, c.commit_id, c.ref);
+  }
+
+  /// The newest candidate pinned for a pull request and not promoted: the one merging it promotes.
+  candidateFor(pr: number): { candidate: number; commit: string } | null {
+    this.schema();
+    const [c] = this.ctx.storage.sql
+      .exec<{ id: number; commit_id: string }>("SELECT id, commit_id FROM candidates WHERE pr = ? AND id NOT IN (SELECT candidate FROM promotions) ORDER BY id DESC LIMIT 1", pr)
+      .toArray();
+    return c ? { candidate: c.id, commit: c.commit_id } : null;
   }
 
   /// A candidate as it was pinned, the checks recorded on it, and its promotion if it had one.
   candidate(id: number): Answer {
     this.schema();
     const sql = this.ctx.storage.sql;
-    const c = sql.exec("SELECT id, ref, source, commit_id, expect, policy, by, at FROM candidates WHERE id = ?", id).toArray()[0];
+    const c = sql.exec("SELECT id, ref, source, commit_id, expect, policy, by, at, pr FROM candidates WHERE id = ?", id).toArray()[0];
     if (!c) return refusal(404, "no such candidate");
     // The newest checks, in the order they were recorded, and how many there are: what one answer
     // carries is bounded however many attempts a checker records (sixty-sixth round).
@@ -2594,7 +2635,7 @@ export class Repo extends DurableObject<Env> {
       this.hold(asker, "supervise");
       const sql = this.ctx.storage.sql;
       const c = sql
-        .exec<{ ref: string; source: string; commit_id: string; expect: string; policy: string }>("SELECT ref, source, commit_id, expect, policy FROM candidates WHERE id = ?", id)
+        .exec<{ ref: string; source: string; commit_id: string; expect: string; policy: string; pr: number | null }>("SELECT ref, source, commit_id, expect, policy, pr FROM candidates WHERE id = ?", id)
         .toArray()[0];
       if (!c) return refusal(404, "no such candidate");
       const done = sql.exec<{ receipt: string }>("SELECT receipt FROM promotions WHERE candidate = ?", id).toArray()[0];
@@ -2614,6 +2655,11 @@ export class Repo extends DurableObject<Env> {
       // No more than a push takes (fifty-sixth round: a promotion of 65,536 commits held every
       // request for 42 s), counted before a commit is decoded.
       if (to - from > PUSH_COMMITS_MAX) return refusal(413, farther(c.ref, to - from));
+      // Its pull request still open, as it was pinned: closed since, nothing moves.
+      if (c.pr !== null) {
+        const wrong = this.unmergeable(c.pr, c.source, c.ref);
+        if (wrong) return wrong;
+      }
       const ids = sql.exec<{ id: ArrayBuffer }>("SELECT id FROM history WHERE ref = ? AND seq > ? AND seq <= ? ORDER BY seq", c.source, from, to).toArray();
       const chain: Uint8Array[] = [];
       const changes: Commit["changes"][] = [];
@@ -2634,12 +2680,43 @@ export class Repo extends DurableObject<Env> {
       }
       const landed = this.accept(c.ref, at, unhexId(c.expect), null, chain.length, (i) => chain[i]!, (i) => changes[i]!, null, "updated", 0, previous, () => []);
       if (landed.status !== "updated" || landed.commit !== c.commit_id) throw new Error("a promotion landed on another commit than the candidate's");
-      const receipt = { candidate: id, ref: c.ref, from: c.expect, to: c.commit_id, seq: landed.seq, by: this.labelOf(asker), policy: c.policy };
+      const merged = c.pr === null ? null : this.landMerge(id, c.pr, c.commit_id, c.ref);
+      const receipt = { candidate: id, ref: c.ref, from: c.expect, to: c.commit_id, seq: landed.seq, by: this.labelOf(asker), policy: c.policy, pr: c.pr, merged };
       const seq = this.event("promoted", receipt);
       const answer = { ...receipt, event: seq };
       sql.exec("INSERT INTO promotions (candidate, receipt) VALUES (?, ?)", id, JSON.stringify(answer));
       return { status: 200, body: answer };
     });
+  }
+
+  /// The `merge` of pull request `pr` landed on `comm`, by the server, in the step of the promotion
+  /// that moved its base to `commit`: one commit on the tip `comm` has, adding one file, whose
+  /// content the Worker wrote before it asked (`mergeFileOf`), folded as a push's files are.
+  private landMerge(candidate: number, pr: number, commit: string, base: string): { ref: string; commit: string; path: string } {
+    const sql = this.ctx.storage.sql;
+    const at = sql.exec<{ tip: ArrayBuffer; seq: number }>("SELECT tip, seq FROM refs WHERE name = ?", COMM_REF).toArray()[0];
+    const [row] = sql.exec<{ dir: string }>("SELECT dir FROM comm_items WHERE ref = ? AND number = ?", COMM_REF, pr).toArray();
+    if (!at || !row) throw new Error(`the pull request #${pr} merged is not on \`${COMM_REF}\``);
+    const bytes = mergeFile(candidate, commit, base);
+    const now = Date.now();
+    const path = `${row.dir}/${ulidOf(now, crypto.getRandomValues(new Uint8Array(10)))}.md`;
+    // Read as every file of `comm` is: what the server writes, it can read.
+    const file = commFile(path, bytes, true);
+    if (typeof file === "string") throw new Error(file);
+    const content = blobId(bytes);
+    sql.exec("INSERT OR IGNORE INTO placed (id, pack, at, length) VALUES (?, NULL, 0, ?)", content, bytes.length);
+    const seconds = Math.floor(now / 1000);
+    const rest = new TextEncoder().encode(`author nv <nv@comm.invalid> ${seconds} +0000\ncommitter nv <nv@comm.invalid> ${seconds} +0000\n\nmerge #${pr}\n`);
+    const tip = new Uint8Array(at.tip);
+    const changes: Commit["changes"] = [{ path: new TextEncoder().encode(path), entry: { mode: 0o100644, id: content } }];
+    const made = encode({ parents: [tip], rest, changes });
+    const landed = this.accept(COMM_REF, at, tip, null, 1, () => made, () => changes, null, "updated", 0, idOf(made), () => [], {
+      submitted: () => made,
+      asker: null,
+      comm: { [path]: file },
+    });
+    if (landed.status !== "updated") throw new Error("the merge did not land on `comm`");
+    return { ref: COMM_REF, commit: landed.commit, path };
   }
 
   /// Something a supervisor says to a worker (by its key's label), about a candidate or not: what

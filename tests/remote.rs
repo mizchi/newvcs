@@ -15917,6 +15917,75 @@ fn issues_and_pull_requests_on_comm() {
   assert!(said.contains("9"), "{said}");
 }
 
+/// A pull request is merged by promotion (`docs/comm.md`, "Merging"): `nv pr pin` pins its head
+/// for its base under an approved policy, a checker checks it, and the supervisor's promotion moves
+/// the base and lands the server's `merge` on `comm` in the same step. Merged, it is not pinned
+/// for again.
+#[test]
+fn a_pull_request_is_merged_by_promoting_the_candidate_pinned_for_it() {
+  let Some((root, url)) = shared_file("comm-merge") else { return };
+  let Ok(admin) = std::env::var("NV_TOKEN") else {
+    eprintln!("NV_TOKEN is not set: the server's own key is needed to make keys");
+    return;
+  };
+  let server = std::env::var("NV_SERVER").unwrap();
+  let server = server.trim_end_matches('/');
+  let run = |who: &str, text: &str| script(&root, &format!("export NV_KEYS=\"$PWD/keys-{who}\"; unset NV_TOKEN; {text}"));
+  let ok = |who: &str, text: &str| {
+    let (code, said) = run(who, text);
+    assert_eq!(code, 0, "{who}: {text}: {said}");
+    said
+  };
+  ok("admin", &format!("printf '%s\\n' '{admin}' | $NV key {server}"));
+  for (label, may) in [("w", "worker"), ("c", "checker"), ("s", "supervisor")] {
+    let key = ok("admin", &format!("$NV grant {url} {label} {may} 2>/dev/null"));
+    ok(label, &format!("printf '%s' '{}' | $NV key {url} >/dev/null", key.trim()));
+  }
+  ok("admin", &format!("$NV team rule {url} comm comm"));
+  ok(
+    "admin",
+    &format!(
+      "$NV git init -q -b main m && printf '[checks.good]\\nrun = \"grep -q good f\"\\n' > m/nv.toml && echo good > m/f && $NV commit m first --no-checks >/dev/null && $NV remote m {url} main >/dev/null && $NV push m >/dev/null 2>&1"
+    ),
+  );
+  ok("admin", &format!("$NV team rule {url} main promoted"));
+  let policy = ok("admin", "$NV team policy m/nv.toml").trim().to_string();
+  ok("admin", &format!("$NV team approve {url} {policy}"));
+  ok(
+    "w",
+    &format!(
+      "$NV clone {url} main w >/dev/null 2>&1 && $NV trust w >/dev/null && $NV remote w {url} topic >/dev/null && echo 'good two' > w/f && $NV commit w two --no-checks >/dev/null && $NV push w >/dev/null 2>&1"
+    ),
+  );
+  assert_eq!(ok("w", &format!("$NV pr open {url} 'make f better' topic main 2>/dev/null")).trim(), "1");
+  assert_eq!(ok("w", &format!("$NV issue open {url} 'a bug' 2>/dev/null")).trim(), "2");
+  // An issue is not merged, nor is a worker's key what pins.
+  let (code, said) = run("s", &format!("$NV pr pin {url} 2 {policy} 2>&1"));
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("#2 is an issue"), "{said}");
+  let (code, said) = run("w", &format!("$NV pr pin {url} 1 {policy} 2>&1"));
+  assert_ne!(code, 0, "{said}");
+
+  // The candidate's number, and nothing else, on standard output.
+  let n = ok("s", &format!("$NV pr pin {url} 1 {policy} 2>pinned")).trim().to_string();
+  let said = std::fs::read_to_string(root.join("pinned")).unwrap();
+  assert!(said.contains("`topic` for `main`") && said.contains("merges #1"), "{said}");
+  ok("c", &format!("$NV team check {url} {n}"));
+  // Not merged before it is promoted.
+  assert!(ok("w", &format!("$NV pr show {url} 1 2>&1")).lines().nth(1).unwrap().contains("open"));
+  ok("s", &format!("$NV team promote {url} {n} 2>&1"));
+  ok("s", &format!("$NV clone {url} main look >/dev/null 2>&1"));
+  assert_eq!(std::fs::read_to_string(root.join("look/f")).unwrap(), "good two\n");
+  let shown = ok("w", &format!("$NV pr show {url} 1 2>&1"));
+  assert!(shown.lines().nth(1).unwrap().contains("merged"), "{shown}");
+  assert!(shown.contains("--- server, merge") && shown.contains(&format!("candidate: {n}")) && shown.contains("base: main"), "{shown}");
+  assert!(ok("w", &format!("$NV pr list {url} merged 2>&1")).contains("#1"));
+  // Merged, it is not pinned for again.
+  let (code, said) = run("s", &format!("$NV pr pin {url} 1 {policy} 2>&1"));
+  assert_ne!(code, 0, "{said}");
+  assert!(said.contains("#1 is merged"), "{said}");
+}
+
 /// Git clones and fetches from the server over smart HTTP (`docs/comm.md`, step 4), with real Git
 /// as the oracle: the history nv imported and pushed comes back with Git's own ids, whole by
 /// `fsck`; a fetch after a push brings the new commit and only what it changed; a key goes as a

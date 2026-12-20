@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { after, before, test } from "node:test";
-import { blobIdOf, encode, idOf, type Commit } from "../src/commit.ts";
+import { blobIdOf, encode, hex, idOf, type Commit } from "../src/commit.ts";
 import { bucket, registerWorkerd, storage, stub } from "./durable.ts";
 
 registerWorkerd();
@@ -233,10 +233,69 @@ test("gh is refused what the key may not do, and what this server does not answe
   const pull = JSON.parse(await ok(keys.carol!, "pr", "list", "-R", "o/r", "--state", "all", "--json", "number"))[0].number;
   const merge = await gh(keys.alice!, "pr", "merge", String(pull), "-R", "o/r", "--merge");
   assert.notEqual(merge.code, 0);
-  assert.match(merge.err, /merging a pull request is not built yet/);
+  // The pull request the tests before closed: only an open one is merged.
+  assert.match(merge.err, /#\d+ is closed: only an open pull request is merged/);
   const lock = await gh(keys.alice!, "issue", "lock", "1", "-R", "o/r");
   assert.notEqual(lock.code, 0);
   assert.match(lock.err, /an issue here is not locked/);
+});
+
+test("gh merges a pull request by promoting the candidate pinned for it, and only so", { skip }, async () => {
+  // `main` moved by promotion alone, `topic` a commit past it, a policy approved, and a worker,
+  // a checker and a supervisor.
+  const made: Record<string, string> = {};
+  for (const [label, may] of [["wendy", "worker"], ["chuck", "checker"], ["sam", "supervisor"]]) {
+    const r = await ask(`/o/m/keys/${label}?may=${may}`, { method: "POST" });
+    made[label] = ((await r.json()) as { key: string }).key;
+  }
+  const a = text("a\n");
+  const base = commit(null, [["a", a]]);
+  assert.equal((await ask("/o/m/push/main?after=0", { method: "POST", body: frame(base, a), key: made.wendy })).status, 200);
+  assert.equal((await ask("/o/m/rule/main?rule=promoted", { method: "POST" })).status, 200);
+  const b = text("b\n");
+  const next = commit(idOf(base), [["b", b]]);
+  assert.equal((await ask("/o/m/push/topic?after=0", { method: "POST", body: frame(next, b), key: made.wendy })).status, 200);
+  assert.equal((await ask("/o/m/rule/comm?rule=comm", { method: "POST" })).status, 200);
+  const policy = hex(blobIdOf(text("[checks.unit]\nrun = \"true\"\n")));
+  assert.equal((await ask(`/o/m/policy/${policy}`, { method: "POST" })).status, 200);
+  const n = (await ok(made.wendy!, "pr", "create", "-R", "o/m", "--head", "topic", "--base", "main", "-t", "add b", "-b", "")).trim().split("/").pop()!;
+  // Nothing pinned for it: nothing to merge, in words, and nothing moves.
+  const early = await gh(made.sam!, "pr", "merge", n, "-R", "o/m", "--merge");
+  assert.notEqual(early.code, 0);
+  assert.match(early.err, new RegExp(`no candidate is pinned for #${n}`));
+  const pinned = await ask(`/o/m/pin/main?from=topic&commit=${hex(idOf(next))}&expect=${hex(idOf(base))}&policy=${policy}&pr=${n}`, { method: "POST", key: made.sam });
+  assert.equal(pinned.status, 200, await pinned.clone().text());
+  const candidate = ((await pinned.json()) as { candidate: number }).candidate;
+  // Not checked yet: refused as a promotion would be.
+  const unchecked = await gh(made.sam!, "pr", "merge", n, "-R", "o/m", "--merge");
+  assert.notEqual(unchecked.code, 0);
+  assert.match(unchecked.err, /no check is recorded on the candidate/);
+  assert.equal((await ask(`/o/m/check/${candidate}?attempt=a1&policy=${policy}&outcome=pass`, { method: "POST", key: made.chuck })).status, 200);
+  // A squash would be other commits than the ones checked.
+  const squash = await gh(made.sam!, "pr", "merge", n, "-R", "o/m", "--squash");
+  assert.notEqual(squash.code, 0);
+  assert.match(squash.err, /as its head is, commit for commit/);
+  // A key that may not promote does not merge.
+  const worker = await gh(made.wendy!, "pr", "merge", n, "-R", "o/m", "--merge");
+  assert.notEqual(worker.code, 0);
+  assert.match(worker.err, /may .* not pin, promote or say anything/);
+  assert.equal(JSON.parse(await ok(made.wendy!, "pr", "view", n, "-R", "o/m", "--json", "state")).state, "OPEN");
+  await ok(made.sam!, "pr", "merge", n, "-R", "o/m", "--merge");
+  const view = JSON.parse(await ok(made.wendy!, "pr", "view", n, "-R", "o/m", "--json", "state,mergedAt,closed"));
+  assert.equal(view.state, "MERGED");
+  assert.equal(view.closed, true);
+  assert.ok(Date.parse(view.mergedAt) > 0, JSON.stringify(view));
+  assert.equal(((await (await ask("/o/m/refs/main")).json()) as { tip: string }).tip, hex(idOf(next)));
+  const rest = JSON.parse(await ok(made.wendy!, "api", `repos/o/m/pulls/${n}`));
+  assert.equal(rest.merged, true);
+  assert.equal(rest.merged_at, view.mergedAt);
+  // Merged, it is not merged again: `gh` says so itself, and the server refuses the mutation.
+  const again = await gh(made.sam!, "pr", "merge", n, "-R", "o/m", "--merge");
+  assert.match(again.err, /was already merged/);
+  const id = JSON.parse(await ok(made.wendy!, "pr", "view", n, "-R", "o/m", "--json", "id")).id;
+  const asked = await gh(made.sam!, "api", "graphql", "-f", `query=mutation { mergePullRequest(input: {pullRequestId: "${id}"}) { pullRequest { number } } }`);
+  assert.notEqual(asked.code, 0);
+  assert.match(asked.err + asked.out, new RegExp(`#${n} is merged: only an open pull request is merged`));
 });
 
 test("gh api reads issues over REST", { skip }, async () => {
