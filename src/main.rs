@@ -182,6 +182,7 @@ nv: an experiment in keeping Git's object ids without Git's storage
   nv issue|pr close|reopen <url-of-repository> <number>
   nv issue|pr label|unlabel|assign|unassign <url-of-repository> <number> <name>
   nv pr review <url-of-repository> <number> approve|request-changes|comment [<text>]
+  nv pr pin <url-of-repository> <number> <policy> [<commit>]
   nv issue|pr list <url-of-repository> [open|closed|merged|all]
   nv issue|pr show <url-of-repository> <number>
         Issues and pull requests, kept as files on the repository's ref
@@ -189,7 +190,10 @@ nv: an experiment in keeping Git's object ids without Git's storage
         server's own key). Each is one new file, landed on whatever the ref
         took meanwhile, with the label of the key that sent it; the server
         numbers each issue and pull request as it lands, and `open` prints
-        the number. A `commenter` key writes these and no code
+        the number. A `commenter` key writes these and no code. `pr pin`
+        pins a candidate of the pull request's head (its tip, unless a
+        commit is named) for its base, as `team pin` does; promoted, it
+        merges the pull request, and only so is one merged
   nv revoke <url-of-repository> <label>
         Take a key back
   nv keys <url-of-repository>
@@ -440,6 +444,17 @@ fn comm(args: &[String]) -> Result<()> {
       }
     }
     (_, ["show", url, n]) => print!("{}", comm::show(url, area, number(n)?)?),
+    (Area::Pull, ["pin", url, n, policy, commit @ ..]) if commit.len() <= 1 => {
+      let pr = number(n)?;
+      let (head, base) = comm::refs(url, pr)?;
+      let (c, commit, expect) = newvcs::team::pin(url, &base, &head, policy, commit.first().copied(), Some(pr))?;
+      eprintln!(
+        "candidate {c}: {} of `{head}` for `{base}`, which is to be at {} when it is promoted; promoted, it merges #{pr}",
+        &commit[..12],
+        &expect[..12]
+      );
+      println!("{c}");
+    }
     _ => return Err(wrong()),
   }
   Ok(())
@@ -472,7 +487,7 @@ fn team(args: &[String]) -> Result<()> {
       }
     }
     ["pin", url, target, from, policy, commit @ ..] if commit.len() <= 1 => {
-      let (n, commit, expect) = team::pin(url, target, from, policy, commit.first().copied())?;
+      let (n, commit, expect) = team::pin(url, target, from, policy, commit.first().copied(), None)?;
       eprintln!("candidate {n}: {} of `{from}` for `{target}`, which is to be at {} when it is promoted", &commit[..12], &expect[..12]);
       println!("{n}");
     }

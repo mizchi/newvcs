@@ -79,7 +79,9 @@ function fromId(id: unknown, kinds: string[]): { kind: string; parts: (string | 
 /// A file's header lines and its body: the header up to the first empty line, as `commFile`
 /// reads it, and every byte after that line.
 function split(path: string, bytes: Uint8Array): { kind: string; headers: Record<string, string>; body: string } | null {
-  const file = commFile(path, bytes);
+  // Read as it is on `comm`, where each file was checked as it came in: a `merge` there is the
+  // server's own, as no other writer's is taken.
+  const file = commFile(path, bytes, true);
   if (typeof file === "string") return null;
   let at = -1;
   for (let i = 0; i < bytes.length; i++) {
@@ -509,7 +511,7 @@ function itemObject(a: Ask, r: RepoAt, it: CommItem): Record<string, unknown> {
     isDraft: false,
     maintainerCanModify: false,
     merged: it.state === "merged",
-    mergedAt: null,
+    mergedAt: it.state === "merged" ? iso(it.closedAt) : null,
     mergedBy: null,
     mergeCommit: null,
     potentialMergeCommit: null,
@@ -798,6 +800,37 @@ async function closeOrReopen(a: Ask, id: unknown, kinds: string[], close: boolea
   return fresh(a, r, it.number);
 }
 
+/// Merged by promotion (`docs/comm.md`, "Merging"): the newest candidate pinned for the pull
+/// request is promoted with the asking key, and the server lands the `merge` on `comm` in the same
+/// step. Only as its head is, commit for commit: a squash or a rebase would land commits no check
+/// saw, and a message would be a commit of the server's own on the base.
+async function merge(a: Ask, i: Record<string, unknown>) {
+  const { kind, parts } = fromId(i.pullRequestId, ["PR"]);
+  const r = await a.repo(parts[0], parts[1]);
+  const it = await a.item(r, parts[2]);
+  if (kind !== "PR" || it.kind !== "pull") throw new GraphQLError(`Could not resolve to a node with the global id of '${String(i.pullRequestId).slice(0, 128)}'`, "NOT_FOUND");
+  if (it.state !== "open") throw new GraphQLError(`#${it.number} is ${it.state}: only an open pull request is merged`, "UNPROCESSABLE");
+  if (i.mergeMethod !== undefined && i.mergeMethod !== null && i.mergeMethod !== "MERGE")
+    throw new GraphQLError(`\`${it.base}\` takes the commits of \`${it.head}\` as its head is, commit for commit (MERGE): a squash or a rebase would land commits no check saw`, "UNPROCESSABLE");
+  for (const k of ["commitHeadline", "commitBody", "authorEmail"]) {
+    const v = i[k];
+    if (v !== undefined && v !== null && v !== "") throw new GraphQLError(`\`${k}\` is not taken: merging here lands the commits that were checked and writes no commit of its own`, "UNPROCESSABLE");
+  }
+  const c = await r.stub.candidateFor(it.number);
+  if (!c) throw new GraphQLError(`no candidate is pinned for #${it.number}: pin one (\`nv pr pin\`), have it checked, and merge again`, "UNPROCESSABLE");
+  if (i.expectedHeadOid !== undefined && i.expectedHeadOid !== null && i.expectedHeadOid !== c.commit)
+    throw new GraphQLError(`the candidate pinned for #${it.number} is ${c.commit}, not ${String(i.expectedHeadOid).slice(0, 64)}`, "UNPROCESSABLE");
+  const promoted = await a.host.self(
+    new Request(`https://nv.internal/${encodeURIComponent(r.owner)}/${encodeURIComponent(r.name)}/promote/${c.candidate}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${a.who.key}` },
+    }),
+  );
+  const said = (await promoted.json().catch(() => ({}))) as { error?: string };
+  if (promoted.status !== 200) throw new GraphQLError(said.error ?? `the promotion was refused (${promoted.status})`, promoted.status === 403 ? "FORBIDDEN" : "UNPROCESSABLE");
+  return { pullRequest: await fresh(a, r, it.number), clientMutationId: i.clientMutationId ?? null };
+}
+
 async function labelsChange(a: Ask, args: Record<string, unknown>, on: boolean) {
   const i = input(args);
   const { r, it } = await subject(a, i.labelableId);
@@ -963,8 +996,8 @@ const mutations: Record<string, FieldDef> = {
       return { pullRequestReview: reviewObject(a, r, full, full.reviews.find((f) => f.name === name)!), clientMutationId: i.clientMutationId ?? null };
     },
   },
-  mergePullRequest: { type: "MergePullRequestPayload", args: ["input"], resolve: refuse("merging a pull request is not built yet (`docs/comm.md`, \"Not built yet\")") },
-  enablePullRequestAutoMerge: { type: "MergePullRequestPayload", args: ["input"], resolve: refuse("merging a pull request is not built yet (`docs/comm.md`, \"Not built yet\")") },
+  mergePullRequest: { type: "MergePullRequestPayload", args: ["input"], resolve: (_p, args, a: Ask) => merge(a, input(args)) },
+  enablePullRequestAutoMerge: { type: "MergePullRequestPayload", args: ["input"], resolve: refuse("a pull request here is merged when its candidate is promoted, not on its own when checks pass: pin one (`nv pr pin`) and merge it once a check passed") },
   markPullRequestReadyForReview: { type: "UpdatePullRequestPayload", args: ["input"], resolve: refuse("a pull request here is never a draft") },
   convertPullRequestToDraft: { type: "UpdatePullRequestPayload", args: ["input"], resolve: refuse("a pull request here is never a draft") },
   deleteIssue: { type: "DeleteIssuePayload", args: ["input"], resolve: refuse("nothing on `comm` is removed: close it, or hide a comment") },
@@ -1281,7 +1314,7 @@ async function issueJson(a: Ask, r: RepoAt, it: CommItem, body?: string) {
     closed_at: it.state === "open" ? null : iso(it.closedAt),
     author_association: it.by === "server" ? "OWNER" : "COLLABORATOR",
     body: body ?? (await a.full(r, it.number)).body,
-    ...(pull ? { pull_request: { url: `${a.origin}/api/v3/repos/${r.full}/pulls/${it.number}`, html_url: html, merged_at: null } } : {}),
+    ...(pull ? { pull_request: { url: `${a.origin}/api/v3/repos/${r.full}/pulls/${it.number}`, html_url: html, merged_at: it.state === "merged" ? iso(it.closedAt) : null } } : {}),
   };
 }
 
@@ -1300,7 +1333,7 @@ async function pullJson(a: Ask, r: RepoAt, it: CommItem) {
     base: await side(it.base!),
     draft: false,
     merged: it.state === "merged",
-    merged_at: null,
+    merged_at: it.state === "merged" ? iso(it.closedAt) : null,
     merge_commit_sha: null,
     requested_reviewers: [],
   };

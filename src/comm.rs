@@ -197,6 +197,15 @@ pub fn review(url: &str, number: u64, verdict: &str, text: &str) -> Result<Strin
   Ok(tip)
 }
 
+/// A pull request's head and base, as it was opened: what a candidate that merges it is pinned
+/// from and for.
+pub fn refs(url: &str, number: u64) -> Result<(String, String)> {
+  let at = repository(url)?;
+  let item = item(&at, Area::Pull, number)?;
+  let side = |which: &str| item[which].as_str().map(str::to_string).ok_or_else(|| format!("the pull request names no {which}"));
+  Ok((side("head")?, side("base")?))
+}
+
 /// Every one of this kind, in a state or in any, a page at a time.
 pub fn list(url: &str, area: Area, state: Option<&str>) -> Result<Vec<serde_json::Value>> {
   let at = repository(url)?;

@@ -4,8 +4,9 @@ The five steps of the [order of work](#order-of-work) are built:
 the rule `comm` on the server with its checks, numbers and the label kept
 for each file; `nv issue` and `nv pr`; the server's listing;
 [`git clone` and `git fetch`](#through-git) from the server; and
-[`gh`](#through-gh) as a client of it. Merging a pull request and
-`git push` are not ([Not built yet](#not-built-yet)). Each part names the property in `AGENTS.md` it
+[`gh`](#through-gh) as a client of it. A pull request is
+[merged by promotion](#merging). `git push` is not built
+([Not built yet](#not-built-yet)). Each part names the property in `AGENTS.md` it
 leans on, and what it gives up.
 
 ```
@@ -16,6 +17,9 @@ nv issue comment <url> 1 'me too'
 nv issue label <url> 1 bug
 nv pr open <url> 'fix the crash' fix main 'closes #1' # prints 2
 nv pr review <url> 2 approve 'good'
+nv pr pin <url> 2 <policy>                          # a supervisor: prints the candidate, 3
+nv team check <url> 3                               # a checker
+nv team promote <url> 3                             # a supervisor: `main` takes `fix`, and #2 is merged
 nv issue close <url> 1
 nv issue list <url> [open|closed|merged|all]
 nv pr show <url> 2
@@ -101,7 +105,7 @@ Looks good, but the test does not cover the empty case.
 | `assign`, `unassign` | `who` (a key's label) | |
 | `review` | `verdict` (`approve`, `request-changes`, `comment`), `commit` | A review of the pull request at that commit. |
 | `hide` | `of` | Is to hide a comment from what is shown; the file stays. Not applied yet ([Not built yet](#not-built-yet)). |
-| `merge` | `commit` | Written by the server alone, as `base` takes `head` (below). A push that carries one is refused. |
+| `merge` | `candidate`, `commit` (where `base` was taken to), `base` | Written by the server alone, under the label `server`, as `base` takes `head` ([Merging](#merging)). A push that carries one is refused. |
 
 A kind a reader does not know is kept and passed over, so that later kinds
 do not break older readers. An `edit` never rewrites the file it edits:
@@ -177,17 +181,49 @@ A pull request names two refs of the same repository, `head` and `base`.
 Its `review` events name the commit they were made on, so a review of an
 older commit is known as one when `head` has moved.
 
-Not built yet. Merging is to be promotion (`docs/server.md`, "Promoting a candidate"): `base`
-takes the commits of `head` up to the candidate, as they are, in one
-transaction of the repository. In the same transaction the server lands a
-`merge` event on `comm`, which it writes itself under the label `server`.
-Both refs are in one repository's object, so the event and the move are
-one step: a pull request is never shown as merged when `base` did not
-move, nor the other way round. A merge asked again gets the receipt it
-had, as a promotion does.
-
 A `review` names the commit `head` was at when `nv pr review` asked the
 server; the server holds it to 64 hex digits, not to being on `head`.
+
+### Merging
+
+Merging is promotion ([server.md](server.md#promoting-a-candidate-mizchinewvcs98)),
+with `base` under the rule `promoted`. `nv pr pin <url> <n> <policy>
+[<commit>]` reads the pull request's refs and pins a candidate of
+`head` (its tip, unless a commit is named) for `base`, naming the pull
+request (`pr=<n>` on the pin). The server pins it only for a pull
+request that is open, of this `head` into this `base`, and only while
+`base` is under the rule `promoted`: merged says `head` was checked into
+`base`, which is not so of a ref any key that writes may move. A number
+that is an issue, or no pull request, is refused (409, 404). The candidate is
+checked as any is, and promoting it is the merge: `base` takes the
+commits of `head` up to the candidate, as they are, and in the same
+transaction the server lands a `merge` file on `comm`, written by
+itself under the label `server`, on whatever `comm` took meanwhile. Both
+refs are in one repository's object, so the file and the move are one
+step: a pull request is never shown as merged when `base` did not move,
+nor the other way round. The receipt says the pull request (`pr`) and
+where the `merge` landed (`merged`: the ref, the commit, the file); a
+merge asked again gets the receipt it had, as a promotion does, and
+`comm` does not move again.
+
+A pull request closed after its candidate was pinned is not merged, nor
+is one whose `base` was taken out of the rule `promoted` since: the
+promotion is refused (409) and nothing moves; reopened, or the rule put
+back, it can be.
+A merged pull request is not pinned for again. A candidate pinned with
+no pull request is promoted as before and merges nothing: a pull request
+of the same commits stays open until it is closed, or merged by a
+candidate pinned for it.
+
+The `merge` file's content is decided by the candidate (its number, its
+commit and `base`), so the Worker writes it to the bucket before it asks
+the repository to promote, and the repository records only that it may
+read it: nothing names a content before it is kept. The Worker says which
+content it wrote, and a candidate whose `merge` is not that one (pinned
+for a pull request after the Worker looked) is refused, to be asked
+again. A promotion that is
+then refused leaves that content in the bucket, which no repository may
+read, as a push refused after its contents were written does.
 
 ## Reading
 
@@ -328,8 +364,19 @@ each reviewer's latest verdict, whatever commit it was of, as GitHub
 counts it where stale approvals are not dismissed; each review still
 says its commit.
 
+`gh pr merge <n> --merge` promotes the newest candidate pinned for the
+pull request and not promoted ([Merging](#merging)), with the asking
+key, which has to be a supervisor's; what the promotion refuses (no
+check passed, `base` moved, the candidate stale) is the error `gh`
+shows. With no candidate pinned it is refused in words, saying to pin
+one. `--squash` and `--rebase` would land commits no check saw, and a
+subject or body would be a commit of the server's own on `base`: both
+are refused in words. `--match-head-commit` is held to the candidate's
+commit. `mergedAt` is when the `merge` landed; `mergedBy` and
+`mergeCommit` are null, as the server writes no merge commit.
+
 **Refused in words**, the query and the repository as they were:
-merging, auto-merge, drafts, requesting reviews, a review with comments
+merging other than by promotion, auto-merge, drafts, requesting reviews, a review with comments
 on lines, deleting an issue or a comment (nothing on `comm` is removed),
 locking, pinning, transferring, `gh label create`, who may be assigned or
 mentioned (`assignableUsers`; a key's label is given to `--assignee` as
@@ -421,6 +468,8 @@ through `nv push`.
    (above); `git push` is not.
 5. `/api/v3/` and the GraphQL `gh` sends: done ([above](#through-gh)),
    tested with the `gh` binary against the server.
+6. Merging by promotion ([above](#merging)): `nv pr pin`, the server's
+   `merge` on `comm` in the step that moves `base`, and `gh pr merge`.
 
 `nv issue show` and `list` show what others wrote without the control
 characters a terminal takes for commands (an escape, a carriage return,
@@ -433,8 +482,6 @@ server gives as something else is refused before the review is written.
 
 ## Not built yet
 
-- `merge`: merging a pull request by promotion, and the server's `merge`
-  event with it. A pull request is never shown as `merged` today.
 - `edit` lands and is kept, and changes the title it names; what
   `nv issue show` shows of a body is the first, with the edit after it
   (`gh` shows the body edited).
