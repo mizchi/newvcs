@@ -277,7 +277,12 @@ leaves it as it was. `gh issue close --reason` writes the reason
 (`completed`, `not-planned`, `duplicate`) on the `close`, as does a REST
 `PATCH` with `state_reason`. A REST `PATCH` of an issue takes its title,
 body, state, `state_reason`, labels and assignees, and refuses (422)
-anything else rather than answer as if it had been done. `gh`
+anything else rather than answer as if it had been done. Labels or
+assignees given as a whole set (REST `labels` and `assignees`, GraphQL
+`labelIds` and `assigneeIds`) are written as the `label`, `unlabel`,
+`assign` and `unassign` files that take the item, as it was read in the
+same request, to that set: a label another writer landed between that
+read and this write is kept, not taken off. `gh`
 shows a body with its last edit applied, and a comment named by a `hide`
 as hidden (`isMinimized`), where `nv issue show` shows the files.
 
@@ -318,7 +323,10 @@ pull request's commits are errors in words, and `additions`,
 commits `head` has that `base` has not is counted by walking `head`'s
 line, through the refs it was started on, until a commit of `base`'s
 line, 10,000 at most. A review names the
-commit given, or the tip of `head` when it asks.
+commit given, or the tip of `head` when it asks. `reviewDecision` is
+each reviewer's latest verdict, whatever commit it was of, as GitHub
+counts it where stale approvals are not dismissed; each review still
+says its commit.
 
 **Refused in words**, the query and the repository as they were:
 merging, auto-merge, drafts, requesting reviews, a review with comments
