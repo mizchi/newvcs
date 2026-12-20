@@ -8,6 +8,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
+import { zstdCompressSync } from "node:zlib";
 import { after, test } from "node:test";
 import { blobIdOf, encode, type Commit, unhex } from "../src/commit.ts";
 import { bucket, registerWorkerd, storage, stub } from "./durable.ts";
@@ -15,7 +16,7 @@ import { bucket, registerWorkerd, storage, stub } from "./durable.ts";
 registerWorkerd();
 const { Repo, ROW_MAX: ROW_MAX_ } = await import("../src/repo.ts");
 const worker = (await import("../src/index.ts")).default;
-const { command, GitRefusal, pkt, FLUSH, DELIM, gitHash } = await import("../src/git.ts");
+const { command, GitRefusal, pkt, FLUSH, DELIM, gitHash, readTogether } = await import("../src/git.ts");
 
 const ADMIN = "a-key-of-the-tests-own-not-a-secret";
 const objects = new Map<string, object>();
@@ -226,6 +227,36 @@ test("a Git tree is kept whole or not at all", () => {
   full = false;
   repo.gitKeep([], [{ sha, bytes }]);
   assert.deepEqual(repo.gitTrees([sha], 1 << 30)[0], bytes);
+});
+
+test("contents read together are held together by what they unpack to", () => {
+  const MiB = 1 << 20;
+  const at = (length: number, raw?: number) => ({ id: new Uint8Array(32), pack: new Uint8Array(32), at: 0, length, raw });
+  // Three of 8 MiB each, kept as zstd frames of a few hundred bytes: two at a time, not all three.
+  const framed = [at(300, 8 * MiB), at(300, 8 * MiB), at(300, 8 * MiB)];
+  assert.deepEqual(readTogether(framed, 16 * MiB).map((g) => g.length), [2, 1]);
+  // Kept as they are, by their length; and one larger than the budget is read by itself.
+  assert.deepEqual(readTogether([at(10 * MiB), at(10 * MiB), at(20 * MiB, 20 * MiB), at(1)], 16 * MiB).map((g) => g.length), [1, 1, 1, 1]);
+  assert.deepEqual(readTogether([at(1), at(2), at(3)], 16 * MiB).map((g) => g.length), [3]);
+});
+
+test("contents kept as zstd frames are cloned whole", async () => {
+  const bytes = (i: number) => {
+    const b = new Uint8Array(6 << 20).fill(0x5a);
+    b.set(text(`content ${i} `));
+    return b;
+  };
+  let parent: Uint8Array | null = null;
+  for (let i = 0; i < 3; i++) {
+    const c = encode({ parents: parent ? [parent] : [], rest: said(`big ${i}`), changes: [{ path: text(`f${i}`), entry: { mode: 0o100644, id: blobIdOf(bytes(i)) } }] });
+    const sent = cat(Uint8Array.of(1), u32(bytes(i).length), new Uint8Array(zstdCompressSync(bytes(i))));
+    const r = await ask(`/o/framed/push/main?after=${i}&z=1`, { method: "POST", body: frame(c, sent) });
+    assert.equal(r.status, 200, await r.clone().text());
+    parent = idOf(c);
+  }
+  await ok([...bearer, "clone", "-q", `http://127.0.0.1:${port}/o/framed`, "framed"]);
+  await ok(["-C", "framed", "fsck", "--strict", "--no-dangling"]);
+  assert.deepEqual(new Uint8Array(readFileSync(join(dir, "framed/f2"))), bytes(2));
 });
 
 test("a key goes as Basic's password, and with none Git is asked for one", async () => {

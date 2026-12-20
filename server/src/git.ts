@@ -205,20 +205,10 @@ class Deriving {
         throw new Error(`content ${hex(unknown.find((id) => !have.has(hex(id)))!)} is not in this repository`);
       }
       const streamed = placed.filter(streams);
-      let group: Placed[] = [];
-      let bytes = 0;
-      const flush = async () => {
+      for (const group of readTogether(placed.filter((c) => !streams(c)))) {
         const read = await this.r.read(group);
         for (const c of group) this.blob(c.id, read.get(hex(c.id))!);
-        group = [];
-        bytes = 0;
-      };
-      for (const c of placed.filter((c) => !streams(c))) {
-        if (group.length > 0 && bytes + c.length > READ_AT_ONCE) await flush();
-        group.push(c);
-        bytes += c.length;
       }
-      if (group.length > 0) await flush();
       for (const c of streamed) {
         const git = sha1.create();
         const own = blobHasher();
@@ -401,6 +391,26 @@ class Deriving {
 
 const streams = (c: Placed) => !c.pack && c.raw === undefined && c.length > STREAM_OVER;
 
+/// Contents read together, held together: as much as `READ_AT_ONCE` once unpacked, or one content
+/// by itself. A content kept as a zstd frame is counted at what it unpacks to, not what is stored.
+export function readTogether(placed: Placed[], budget = READ_AT_ONCE): Placed[][] {
+  const out: Placed[][] = [];
+  let group: Placed[] = [];
+  let bytes = 0;
+  for (const c of placed) {
+    const held = c.raw ?? c.length;
+    if (group.length > 0 && bytes + held > budget) {
+      out.push(group);
+      group = [];
+      bytes = 0;
+    }
+    group.push(c);
+    bytes += held;
+  }
+  if (group.length > 0) out.push(group);
+  return out;
+}
+
 function compare(a: Uint8Array, b: Uint8Array): number {
   for (let i = 0; i < Math.min(a.length, b.length); i++) if (a[i] !== b[i]) return a[i]! - b[i]!;
   return a.length - b.length;
@@ -574,20 +584,8 @@ async function* pack(d: Deriving, planned: Planned): AsyncGenerator<Uint8Array> 
       from++;
     }
   }
-  let group: Placed[] = [];
-  let bytes = 0;
-  const flush = async function* () {
-    const read = await d.r.read(group);
-    for (const c of group) {
-      const content = read.get(hex(c.id))!;
-      if (hex(blobId(content)) !== hex(c.id)) throw new Error(`content ${hex(c.id)} is not in the bucket as it was kept`);
-      yield await whole(KINDS.blob, content);
-    }
-    group = [];
-    bytes = 0;
-  };
-  for (const c of planned.blobs) {
-    if (streams(c)) {
+  for (const c of planned.blobs.filter(streams)) {
+    {
       yield out(entryHead(KINDS.blob, c.length));
       const own = blobHasher();
       const reader = (await d.r.direct(c)).pipeThrough(
@@ -599,13 +597,16 @@ async function* pack(d: Deriving, planned: Planned): AsyncGenerator<Uint8Array> 
         yield out(value);
       }
       if (hex(own.digest()) !== hex(c.id)) throw new Error(`content ${hex(c.id)} is not in the bucket as it was kept`);
-      continue;
     }
-    if (group.length > 0 && bytes + c.length > READ_AT_ONCE) yield* flush();
-    group.push(c);
-    bytes += c.length;
   }
-  if (group.length > 0) yield* flush();
+  for (const group of readTogether(planned.blobs.filter((c) => !streams(c)))) {
+    const read = await d.r.read(group);
+    for (const c of group) {
+      const content = read.get(hex(c.id))!;
+      if (hex(blobId(content)) !== hex(c.id)) throw new Error(`content ${hex(c.id)} is not in the bucket as it was kept`);
+      yield await whole(KINDS.blob, content);
+    }
+  }
   yield sum.digest();
 }
 
