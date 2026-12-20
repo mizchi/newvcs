@@ -113,6 +113,7 @@ import compiledUnpacker from "./unpacker.wasm";
 import { dirsOf, KIND_TREE, knownTree, MAX_FILES, MODE_DIR, MODE_GITLINK, scanTree, type Tree } from "./tree.ts";
 import { contentSaid, dotfile, pathSaid } from "./fsck.ts";
 import { advertisement, command, fetchPack, GitRefusal, lsRefs, type Reading, refusal } from "./git.ts";
+import { ghAnswer } from "./gh.ts";
 
 
 export { Repo };
@@ -1301,7 +1302,7 @@ async function gunzip(bytes: Uint8Array, max: number): Promise<Uint8Array> {
   return out;
 }
 
-export default {
+const worker = {
   async fetch(request: Request, given: Env): Promise<Response> {
     const env: Env = { ...given, OBJECTS: answering(given.OBJECTS) };
     const url = new URL(request.url);
@@ -1310,6 +1311,32 @@ export default {
       parts = url.pathname.split("/").filter(Boolean).map(decodeURIComponent);
     } catch {
       return json({ error: "a part of that address is not a well-formed escape" }, 400);
+    }
+    // `gh`, as it asks a GitHub Enterprise host (`docs/comm.md`, "Through `gh`"): the owner `api`
+    // is its, and names no repository.
+    if (parts[0] === "api") {
+      const admin = (env as { NV_ADMIN?: string }).NV_ADMIN ?? "";
+      if (admin.length < ADMIN_AT_LEAST) return json({ message: `this server was given no key of its own (the secret NV_ADMIN, ${ADMIN_AT_LEAST} characters or more): it takes nothing until it has one` }, 503);
+      const repos = env.REPO as unknown as DurableObjectNamespace<Repo>;
+      try {
+        return await ghAnswer(request, url, {
+          stub: (owner, name) => (naming(owner, name) ? repos.get(repos.idFromName(`${owner}/${name}`)) : null),
+          index: repos.get(repos.idFromName(KEY_INDEX)),
+          read: (placed) => read(env, placed),
+          self: (asked) => worker.fetch(asked, given),
+          body: (asked, max) => readBody(asked, { ...BODY, max }),
+          who: async (key) => {
+            const hash = await keyHash(key);
+            return { admin: hash === (await adminHash(admin)), hash };
+          },
+        });
+      } catch (error) {
+        if (error instanceof BodyRefused) return json({ message: error.message }, error.status);
+        if (error instanceof Busy || error instanceof Unavailable || passing(error)) {
+          return new Response(JSON.stringify({ message: error instanceof Error ? error.message : String(error) }), { status: 503, headers: { "content-type": "application/json", "retry-after": "1" } });
+        }
+        throw error;
+      }
     }
     const [owner, repository, what] = parts;
     // An owner or a repository is one part of the address: a `/` spelled `%2F` would make two addresses one repository.
@@ -2386,3 +2413,4 @@ export default {
     }
   },
 } satisfies ExportedHandler<Env>;
+export default worker;

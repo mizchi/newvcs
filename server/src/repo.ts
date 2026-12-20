@@ -335,6 +335,7 @@ export class Repo extends DurableObject<Env> {
       CREATE UNIQUE INDEX IF NOT EXISTS comm_items_dir ON comm_items (ref, dir);
       CREATE TABLE IF NOT EXISTS comm_files (ref TEXT NOT NULL, path TEXT NOT NULL, number INTEGER NOT NULL, seq INTEGER NOT NULL, kind TEXT NOT NULL, by TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (ref, path)) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS comm_files_number ON comm_files (ref, number, seq, path);
+      CREATE TABLE IF NOT EXISTS comm_labels (ref TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY (ref, name)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS scopes (ref TEXT NOT NULL, by TEXT NOT NULL, path TEXT NOT NULL, ttl INTEGER NOT NULL, active INTEGER NOT NULL, PRIMARY KEY (ref, by, path)) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS scopes_by ON scopes (by, ref);
       CREATE TABLE IF NOT EXISTS git_of (id BLOB PRIMARY KEY, sha BLOB NOT NULL, kind INTEGER NOT NULL, tree BLOB) WITHOUT ROWID;
@@ -2224,11 +2225,16 @@ export class Repo extends DurableObject<Env> {
             opened: seq,
             updated: seq,
             comments: 0,
+            at,
+            changed: at,
+            closedAt: null,
+            reason: null,
           };
           items.set(dir, item);
         } else {
           item = itemOf(dir);
-          fold(item, file, seq);
+          fold(item, file, seq, at);
+          if (file.kind === "label") sql.exec("INSERT OR IGNORE INTO comm_labels (ref, name) VALUES (?, ?)", ref, file.headers.name!);
         }
         sql.exec("INSERT INTO comm_files (ref, path, number, seq, kind, by, at) VALUES (?, ?, ?, ?, ?, ?, ?)", ref, path, item.number, seq, file.kind, by, at);
       }
@@ -2293,6 +2299,92 @@ export class Repo extends DurableObject<Env> {
       .toArray()
       .map(({ id, ...f }) => ({ ...f, id: hex(new Uint8Array(id)) }));
     return { ...(JSON.parse(row.item) as CommItem), files };
+  }
+
+  /// A page of the issues or the pull requests of a ref under the rule `comm`, as `gh` asks for
+  /// them: in some states, newest or oldest first from past a number, and where asked, only those
+  /// with a label, opened by a label or assigned to one; with how many there are in all. Those of
+  /// a label, an author or an assignee, and the count, are found by looking at every item of the
+  /// kind (`docs/comm.md`, "Through `gh`"). `null` for a ref that is not under the rule.
+  commList(
+    ref: string,
+    q: {
+      kind: "issue" | "pull" | null;
+      states: string[];
+      desc: boolean;
+      from: number | null;
+      skip?: number;
+      first: number;
+      label: string | null;
+      by: string | null;
+      assignee: string | null;
+      head?: string | null;
+      base?: string | null;
+    },
+  ): { items: CommItem[]; more: boolean; total: number } | null {
+    this.schema();
+    if (this.rule(ref) !== COMM) return null;
+    const sql = this.ctx.storage.sql;
+    const where = ["ref = ?", `state IN (${q.states.map(() => "?").join(", ") || "NULL"})`];
+    const args: unknown[] = [ref, ...q.states];
+    if (q.kind !== null) (where.push("kind = ?"), args.push(q.kind));
+    if (q.head) (where.push("json_extract(item, '$.head') = ?"), args.push(q.head));
+    if (q.base) (where.push("json_extract(item, '$.base') = ?"), args.push(q.base));
+    if (q.label !== null) (where.push("EXISTS (SELECT 1 FROM json_each(item, '$.labels') WHERE value = ?)"), args.push(q.label));
+    if (q.assignee !== null) (where.push("EXISTS (SELECT 1 FROM json_each(item, '$.assignees') WHERE value = ?)"), args.push(q.assignee));
+    if (q.by !== null) (where.push("json_extract(item, '$.by') = ?"), args.push(q.by));
+    const total = sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM comm_items WHERE ${where.join(" AND ")}`, ...args).toArray()[0]!.n;
+    const page = q.from === null ? where : [...where, q.desc ? "number < ?" : "number > ?"];
+    const pageArgs = q.from === null ? args : [...args, q.from];
+    const rows = sql
+      .exec<{ item: string }>(`SELECT item FROM comm_items WHERE ${page.join(" AND ")} ORDER BY number ${q.desc ? "DESC" : "ASC"} LIMIT ? OFFSET ?`, ...pageArgs, q.first + 1, q.skip ?? 0)
+      .toArray()
+      .map((row) => JSON.parse(row.item) as CommItem);
+    return { items: rows.slice(0, q.first), more: rows.length > q.first, total };
+  }
+
+  /// How many commits of `head`'s line `base` does not have: counted back from `head`'s tip to
+  /// the first `base` has, at most `max` of them (`null` past that, or for a ref that is not).
+  ahead(head: string, base: string, max: number): number | null {
+    this.schema();
+    const sql = this.ctx.storage.sql;
+    if (!this.head(head) || !this.head(base)) return null;
+    let n = 0;
+    for (const row of sql.exec<{ id: ArrayBuffer }>("SELECT id FROM history WHERE ref = ? ORDER BY seq DESC LIMIT ?", head, max + 1).toArray()) {
+      if (sql.exec("SELECT 1 FROM history WHERE ref = ? AND id = ? LIMIT 1", base, row.id).toArray().length > 0) return n;
+      if (++n > max) return null;
+    }
+    return n;
+  }
+
+  /// The labels ever put on an issue or a pull request of a ref under the rule `comm`, by name.
+  commLabels(ref: string): string[] | null {
+    this.schema();
+    if (this.rule(ref) !== COMM) return null;
+    return this.ctx.storage.sql.exec<{ name: string }>("SELECT name FROM comm_labels WHERE ref = ? ORDER BY name", ref).toArray().map((r) => r.name);
+  }
+
+  /// The label a key has here, if it has one.
+  labelFor(hash: string): string | null {
+    this.schema();
+    return this.ctx.storage.sql.exec<{ label: string }>("SELECT label FROM keys WHERE hash = ?", hash).toArray()[0]?.label ?? null;
+  }
+
+  /// On the object that holds every repository's grants (`KEY_INDEX`): the repositories a key is
+  /// granted in, at most `max` of them.
+  reposOf(hash: string, max: number): string[] {
+    const sql = this.ctx.storage.sql;
+    sql.exec("CREATE TABLE IF NOT EXISTS claims (hash TEXT NOT NULL, repo TEXT NOT NULL, may TEXT NOT NULL, PRIMARY KEY (hash, repo, may)) WITHOUT ROWID");
+    return sql.exec<{ repo: string }>("SELECT DISTINCT repo FROM claims WHERE hash = ? ORDER BY repo LIMIT ?", hash, max).toArray().map((r) => r.repo);
+  }
+
+  /// On the object that holds every repository's grants (`KEY_INDEX`): whether a key is granted
+  /// anything anywhere, asked before the body of a request that names its repository inside it is
+  /// read (`/api/graphql`).
+  known(hash: string): boolean {
+    const sql = this.ctx.storage.sql;
+    sql.exec("CREATE TABLE IF NOT EXISTS claims (hash TEXT NOT NULL, repo TEXT NOT NULL, may TEXT NOT NULL, PRIMARY KEY (hash, repo, may)) WITHOUT ROWID");
+    return sql.exec("SELECT 1 FROM claims WHERE hash = ? LIMIT 1", hash).toArray().length > 0;
   }
 
   /// Put a ref under a rule, or take it from under one (`null`). A ref with no commit is not put

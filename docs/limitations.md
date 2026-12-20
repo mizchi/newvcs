@@ -34,7 +34,10 @@
   one request. Issues and pull requests are kept on a ref under the rule
   [`comm`](comm.md) and written with `nv issue` and `nv pr`, but a pull
   request is not merged through them, a `hide` is kept but hides nothing
-  from `show`, and `gh` cannot speak to the server. Any key that may comment may close or label any issue:
+  from `show`. `gh` speaks to the server as to GitHub Enterprise
+  ([comm.md](comm.md#through-gh)) for issues and pull requests, but not
+  for a pull request's diff or files, `gh issue status`, `gh pr status`,
+  free-text search, merging or anything that removes. Any key that may comment may close or label any issue:
   who opened one does not own it.
 
 - A deployed server has not been measured, nor checked by anyone but its
