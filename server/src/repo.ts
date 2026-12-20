@@ -23,7 +23,7 @@
 // tip, so a writer a million commits behind costs what one at the tip does.
 
 import { DurableObject } from "cloudflare:workers";
-import { type Commit, decode, encode, folded, gitCommitBytes, hex, MAX_PATH, MODE_LINK, movedOnto, nameText, parentOf, pathOk, refBeside, restOf, unsigned } from "./commit.ts";
+import { changesOf, type Commit, decode, encode, folded, gitCommitBytes, hex, MAX_PATH, MODE_LINK, movedOnto, nameText, parentOf, pathOk, refBeside, restOf, unsigned } from "./commit.ts";
 import { eachEntry, MAX_FILES, MODE_DIR, MODE_GITLINK } from "./tree.ts";
 import { foldChanged, LIVE, refoldLive, spellChange, spellSets, type Sql, unspell } from "./live.ts";
 import { TAKEN_BACK } from "./body.ts";
@@ -213,6 +213,10 @@ export const SCOPE_REFS = 64;
 
 /// A path's entry, as a pusher states it and as the server knows it.
 export type Stated = { mode: number; id: string };
+/// What a path of a pull request was or is: nothing, or an entry; a file found in a directory set
+/// whole has `within`, the tree whose entry says its mode.
+export type PullSide = { mode: number; id: string; within: string | null } | null;
+export type PullChange = { path: string; old: PullSide; new: PullSide };
 /// What a pusher says of the paths it changes that `.gitattributes` merges by union: each one's
 /// entry at the push's base, and the `.gitattributes` files above it there (`null`: none).
 export type Attested = { union: { path: string; base: Stated | null }[]; attributes: { path: string; entry: Stated | null }[] };
@@ -1365,7 +1369,7 @@ export class Repo extends DurableObject<Env> {
   /// directory above it says, and below a directory set whole, the directory's tree; where the
   /// ref's own history says nothing, what the ref was started on. `null` where nothing was there,
   /// `undefined` where it cannot be known. `set` where the path itself was set as a directory.
-  private entryOf(ref: string, path: string, seq: number, depth = 0): { mode: number; id: Uint8Array; set: boolean } | null | undefined {
+  private entryOf(ref: string, path: string, seq: number, depth = 0): { mode: number; id: Uint8Array; set: boolean; within?: Uint8Array } | null | undefined {
     const sql = this.ctx.storage.sql;
     const [indexed] = sql.exec<{ since: number }>("SELECT since FROM indexed WHERE ref = ?", ref).toArray();
     if (!indexed || indexed.since !== 0) return undefined;
@@ -1399,12 +1403,13 @@ export class Repo extends DurableObject<Env> {
       return sql.exec("SELECT 1 FROM history WHERE ref = ? AND seq = 0", ref).toArray().length === 0 ? null : undefined;
     }
     if (best.mode === null || best.id === null) return null;
-    let entry = { mode: best.mode, id: new Uint8Array(best.id), set: best.n === parts.length && best.mode === MODE_DIR };
+    let entry: { mode: number; id: Uint8Array; set: boolean; within?: Uint8Array } = { mode: best.mode, id: new Uint8Array(best.id), set: best.n === parts.length && best.mode === MODE_DIR };
     for (let n = best.n; n < parts.length; n++) {
       if (entry.mode !== MODE_DIR) return null;
       const [row] = sql.exec<{ child: ArrayBuffer; dir: number }>("SELECT child, dir FROM tree_entries WHERE tree = ? AND name = ?", entry.id, parts[n]!).toArray();
       if (!row) return null;
-      entry = { mode: row.dir === 1 ? MODE_DIR : row.dir === 2 ? MODE_GITLINK : 0o100644, id: new Uint8Array(row.child), set: false };
+      // A file's mode is not kept in the table: `within` names the tree that has it.
+      entry = { mode: row.dir === 1 ? MODE_DIR : row.dir === 2 ? MODE_GITLINK : 0o100644, id: new Uint8Array(row.child), set: false, ...(row.dir === 0 ? { within: entry.id } : {}) };
     }
     return entry.mode !== MODE_DIR && setBelow(best.seq) ? null : entry;
   }
@@ -2385,6 +2390,57 @@ export class Repo extends DurableObject<Env> {
       }
     }
     return n;
+  }
+
+  /// What a pull request of `head` into `base` changes, as Git's `base...head` has it: each path
+  /// the commits of `head` that `base` does not have changed, and each directory above one, with
+  /// what it was where `head` left `base` (the newest commit of `head`'s line on `base`'s) and
+  /// what it is at `head`'s tip. A directory set whole is said as its tree, for the asker to
+  /// open; a file found in one has `within`, the tree whose entry has its mode. Refused, in
+  /// words, where the two share no commit, where `head` has more than `maxCommits` commits or
+  /// its commits change more than `maxPaths` paths, and where what a path was is not known.
+  pullChanges(head: string, base: string, maxCommits: number, maxPaths: number): { changes: PullChange[] } | { why: string } {
+    this.schema();
+    const sql = this.ctx.storage.sql;
+    const heads = this.lineOf(head);
+    const bases = this.lineOf(base);
+    if (!heads) return { why: `there is no ref \`${head}\`` };
+    if (!bases) return { why: `there is no ref \`${base}\`` };
+    const onBase = (id: ArrayBuffer) => bases.some((s) => sql.exec("SELECT 1 FROM history WHERE ref = ? AND id = ? AND seq BETWEEN ? AND ? LIMIT 1", s.ref, id, s.lo, s.hi).toArray().length > 0);
+    // The commits of `head` that `base` does not have, newest first, and where it left `base`.
+    const ahead: ArrayBuffer[] = [];
+    let left: { ref: string; seq: number } | null = null;
+    found: for (const s of heads) {
+      for (const row of sql.exec<{ seq: number; id: ArrayBuffer }>("SELECT seq, id FROM history WHERE ref = ? AND seq BETWEEN ? AND ? ORDER BY seq DESC LIMIT ?", s.ref, s.lo, s.hi, maxCommits + 1 - ahead.length).toArray()) {
+        if (onBase(row.id)) {
+          left = { ref: s.ref, seq: row.seq };
+          break found;
+        }
+        ahead.push(row.id);
+        if (ahead.length > maxCommits) return { why: `\`${head}\` has more than ${maxCommits.toLocaleString("en-US")} commits \`${base}\` does not: what they change is not worked out here` };
+      }
+    }
+    if (!left) return { why: `\`${head}\` and \`${base}\` have no commit in common: there is nothing to compare its changes with` };
+    const tip = heads[0]!;
+    const paths = new Set<string>();
+    for (const id of ahead) {
+      const bytes = this.commit(new Uint8Array(id));
+      if (!bytes) return { why: "a commit of the pull request's head is not in the repository" };
+      for (const change of changesOf(bytes)) {
+        const parts = nameText.decode(change.path).split("/");
+        for (let n = 1; n <= parts.length; n++) paths.add(parts.slice(0, n).join("/"));
+        if (paths.size > maxPaths) return { why: `the commits of \`${head}\` change more than ${maxPaths.toLocaleString("en-US")} paths: what they change is not worked out here` };
+      }
+    }
+    const side = (e: { mode: number; id: Uint8Array; within?: Uint8Array } | null): PullSide => (e ? { mode: e.mode, id: hex(e.id), within: e.within ? hex(e.within) : null } : null);
+    const changes: PullChange[] = [];
+    for (const path of paths) {
+      const was = this.entryOf(left.ref, path, left.seq);
+      const is = this.entryOf(tip.ref, path, tip.hi);
+      if (was === undefined || is === undefined) return { why: `what \`${path}\` was is not known to this server: the history of \`${was === undefined ? left.ref : tip.ref}\` before it was first pushed here is not in its index` };
+      changes.push({ path, old: side(was), new: side(is) });
+    }
+    return { changes };
   }
 
   /// Where a ref's line lies, newest first: the ref up to its tip, and each ref it was started on,

@@ -74,3 +74,15 @@ test("a commit of the chain that does not change a path merges it no more", () =
   // Each commit that does change it counts, as before.
   assert.equal(mergeBytes([{ ...path, chain: ["log", null, "log"] }], size), 1600);
 });
+
+test("the line diff is the one nv git diff prints: Git's lines, Git's hunks", () => {
+  const decode = (b: Uint8Array) => new TextDecoder().decode(b);
+  const a = Array.from({ length: 12 }, (_, i) => `line ${i + 1}\n`).join("");
+  const b = a.replace("line 2\n", "two\n").replace("line 12\n", "twelve");
+  assert.equal(
+    decode(merger.hunks(text(a), text(b))),
+    "@@ -1,5 +1,5 @@\n line 1\n-line 2\n+two\n line 3\n line 4\n line 5\n@@ -9,4 +9,4 @@ line 8\n line 9\n line 10\n line 11\n-line 12\n+twelve\n\\ No newline at end of file\n",
+  );
+  assert.equal(decode(merger.hunks(text(""), text("x\ny\n"))), "@@ -0,0 +1,2 @@\n+x\n+y\n");
+  assert.equal(decode(merger.hunks(text("same\n"), text("same\n"))), "");
+});

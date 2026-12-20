@@ -287,7 +287,7 @@ of more than 1 MiB, 100,000 tokens, 24 levels, 50,000 fields once its
 fragments are spread (counted as it is checked: fragments that spread
 one another twice over are a billion fields from a few lines) or 100,000
 values answered is refused, and so is a directive or a subscription. A field it has but
-does not answer (a pull request's files) is an error at that field, in
+does not answer (a pull request's commits) is an error at that field, in
 words, with the rest answered. `/api/v3/meta` says the server is GitHub
 Enterprise Server 3.17.0, which is what `gh` decides from that projects
 (classic) and its newer search are not there.
@@ -355,10 +355,57 @@ answered for the words `gh` writes into it (`repo:`, `is:`, `state:`,
 `label:`, `author:`, `assignee:`, `sort:created-…`); a search with free
 text (`--search crash`) is refused.
 
-**A pull request's code is not compared.** The server does not diff a
-head against its base, so `gh pr diff` is 406, `files` and the list of a
-pull request's commits are errors in words, and `additions`,
-`deletions` and `changedFiles` are null, which `gh` shows as 0. How many
+**A pull request's code is compared as Git compares it.** What `gh pr
+diff` prints, the `files`, `additions`, `deletions` and `changedFiles`
+of a pull request, and REST's `pulls/<n>` with `Accept: ...diff`,
+`pulls/<n>` and `pulls/<n>/files`, are Git's `git diff base...head`: the
+head's tip against the newest commit of `head`'s line that is on
+`base`'s, found by walking `head`'s line as its commits are counted
+below. The repository's object takes the paths that the head's commits
+since then changed, from those commits alone, and each directory on the
+way to one, and says what each was there and is at the tip
+(`pullChanges` in `server/src/repo.ts`). The Worker opens what was set
+whole a level at a time, leaving closed what is the same on both sides,
+reads each content and holds it to its id, and diffs it with nv's own
+line diff (`src/textdiff.rs`, compiled into `server/merger`): Git's
+choice of lines and Git's hunks, so the bytes are the ones `git diff` and
+`nv git diff` print. Names are quoted as Git quotes them by default,
+Git's id of each side is worked out for the `index` lines, a file become
+a link is shown removed and added, and a submodule as `Subproject
+commit`. A test builds one history in nv and in Git (a file edited at
+two ends, one removed, one added, a mode changed, a binary file, a link
+retargeted, a file become a link, a name with a space and one beyond
+ASCII, a file without a last line end, a submodule moved, a directory
+set whole and files below it changed after it) and compares `gh pr
+diff` with `git diff main...topic` byte for byte, and the counts with
+`git diff --numstat`. What it costs is the head's commits and the files
+they changed: never the tree, nor the base's history. A pull request of
+1,000 files of 200 lines, each with a line changed, in a tree of 20,000
+files, took 397 and 415 ms on `cf dev` in two runs (medians of 7, a
+4-core Linux VM; in a run with each step timed, reading the 2,000
+contents was 200 ms of it, the repository's object 100 ms, the diffs
+30 ms) and 344 ms in node's stand-in; one file of 58,000 lines with 100
+of them changed took 53 and 59 ms, and 26 ms. It is worked out once for a request, whatever
+fields ask for it, and is not kept.
+
+It is refused in words where it is not worked out, and then `additions`,
+`deletions` and `changedFiles` are null (which `gh` shows as 0): where
+`head` and `base` share no commit, where `head` has more than 10,000
+commits `base` has not, where those change more than 20,000 paths
+(directories on the way counted), 3,000 files, or files in 4,096
+directories, where the contents to compare are more than 16 MiB, and
+where what a path was is not in the server's index of a ref. The commits
+of a pull request as patches (`gh pr diff --patch`) are refused, and so
+is which commits it has. Not done yet: a file moved is a removal and an
+addition, where Git, which looks for renames by default, shows a rename;
+`.gitattributes` is not read, so a file marked `-diff` or `binary` is
+compared as text unless it holds a NUL in its first 8,000 bytes; and a
+merged pull request is compared as it is now, its head against a base
+that has its commits, which is no change at all, where GitHub keeps the
+diff it had. A REST listing of pull requests says nothing of their
+lines and files, as GitHub's does not; one read alone does.
+
+How many
 commits `head` has that `base` has not is counted by walking `head`'s
 line, through the refs it was started on, until a commit of `base`'s
 line, 10,000 at most. A review names the
@@ -475,6 +522,9 @@ through `nv push`.
    `merge` on `comm` in the step that moves `base`, and `gh pr merge`.
 7. Edits and hides applied by `nv issue show` and `nv pr show` as `gh`
    applies them, and written with `nv issue edit`, `retitle` and `hide`.
+8. A pull request's diff, as `git diff base...head` has it
+   ([above](#through-gh)): `gh pr diff`, `gh pr view --json files`, and
+   `pulls/<n>/files`.
 
 `nv issue show` and `list` show what others wrote without the control
 characters a terminal takes for commands (an escape, a carriage return,
@@ -489,8 +539,8 @@ server gives as something else is refused before the review is written.
 
 - `git push` (`git-receive-pack`).
 - Through `gh`: what [Through `gh`](#through-gh) lists as refused, and
-  above all a pull request's diff, which needs the server to compare two
-  trees, and `gh issue status` and `gh pr status`.
+  `gh issue status` and `gh pr status`. In a pull request's diff, renames,
+  `.gitattributes`, and the diff a merged pull request had.
 - The first fetch of a long history works every commit's Git id out in
   that one request, and a Worker's limit on time can cut it short: what
   was worked out is kept, and the next request goes on from there. A Git

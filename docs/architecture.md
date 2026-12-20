@@ -95,7 +95,8 @@ The server is in `server/src`:
 | `repo.ts` | the Durable Object: refs, history, which path changed when, where each content is |
 | `commit.ts`, `tree.ts` | where commits and trees from outside are decoded and checked |
 | `live.ts` | the names a ref holds, folded as a case-folding file system folds them |
-| `merger.wasm`, `unpacker.wasm`, `blake3.wasm` | merging `merge=union` files, checking compressed contents, hashing; built from the Rust beside them |
+| `merger.wasm`, `unpacker.wasm`, `blake3.wasm` | merging `merge=union` files and diffing a pull request's files as Git does, checking compressed contents, hashing; built from the Rust beside them |
+| `pulldiff.ts` | a pull request's diff: the paths its head changed, opened, read and diffed |
 
 ## The model
 

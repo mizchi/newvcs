@@ -1,5 +1,6 @@
 // nv's union merge and the `.gitattributes` rule that asks for it, from `src/union.rs` of nv
 // itself compiled to WebAssembly (`merger/`): what the server merges is what a sync would have.
+// And nv's line diff (`src/textdiff.rs`), Git's choice of lines and Git's hunks.
 
 type Compiled = {
   memory: WebAssembly.Memory;
@@ -9,6 +10,7 @@ type Compiled = {
   answer_len(): number;
   merge_union(base: number, baseLength: number, ours: number, oursLength: number, theirs: number, theirsLength: number): number;
   is_union(path: number, pathLength: number, files: number, filesLength: number): number;
+  diff_hunks(a: number, aLength: number, b: number, bLength: number): number;
 };
 
 export type Merger = {
@@ -17,6 +19,8 @@ export type Merger = {
   /// Whether `.gitattributes` gives `path` the union merge: `files` maps each directory that
   /// has one (`""` for the top) to its content.
   isUnion(path: string, files: Map<string, Uint8Array>): boolean;
+  /// The hunks of a unified diff from `a` to `b`, as `git diff` writes them after `+++`.
+  hunks(a: Uint8Array, b: Uint8Array): Uint8Array;
 };
 
 const encoder = new TextEncoder();
@@ -61,7 +65,17 @@ export function merging(module: WebAssembly.Module): Merger {
     return [at, bytes.length];
   };
   const answer = () => new Uint8Array(wasm.memory.buffer, wasm.answer(), wasm.answer_len()).slice();
+  const two = (a: Uint8Array, b: Uint8Array, run: (a: number, aLength: number, b: number, bLength: number) => number) => {
+    const args = [into(a), into(b)];
+    try {
+      run(...(args.flat() as [number, number, number, number]));
+      return answer();
+    } finally {
+      for (const [at, length] of args) wasm.dealloc(at, length);
+    }
+  };
   return {
+    hunks: (a, b) => two(a, b, wasm.diff_hunks),
     mergeUnion(base, ours, theirs) {
       const args = [into(base), into(ours), into(theirs)];
       try {

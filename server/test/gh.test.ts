@@ -3,12 +3,13 @@
 // pull requests of a ref under the rule `comm`. Skipped where `gh` or `openssl` is not at hand.
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:https";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { Readable } from "node:stream";
 import { after, before, test } from "node:test";
+import { blake3 } from "@noble/hashes/blake3.js";
 import { blobIdOf, encode, hex, idOf, type Commit } from "../src/commit.ts";
 import { bucket, registerWorkerd, storage, stub } from "./durable.ts";
 
@@ -317,7 +318,7 @@ const ISSUE_FIELDS = "assignees,author,body,closed,closedAt,closedByPullRequests
 const PR_FIELDS =
   "additions,assignees,author,autoMergeRequest,baseRefName,baseRefOid,body,changedFiles,closed,closedAt,closingIssuesReferences,comments,createdAt,deletions,fullDatabaseId,headRefName,headRefOid,headRepository,headRepositoryOwner,id,isCrossRepository,isDraft,labels,latestReviews,maintainerCanModify,mergeCommit,mergeStateStatus,mergeable,mergedAt,mergedBy,milestone,number,potentialMergeCommit,projectCards,projectItems,reactionGroups,reviewDecision,reviewRequests,reviews,state,statusCheckRollup,title,updatedAt,url";
 
-test("every field gh lists or shows is answered, but the commits and files of a pull request, which are refused in words", { skip }, async () => {
+test("every field gh lists or shows is answered, but the commits of a pull request, which are refused in words", { skip }, async () => {
   const issue = (await ok(keys.bob!, "issue", "create", "-R", "o/r", "-t", "fields", "-b", "all of them"))
     .trim()
     .split("/")
@@ -337,12 +338,13 @@ test("every field gh lists or shows is answered, but the commits and files of a 
   const viewed = JSON.parse(await ok(keys.carol!, "pr", "view", pull, "-R", "o/r", "--json", PR_FIELDS));
   assert.equal(viewed.headRefName, "feature");
   assert.match(viewed.headRefOid, /^[0-9a-f]{64}$/);
-  // Neither is diffed: what a pull request changes is refused, not answered as nothing.
-  for (const field of ["files", "commits"]) {
-    const refused = await gh(keys.carol!, "pr", "view", pull, "-R", "o/r", "--json", field);
-    assert.notEqual(refused.code, 0, field);
-    assert.match(refused.err, /not answered here/, field);
-  }
+  // The head is the base's own commit: it changes nothing.
+  const changed = JSON.parse(await ok(keys.carol!, "pr", "view", pull, "-R", "o/r", "--json", "files,additions,deletions,changedFiles"));
+  assert.deepEqual([changed.files, changed.additions, changed.deletions, changed.changedFiles], [[], 0, 0, 0]);
+  // Which commits a pull request has is refused, not answered as none.
+  const refused = await gh(keys.carol!, "pr", "view", pull, "-R", "o/r", "--json", "commits");
+  assert.notEqual(refused.code, 0);
+  assert.match(refused.err, /not answered here/);
 });
 
 const graphql = async (key: string, query: string) => JSON.parse(await ok(key, "api", "graphql", "-f", `query=${query}`));
@@ -455,4 +457,230 @@ test("a store from before the gh change has its labels and times filled in when 
   const item = await repo.commItem("comm", 1);
   assert.equal(typeof item.at, "number");
   assert.equal(typeof item.changed, "number");
+});
+
+// What a pull request changes, against what Git says of the same history: the same files, in
+// the same commits, on both sides; `gh pr diff` printing what `git diff base...head` prints.
+type Put = { mode: number; bytes: Uint8Array } | { dir: Record<string, Put> } | { gitlink: string } | null;
+const file = (s: string | Uint8Array, mode = 0o100644): Put => ({ mode, bytes: typeof s === "string" ? text(s) : s });
+const treeBytes = (entries: [string, number, Uint8Array][]) => {
+  const parts = [...entries]
+    .sort(([a], [b]) => Buffer.compare(Buffer.from(a), Buffer.from(b)))
+    .flatMap(([name, mode, id]) => [u32(mode), u32(text(name).length), text(name), id]);
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  parts.reduce((at, p) => (out.set(p, at), at + p.length), 0);
+  return out;
+};
+/// A directory's tree objects, deepest first, its id, and the contents below it.
+function treeOf(dir: Record<string, Put>): { id: Uint8Array; trees: Uint8Array[]; contents: Uint8Array[] } {
+  const trees: Uint8Array[] = [];
+  const contents: Uint8Array[] = [];
+  const entries: [string, number, Uint8Array][] = Object.entries(dir).map(([name, put]) => {
+    if (put && "dir" in put) {
+      const below = treeOf(put.dir);
+      trees.push(...below.trees);
+      contents.push(...below.contents);
+      return [name, 0o40000, below.id];
+    }
+    const { mode, bytes } = put as { mode: number; bytes: Uint8Array };
+    contents.push(bytes);
+    return [name, mode, blobIdOf(bytes)];
+  });
+  const bytes = treeBytes(entries);
+  trees.push(bytes);
+  return { id: blake3(Uint8Array.from([2, ...bytes])), trees, contents };
+}
+let parts = 0;
+const padded = (sha: string) => Uint8Array.from([...Buffer.from(sha, "hex"), ...new Uint8Array(12)]);
+
+/// One commit's changes, on the server and in a Git repository.
+async function both(repo: string, ref: string, after: number, parent: Uint8Array | null, gitDir: string, changes: Record<string, Put>): Promise<Uint8Array> {
+  const commitChanges: Commit["changes"] = [];
+  const contents: Uint8Array[] = [];
+  for (const [path, put] of Object.entries(changes)) {
+    const at = join(gitDir, path);
+    rmSync(at, { recursive: true, force: true });
+    execFileSync("git", ["-C", gitDir, "rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", path]);
+    if (put === null) {
+      commitChanges.push({ path: text(path), entry: null });
+    } else if ("gitlink" in put) {
+      execFileSync("git", ["-C", gitDir, "update-index", "--add", "--cacheinfo", `160000,${put.gitlink},${path}`]);
+      // An empty directory where it is, as a submodule not checked out has.
+      mkdirSync(at, { recursive: true });
+      commitChanges.push({ path: text(path), entry: { mode: 0o160000, id: padded(put.gitlink) } });
+    } else if ("dir" in put) {
+      const t = treeOf(put.dir);
+      // The files below are the repository's before the directory is set whole.
+      const held = encode({ parents: [], rest: text("author t <t@example.com> 1 +0000\ncommitter t <t@example.com> 1 +0000\n\nm\n"), changes: t.contents.map((b, i) => ({ path: text(`p${i}`), entry: { mode: 0o100644, id: blobIdOf(b) } })) });
+      assert.equal((await ask(`/${repo}/push/parts${++parts}?after=0`, { method: "POST", body: frame(held, ...t.contents) })).status, 200);
+      const adopted = await ask(`/${repo}/adopt/trees`, { method: "POST", body: frame(...t.trees) });
+      assert.equal(adopted.status, 200, await adopted.clone().text());
+      const write = (prefix: string, dir: Record<string, Put>) => {
+        for (const [name, p] of Object.entries(dir)) {
+          if (p && "dir" in p) write(`${prefix}/${name}`, p.dir);
+          else writeGit(gitDir, `${prefix}/${name}`, p as { mode: number; bytes: Uint8Array });
+        }
+      };
+      write(path, put.dir);
+      commitChanges.push({ path: text(path), entry: { mode: 0o40000, id: t.id } });
+    } else {
+      writeGit(gitDir, path, put);
+      commitChanges.push({ path: text(path), entry: { mode: put.mode, id: blobIdOf(put.bytes) } });
+      contents.push(put.bytes);
+    }
+  }
+  execFileSync("git", ["-C", gitDir, "add", "-A"]);
+  execFileSync("git", ["-C", gitDir, "commit", "-q", "--allow-empty", "-m", "m"]);
+  const c = encode({ parents: parent ? [parent] : [], rest: text("author t <t@example.com> 1 +0000\ncommitter t <t@example.com> 1 +0000\n\nm\n"), changes: commitChanges });
+  const pushed = await ask(`/${repo}/push/${ref}?after=${after}`, { method: "POST", body: frame(c, ...contents) });
+  assert.equal(pushed.status, 200, await pushed.clone().text());
+  return idOf(c);
+}
+function writeGit(gitDir: string, path: string, put: { mode: number; bytes: Uint8Array }) {
+  const at = join(gitDir, path);
+  mkdirSync(dirname(at), { recursive: true });
+  rmSync(at, { recursive: true, force: true });
+  if (put.mode === 0o120000) symlinkSync(new TextDecoder().decode(put.bytes), at);
+  else writeFileSync(at, put.bytes, { mode: put.mode === 0o100755 ? 0o755 : 0o644 });
+}
+
+const lines = (n: number, change: Record<number, string> = {}) => Array.from({ length: n }, (_, i) => `${change[i + 1] ?? `line ${i + 1}`}\n`).join("");
+const binary = Uint8Array.from([0, 1, 2, 3, 0, 255, 10]);
+const sub = "1234567890abcdef1234567890abcdef12345678";
+
+test("a pull request's diff is Git's diff of its head against where it left its base", { skip: skip || (!has("git", ["--version"]) ? "git is not installed" : false) }, async () => {
+  const gitDir = join(dir, "twin");
+  mkdirSync(gitDir);
+  execFileSync("git", ["init", "-q", "-b", "main", gitDir]);
+  for (const [k, v] of [["user.name", "t"], ["user.email", "t@example.com"], ["core.autocrlf", "false"]]) execFileSync("git", ["-C", gitDir, "config", k, v]);
+  assert.equal((await ask("/o/d/rule/comm?rule=comm", { method: "POST" })).status, 200);
+  const vendor1 = { "x.rs": file("fn x() {}\n"), tool: file("#!/bin/sh\necho 1\n", 0o100755), sub: { dir: { "y.rs": file("fn y() {}\n") } } };
+  const B0 = await both("o/d", "main", 0, null, gitDir, {
+    "keep.txt": file("same\n"),
+    "edit.txt": file(lines(40)),
+    "gone.txt": file("bye\n"),
+    "run.sh": file("echo\n"),
+    "bin.dat": file(binary),
+    link: file("edit.txt", 0o120000),
+    typed: file("a file\n"),
+    "name with space.txt": file("one\n"),
+    "ünï.txt": file("uni\n"),
+    "noeol.txt": file("a\nb"),
+    module: { gitlink: sub },
+    "vendor/lib": { dir: vendor1 },
+  });
+  execFileSync("git", ["-C", gitDir, "branch", "topic"]);
+  // The base moves on with something the head never had: not in the diff.
+  await both("o/d", "main", 1, B0, gitDir, { "keep.txt": file("changed on main\n") });
+  execFileSync("git", ["-C", gitDir, "checkout", "-q", "topic"]);
+  const T1 = await both("o/d", "topic", 0, B0, gitDir, {
+    "edit.txt": file(lines(40, { 3: "third", 38: "thirty-eighth" })),
+    "gone.txt": null,
+    "run.sh": file("echo\n", 0o100755),
+    "bin.dat": file(Uint8Array.from([...binary, 0])),
+    "new.txt": file("brand new\n"),
+    link: file("new.txt", 0o120000),
+    typed: file("keep.txt", 0o120000),
+    "name with space.txt": file("two\n"),
+    "ünï.txt": file("üni\n"),
+    "noeol.txt": file("a\nc"),
+    module: { gitlink: "abcdef1234567890abcdef1234567890abcdef12" },
+    "vendor/lib": { dir: { ...vendor1, sub: { dir: { "y.rs": file("fn y() { 1 }\n") } }, "z.rs": file("fn z() {}\n") } },
+  });
+  // A file below a directory set whole, changed on its own after it.
+  await both("o/d", "topic", 1, T1, gitDir, { "vendor/lib/tool": file("#!/bin/sh\necho 2\n", 0o100755), "vendor/lib/x.rs": file("fn x() { 2 }\n") });
+  const made = await ask(`/o/d/keys/dee?may=write`, { method: "POST" });
+  const dee = ((await made.json()) as { key: string }).key;
+  const n = (await ok(dee, "pr", "create", "-R", "o/d", "--head", "topic", "--base", "main", "-t", "many kinds", "-b", "")).trim().split("/").pop()!;
+
+  const git = (...args: string[]) => execFileSync("git", ["-C", gitDir, "-c", "core.quotePath=true", ...args], { encoding: "utf8" });
+  const expected = git("diff", "--no-color", "--no-ext-diff", "main...topic");
+  assert.equal(await ok(dee, "pr", "diff", n, "-R", "o/d", "--color", "never"), expected);
+  // `gh` takes the names from the diff's headers: a file become a link, removed and added, as
+  // GitHub's diff has it too, is named twice.
+  const named = (await ok(dee, "pr", "diff", n, "-R", "o/d", "--name-only")).split("\n");
+  assert.deepEqual([...new Set(named)].join("\n"), git("diff", "--name-only", "main...topic"));
+
+  // Lines added and removed, a file at a time and in all, as `--numstat` counts them (a file Git
+  // counts in bytes as none).
+  const numstat = git("diff", "--numstat", "main...topic")
+    .trim()
+    .split("\n")
+    .map((l) => l.split("\t"))
+    .map(([a, d, p]) => ({ path: p!, additions: a === "-" ? 0 : Number(a), deletions: d === "-" ? 0 : Number(d) }));
+  const viewed = JSON.parse(await ok(dee, "pr", "view", n, "-R", "o/d", "--json", "files,additions,deletions,changedFiles"));
+  const unquoted = (p: string) => (p.startsWith('"') ? (JSON.parse(p.replace(/\\([0-7]{3})/g, (_, o) => `\\u00${parseInt(o, 8).toString(16).padStart(2, "0")}`)) as string) : p);
+  const latin = (p: string) => Buffer.from(unquoted(p), "latin1").toString("utf8");
+  const want = numstat.map((f) => ({ ...f, path: latin(f.path) }));
+  assert.deepEqual(
+    viewed.files.map((f: { path: string; additions: number; deletions: number }) => ({ path: f.path, additions: f.additions, deletions: f.deletions })),
+    want,
+  );
+  assert.equal(viewed.changedFiles, want.length);
+  assert.equal(viewed.additions, want.reduce((n, f) => n + f.additions, 0));
+  assert.equal(viewed.deletions, want.reduce((n, f) => n + f.deletions, 0));
+
+  // The same over REST, a page at a time, each file with its hunks and its Git id.
+  const first = JSON.parse(await ok(dee, "api", `repos/o/d/pulls/${n}/files?per_page=5`));
+  const rest = JSON.parse(await ok(dee, "api", `repos/o/d/pulls/${n}/files?per_page=5&page=2`));
+  const third = JSON.parse(await ok(dee, "api", `repos/o/d/pulls/${n}/files?per_page=5&page=3`));
+  const all = [...first, ...rest, ...third];
+  assert.deepEqual(all.map((f: { filename: string }) => f.filename), want.map((f) => f.path));
+  const edit = all.find((f: { filename: string }) => f.filename === "edit.txt");
+  assert.equal(edit.status, "modified");
+  assert.equal(edit.sha, git("rev-parse", "topic:edit.txt").trim());
+  assert.equal(edit.changes, 4);
+  assert.equal(`${edit.patch}\n`, expected.slice(expected.indexOf("@@", expected.indexOf("a/edit.txt")), expected.indexOf("diff --git", expected.indexOf("a/edit.txt"))));
+  assert.deepEqual(
+    Object.fromEntries(all.map((f: { filename: string; status: string }) => [f.filename, f.status])),
+    Object.fromEntries(want.map((f) => [f.path, f.path === "gone.txt" ? "removed" : ["new.txt", "vendor/lib/z.rs"].includes(f.path) ? "added" : ["run.sh", "typed"].includes(f.path) ? "changed" : "modified"])),
+  );
+  assert.equal(all.find((f: { filename: string }) => f.filename === "bin.dat").patch, undefined);
+  const pull = JSON.parse(await ok(dee, "api", `repos/o/d/pulls/${n}`));
+  assert.deepEqual([pull.changed_files, pull.additions, pull.deletions], [viewed.changedFiles, viewed.additions, viewed.deletions]);
+  const diff = await gh(dee, "api", `repos/o/d/pulls/${n}`, "-H", "Accept: application/vnd.github.v3.diff");
+  assert.equal(diff.out, expected);
+});
+
+test("a diff not worked out is refused in words, and how much it changes is not said", { skip }, async () => {
+  assert.equal((await ask("/o/u/rule/comm?rule=comm", { method: "POST" })).status, 200);
+  const a = text("a\n");
+  const A = commit(null, [["a", a]]);
+  assert.equal((await ask("/o/u/push/main?after=0", { method: "POST", body: frame(A, a) })).status, 200);
+  const b = text("b\n");
+  assert.equal((await ask("/o/u/push/lonely?after=0", { method: "POST", body: frame(commit(null, [["b", b]]), b) })).status, 200);
+  // As many files as are listed and one more, all of one content.
+  const many = commit(idOf(A), Array.from({ length: 3_001 }, (_, i) => [`many/${i}`, b] as [string, Uint8Array]));
+  assert.equal((await ask("/o/u/push/wide?after=0", { method: "POST", body: frame(many, b) })).status, 200);
+  const made = await ask(`/o/u/keys/uma?may=write`, { method: "POST" });
+  const uma = ((await made.json()) as { key: string }).key;
+  const lonely = (await ok(uma, "pr", "create", "-R", "o/u", "--head", "lonely", "--base", "main", "-t", "unrelated", "-b", "")).trim().split("/").pop()!;
+  const wide = (await ok(uma, "pr", "create", "-R", "o/u", "--head", "wide", "--base", "main", "-t", "wide", "-b", "")).trim().split("/").pop()!;
+  for (const [n, why] of [
+    [lonely, /`lonely` and `main` have no commit in common/],
+    [wide, /changes more than 3,000 files/],
+  ] as const) {
+    const diff = await gh(uma, "pr", "diff", n, "-R", "o/u");
+    assert.notEqual(diff.code, 0);
+    assert.match(diff.err, why);
+    const files = await gh(uma, "pr", "view", n, "-R", "o/u", "--json", "files");
+    assert.notEqual(files.code, 0);
+    assert.match(files.err, why);
+    const listed = await gh(uma, "api", `repos/o/u/pulls/${n}/files`);
+    assert.notEqual(listed.code, 0);
+    assert.match(listed.err + listed.out, why);
+    const pull = JSON.parse(await ok(uma, "api", `repos/o/u/pulls/${n}`));
+    assert.deepEqual([pull.additions, pull.deletions, pull.changed_files], [null, null, null]);
+    const counted = await graphql(uma, `{ repository(owner: "o", name: "u") { pullRequest(number: ${n}) { additions deletions changedFiles } } }`);
+    assert.deepEqual(counted.data.repository.pullRequest, { additions: null, deletions: null, changedFiles: null });
+  }
+  // Its commits as patches are not answered, and say what is.
+  const patch = await gh(uma, "pr", "diff", wide, "-R", "o/u", "--patch");
+  assert.notEqual(patch.code, 0);
+  assert.match(patch.err, /as patches are not answered here: its diff is/);
+  // The files of an issue are not asked for under `pulls`.
+  const issue = (await ok(uma, "issue", "create", "-R", "o/u", "-t", "an issue", "-b", "")).trim().split("/").pop()!;
+  const notPull = await gh(uma, "api", `repos/o/u/pulls/${issue}/files`);
+  assert.notEqual(notPull.code, 0);
+  assert.match(notPull.err + notPull.out, /is an issue/);
 });

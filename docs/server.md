@@ -605,8 +605,11 @@ leaves out are in [comm.md](comm.md#through-git).
 host. None of the paths it reads is an operation of a repository, so a
 repository whose owner is `api` is reached as before. A write is a commit the
 server makes on the ref `comm` and lands through its own push path, under
-the asking key and its label. What it answers and what it refuses are in
-[comm.md](comm.md#through-gh).
+the asking key and its label. A pull request's diff is worked out when
+it is asked for, from the paths its head's commits changed, with the
+line diff the client uses (`src/textdiff.rs`, in `server/merger`, which
+is 158,611 bytes with it where it was 150,121). What it answers and what
+it refuses are in [comm.md](comm.md#through-gh).
 
 ## Checking a deployment
 
