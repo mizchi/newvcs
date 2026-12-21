@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { blobIdOf, encode, hex, idOf, type Commit } from "../src/commit.ts";
 import { bucket, registerWorkerd, storage, stub } from "./durable.ts";
+import { commFile } from "../src/comm.ts";
 
 registerWorkerd();
 const { Repo } = await import("../src/repo.ts");
@@ -383,4 +384,13 @@ test("a kind the server does not know is refused, and a review is of a commit on
   const head = hex(idOf(t.base));
   const r = await t.push([[`pulls/${p}/${ulid()}.md`, file({ kind: "review", verdict: "approve", commit: head })]], t.commenter, on);
   assert.equal(r.status, 200, await r.clone().text());
+});
+
+test("a file of a kind this server does not know is refused as it comes, and passed over as it is read", () => {
+  // A review of mizchi/newvcs#110: the allowlist was applied to what is read from `comm` as well,
+  // and one such file kept by a server before it made the whole issue unreadable.
+  const path = `issues/${ulid()}/${ulid()}.md`;
+  const bytes = new TextEncoder().encode("kind: zzz\n\nbody\n");
+  assert.match(String(commFile(path, bytes)), /`zzz` is not a kind this server knows/);
+  assert.deepEqual(commFile(path, bytes, true), { kind: "zzz", headers: {} });
 });

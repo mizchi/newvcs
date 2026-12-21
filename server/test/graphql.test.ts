@@ -185,6 +185,32 @@ test("a query that could come to more than 500,000 nodes is refused before anyth
   assert.equal(counted.errors, undefined);
 });
 
+test("a field asked twice under one name is counted once, as it is run once", async () => {
+  // A review of mizchi/newvcs#110: the same connection asked twice under one key was counted
+  // twice, and a query GitHub answers was refused.
+  const calls = { n: 0 };
+  // 100 + 10,000 + 240,000 nodes: asked twice, 500,200 if each were counted.
+  const inner = `issues(first: 100) { nodes { repository { issues(first: 100) { nodes { repository { issues(first: 24) { totalCount } } } } } } }`;
+  const answer = await execute(nested(calls), `{ repository(owner: "o", name: "r") { ${inner} ${inner} } }`, {}, null, {});
+  assert.equal(answer.errors, undefined, JSON.stringify(answer.errors));
+  assert.equal(calls.n, 1 + 100 + 10_000);
+});
+
+test("a fragment on a type the schema does not have is not opened, however it spreads", async () => {
+  // A review of mizchi/newvcs#110: such a fragment's body was passed over when the document was
+  // checked, and opened when its nodes were counted: one that spreads itself never ended, and
+  // thirty that each spread the one before twice were a billion fields.
+  const loop = await execute(nested({ n: 0 }), `{ __typename ...F } fragment F on Unknown { ...F }`, {}, null, {});
+  assert.deepEqual(loop, { data: { __typename: "Query" } });
+  const chain = Array.from({ length: 30 }, (_, i) => `fragment F${i + 1} on Unknown { ${i === 0 ? "__typename" : `...F${i} ...F${i}`} }`).join(" ");
+  const started = performance.now();
+  const wide = await execute(nested({ n: 0 }), `{ __typename ...F30 } ${chain}`, {}, null, {});
+  // What F30 spreads is never opened, so the rest are fragments nothing uses.
+  assert.equal(wide.data, undefined);
+  assert.deepEqual(wide.errors?.[0], { message: "Fragment F1 was defined, but not used" });
+  assert.ok(performance.now() - started < 1000);
+});
+
 test("a query that resolves as many fields as it may is stopped there, whole", async () => {
   const calls = { n: 0 };
   const fields = Array.from({ length: 12 }, (_, i) => `t${i}: title`).join(" ");

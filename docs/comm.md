@@ -294,7 +294,9 @@ variable to a schema of the part it answers (`server/src/gh.ts`), and
 refuses the whole query, as GitHub does and in its words (`Field 'x'
 doesn't exist on type 'T'`), before anything is read. Every operation of
 a document is checked, not only the one that runs, and two fields asked
-under one name must be the same field with the same arguments. A query
+under one name must be the same field with the same arguments. A
+fragment on a type the schema does not have is never met: it is not
+opened, when the query is checked or when its nodes are counted. A query
 of more than 1 MiB, 100,000 tokens, 24 levels, 50,000 fields once its
 fragments are spread (counted as it is checked: fragments that spread
 one another twice over are a billion fields from a few lines) or 100,000
@@ -302,7 +304,8 @@ values answered is refused, and so is a directive or a subscription. So
 is one that could come to more than 500,000 nodes, counted before
 anything runs as GitHub counts them (each connection's `first` or `last`,
 times those above it; 100 where a connection's nodes are asked with
-neither, none where only its `totalCount` is), in GitHub's words; a
+neither, none where only its `totalCount` is; a field asked twice under
+one name counted once, as it is run), in GitHub's words; a
 query that reaches 100,000 values as it runs is stopped there whole, with
 one error and no data. What the specification refuses is refused: a
 fragment or a variable never used, a fragment on a type that cannot be
@@ -312,8 +315,10 @@ it: `startCursor`, and with `last` what comes before it, not after.
 REST's `page` and `per_page` are whole numbers (422 otherwise), and a page
 past the end is empty. Within one request, a pull request's diff and its
 commits are worked out once, however often they are asked for, and the
-pull requests it asks of go over 10,000 commits between them at most:
-past that, each is an error at its field, in words. A field it has but
+pull requests it asks of go over 10,000 commits between them at most,
+its patches included: each is given what is left of them before it
+starts, and past that each is an error at its field, in words. A listing
+asked again after a write in the same request is listed again. A field it has but
 does not answer (who may be assigned, or the commits of a head that has
 more than 10,000 its base has not) is an error at that field, in words,
 with the rest answered. `/api/v3/meta` says the server is GitHub
@@ -430,7 +435,9 @@ thousand files on each side scored. And a file is read by the rules of
 `.gitattributes` at the tip of the head, each directory's on the way to
 it, as Git reads a diff by the rules of what is checked out: one marked
 `-diff`, or `binary`, is shown as binary files that differ and counted as
-no lines. The test moves files with an edit, with a change of mode, to a
+no lines. As in Git, the rules are of a regular file's contents: a link
+there is shown as its target and a submodule as its commit, and a file
+become a link is the file removed, as binary, and the link added. The test moves files with an edit, with a change of mode, to a
 name the same bytes have twice, as a link, with a space, a level deeper,
 and removes one and adds one that are not alike; and marks files in the
 top `.gitattributes` and one below it; and compares as above, the patches
@@ -669,9 +676,6 @@ server gives as something else is refused before the review is written.
 - Every URL the server writes takes the scheme and host the request came
   with: behind a front that takes https and asks the server over http,
   they are http.
-- A pull request's patches count towards the 10,000 commits one request
-  may go over only through its diff and its commits asked in the same
-  request, not by themselves.
 - `reviewDecision` counts the reviews of every key that may comment, as
   long as each is of a commit of the head, where GitHub counts only those
   of people who may write.

@@ -31,7 +31,9 @@ export type Differ = Pick<Merger, "hunks" | "diffUnset" | "renamePairs">;
 
 type Entry = { mode: number; id: string };
 /// A side of a file: its entry, its bytes (a submodule's as Git shows it), and Git's id of it.
-export type Side = Entry & { bytes: Uint8Array; sha: string };
+/// One side of a file's change: `binary` where Git shows its contents as not lines, by what is in
+/// them or, for a regular file, by what its attributes say.
+export type Side = Entry & { bytes: Uint8Array; sha: string; binary: boolean };
 /// `hunks`: what follows `+++` in Git's diff of it, `null` for content Git counts in bytes.
 /// `from`: the path a file moved from, `score` how alike the two are, of `SAME`.
 export type FileDiff = { path: string; from: string | null; score: number; old: Side | null; new: Side | null; additions: number; deletions: number; binary: boolean; hunks: Uint8Array | null };
@@ -42,6 +44,8 @@ export type PullDiff = { files: FileDiff[]; additions: number; deletions: number
 
 const encoder = new TextEncoder();
 const kind = (mode: number) => mode & 0o170000;
+const KIND_REGULAR = 0o100000;
+const sidesBinary = (old: Side | null, now: Side | null) => (old?.binary ?? false) || (now?.binary ?? false);
 /// A mode as Git reads it from a tree (`canon_mode`): a regular file's is 100644 or 100755 by
 /// whether it may be run, whatever else a tree says of it (hundred and first round: a tree's
 /// 100664 was shown, and a change of 100644 to it alone was a change Git does not see).
@@ -91,8 +95,8 @@ const COMMITS: Omit<Budget, "trees" | "files"> = { changes: "the pull request's 
 
 /// What `head` changes against where it left `base`, a file at a time, in the order Git writes
 /// them. Throws `Refused` where it is not worked out.
-export async function pullDiff(r: Reader, differ: Differ, head: string, base: string): Promise<PullDiff> {
-  const said = await r.stub.pullChanges(head, base, PULL_COMMITS_MAX, PULL_PATHS_MAX);
+export async function pullDiff(r: Reader, differ: Differ, head: string, base: string, most = PULL_COMMITS_MAX): Promise<PullDiff> {
+  const said = await r.stub.pullChanges(head, base, most, PULL_PATHS_MAX);
   if ("why" in said) throw refused(said.why, said.walked);
   const budget: Budget = { ...PULL, trees: 0, files: 0 };
   try {
@@ -105,16 +109,23 @@ export async function pullDiff(r: Reader, differ: Differ, head: string, base: st
 }
 
 /// The commits of `head` that `base` does not have, oldest first, each with what it changes
-/// against its parent, a file at a time. Throws `Refused` where that is not worked out.
-export async function pullCommitDiffs(r: Reader, differ: Differ, head: string, base: string): Promise<{ id: string; rest: Uint8Array; files: FileDiff[] }[]> {
-  const said = await r.stub.pullCommits(head, base, PULL_COMMITS_MAX, PULL_PATHS_MAX);
+/// against its parent, a file at a time, and how many commits were gone over to find them.
+/// Throws `Refused` where that is not worked out.
+export async function pullCommitDiffs(
+  r: Reader,
+  differ: Differ,
+  head: string,
+  base: string,
+  most = PULL_COMMITS_MAX,
+): Promise<{ commits: { id: string; rest: Uint8Array; files: FileDiff[] }[]; walked: number }> {
+  const said = await r.stub.pullCommits(head, base, most, PULL_PATHS_MAX);
   if ("why" in said) throw refused(said.why, said.walked);
   const budget: Budget = { ...COMMITS, trees: 0, files: 0 };
   try {
     const pairs: Pair[][] = [];
     for (const c of said.commits) pairs.push(await pairsOf(r, c.changes as PullChange[], budget));
     const files = await filesOf(r, differ, head, pairs, budget);
-    return said.commits.map((c, i) => ({ id: c.id, rest: c.rest, files: files[i]! }));
+    return { commits: said.commits.map((c, i) => ({ id: c.id, rest: c.rest, files: files[i]! })), walked: said.walked };
   } catch (error) {
     if (error instanceof Refused) error.walked = said.walked;
     throw error;
@@ -220,13 +231,16 @@ async function filesOf(r: Reader, differ: Differ, head: string, lists: Pair[][],
       shas.set(id, hex(new Uint8Array(await crypto.subtle.digest("SHA-1", whole))));
     }),
   );
-  const sideOf = (e: Entry | null): Side | null => {
+  // Attributes say how a regular file's contents are shown, and nothing of a link's target or a
+  // submodule's commit (`diff_filespec_load_driver`; a review of mizchi/newvcs#110).
+  const sideOf = (e: Entry | null, unset: boolean): Side | null => {
     if (!e) return null;
     if (e.mode === MODE_GITLINK) {
       const sha = e.id.slice(0, 40);
-      return { ...e, sha, bytes: encoder.encode(`Subproject commit ${sha}\n`) };
+      return { ...e, sha, bytes: encoder.encode(`Subproject commit ${sha}\n`), binary: false };
     }
-    return { ...e, bytes: read.get(e.id)!, sha: shas.get(e.id)! };
+    const bytes = read.get(e.id)!;
+    return { ...e, bytes, sha: shas.get(e.id)!, binary: (unset && kind(e.mode) === KIND_REGULAR) || binary(bytes) };
   };
   let compared = 0;
   for (const f of lists.flat()) for (const e of [f.old, f.new]) if (e && e.mode !== MODE_GITLINK) compared += read.get(e.id)!.length;
@@ -234,19 +248,19 @@ async function filesOf(r: Reader, differ: Differ, head: string, lists: Pair[][],
   const unset = await attributesOf(r, differ, head, lists.flat().map((f) => f.path), budget);
   const empty = new Uint8Array();
   return lists.map((files) => {
-    type Paired = { path: string; from: string | null; score: number; old: Side | null; new: Side | null; unset: boolean };
-    const all: (Paired | null)[] = files.map((f) => ({ path: f.path, from: null, score: 0, old: sideOf(f.old), new: sideOf(f.new), unset: unset(f.path) }));
+    type Paired = { path: string; from: string | null; score: number; old: Side | null; new: Side | null };
+    const all: (Paired | null)[] = files.map((f) => ({ path: f.path, from: null, score: 0, old: sideOf(f.old, unset(f.path)), new: sideOf(f.new, unset(f.path)) }));
     // A file removed and one added that are one file moved: the added one holds both.
     const [removed, added] = [all.flatMap((f, i) => (f!.old && !f!.new ? [i] : [])), all.flatMap((f, i) => (f!.new && !f!.old ? [i] : []))];
     if (removed.length > 0 && added.length > 0) {
-      const moved = (i: number, side: Side) => ({ path: all[i]!.path, mode: side.mode, content: side.id, binary: all[i]!.unset, bytes: side.bytes });
+      const moved = (i: number, side: Side) => ({ path: all[i]!.path, mode: side.mode, content: side.id, binary: side.binary, bytes: side.bytes });
       for (const [i, j, score] of differ.renamePairs(
         removed.map((i) => moved(i, all[i]!.old!)),
         added.map((j) => moved(j, all[j]!.new!)),
       )) {
         const [gone, came] = [all[removed[i]!]!, all[added[j]!]!];
-        // Either name's attributes may say so, as Git asks of each side.
-        all[added[j]!] = { ...came, from: gone.path, score, old: gone.old, unset: came.unset || gone.unset };
+        // Each side as its own name's attributes say, as Git asks of each side.
+        all[added[j]!] = { ...came, from: gone.path, score, old: gone.old };
         all[removed[i]!] = null;
       }
     }
@@ -254,7 +268,7 @@ async function filesOf(r: Reader, differ: Differ, head: string, lists: Pair[][],
       .filter((f): f is Paired => f !== null)
       .map((f) => {
         const [a, b] = [f.old?.bytes ?? empty, f.new?.bytes ?? empty];
-        const isBinary = f.unset || binary(a) || binary(b);
+        const isBinary = sidesBinary(f.old, f.new);
         const hunks = isBinary ? null : differ.hunks(a, b);
         // What `--numstat` counts: each line of the hunks that one side has and the other not.
         let [added, removed] = [0, 0];
@@ -347,7 +361,12 @@ const octal = (mode: number) => mode.toString(8).padStart(6, "0");
 export function patchOf(differ: Differ, f: FileDiff, out: Uint8Array[] = []): Uint8Array[] {
   if (f.old && f.new && f.from === null && kind(f.old.mode) !== kind(f.new.mode)) {
     const empty = new Uint8Array();
-    const half = (old: Side | null, now: Side | null): FileDiff => ({ ...f, old, new: now, hunks: f.binary ? null : differ.hunks(old?.bytes ?? empty, now?.bytes ?? empty) });
+    // Each half shown as its own side is: a file under `-diff` become a link is the file removed
+    // as binary and the link added as its target.
+    const half = (old: Side | null, now: Side | null): FileDiff => {
+      const isBinary = sidesBinary(old, now);
+      return { ...f, old, new: now, binary: isBinary, hunks: isBinary ? null : differ.hunks(old?.bytes ?? empty, now?.bytes ?? empty) };
+    };
     patchOf(differ, half(f.old, null), out);
     return patchOf(differ, half(null, f.new), out);
   }

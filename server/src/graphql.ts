@@ -527,9 +527,15 @@ export async function execute(schema: Schema, source: string, variables: unknown
   };
   // How many nodes it could come to, before anything runs (hundred and first round: three levels
   // of `issues(first: 100)` held the server 26 s).
-  // Each field with the type it is asked of: an inline fragment or a fragment says its own.
+  // Each field with the type it is asked of: an inline fragment or a fragment says its own. One
+  // on a type this schema does not have is never met, and is not opened: it was not checked (a
+  // review of mizchi/newvcs#110: one that spread itself was followed without end).
   const fieldsOf = (on: string, sels: Selection[]): [string, Field][] =>
-    sels.flatMap((x): [string, Field][] => (x.kind === "field" ? [[on, x]] : x.kind === "inline" ? fieldsOf(x.on ?? on, x.selections) : fieldsOf(doc.fragments.get(x.name)!.on, doc.fragments.get(x.name)!.selections)));
+    sels.flatMap((x): [string, Field][] => {
+      if (x.kind === "field") return [[on, x]];
+      const [at, inside] = x.kind === "inline" ? [x.on ?? on, x.selections] : [doc.fragments.get(x.name)!.on, doc.fragments.get(x.name)!.selections];
+      return schema.types[at] ? fieldsOf(at, inside) : [];
+    });
   const typeOf = (on: string, name: string) => {
     const t = schema.types[on];
     const def = t?.fields[name] ?? t?.possible?.map((p) => schema.types[p]?.fields[name]).find((d) => d !== undefined);
@@ -537,7 +543,16 @@ export async function execute(schema: Schema, source: string, variables: unknown
   };
   let nodes = 0;
   const count = (on: string, sels: Selection[], times: number) => {
+    // Fields of one name asked of one type are one field, with all of their selections, as they
+    // are run (a review of mizchi/newvcs#110: each was counted).
+    const named = new Map<string, [string, Field, Selection[]]>();
     for (const [at, f] of fieldsOf(on, sels)) {
+      const key = `${at}\0${f.alias ?? f.name}`;
+      const found = named.get(key);
+      if (found) found[2].push(...(f.selections ?? []));
+      else named.set(key, [at, f, [...(f.selections ?? [])]]);
+    }
+    for (const [at, f, selections] of named.values()) {
       const type = typeOf(at, f.name);
       if (type === null) continue;
       let inner = times;
@@ -545,14 +560,14 @@ export async function execute(schema: Schema, source: string, variables: unknown
         const asked = [f.args.first, f.args.last].map((v) => (v ? resolve(v) : null)).find((v) => typeof v === "number");
         // Asked with neither, a page of 100 where its nodes are asked for, and none where only how
         // many there are is (as GitHub counts it).
-        const nodesAsked = fieldsOf(type, f.selections ?? []).some(([, x]) => x.name === "nodes" || x.name === "edges");
+        const nodesAsked = fieldsOf(type, selections).some(([, x]) => x.name === "nodes" || x.name === "edges");
         inner = times * (typeof asked === "number" && asked >= 0 ? asked : nodesAsked ? 100 : 0);
         nodes += inner;
         if (nodes > NODES_MAX) {
           throw new Stop(`By the time this query traverses to the ${f.name} connection, it is requesting up to ${nodes.toLocaleString("en-US")} possible nodes which exceeds the maximum limit of ${NODES_MAX.toLocaleString("en-US")}.`, "MAX_NODE_LIMIT_EXCEEDED");
         }
       }
-      if (f.selections) count(type, f.selections, inner);
+      if (selections.length > 0) count(type, selections, inner);
     }
   };
   let resolved = 0;

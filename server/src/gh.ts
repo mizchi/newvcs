@@ -201,16 +201,23 @@ class Ask {
   /// Something that goes over the commits of a pull request, once as many as one pull request
   /// may have have been gone over in this request no more (hundred and first round: twenty pull
   /// requests of 9,900 commits each, in one listing, held the repository 23 s).
-  private walk<T>(run: () => Promise<T>, walked: (t: T) => number): Promise<T | Refused> {
+  private walk<T>(run: (left: number) => Promise<T>, walked: (t: T) => number): Promise<T | Refused> {
     const next = this.walking.then(async () => {
-      if (this.walked >= PULL_COMMITS_MAX) return new Refused(`this request has gone over ${PULL_COMMITS_MAX.toLocaleString("en-US")} commits of pull requests, as many as one may: ask for fewer at once`);
+      const over = () => new Refused(`this request has gone over ${PULL_COMMITS_MAX.toLocaleString("en-US")} commits of pull requests, as many as one may: ask for fewer at once`);
+      // What is left of the request's commits is all the next one may go over, said before it
+      // starts (a review of mizchi/newvcs#110: each was given the whole of it, and one request
+      // went over nearly twice as many).
+      const left = PULL_COMMITS_MAX - this.walked;
+      if (left <= 0) return over();
       try {
-        const got = await run();
+        const got = await run(left);
         this.walked += walked(got);
         return got;
       } catch (error) {
         if (!(error instanceof Refused)) throw error;
         this.walked += error.walked;
+        // Stopped for what was left of the request, not for what one pull request may have.
+        if (left < PULL_COMMITS_MAX && error.walked > left) return Object.assign(over(), { walked: error.walked });
         return error;
       }
     });
@@ -225,7 +232,7 @@ class Ask {
     let found = this.diffs.get(key);
     if (!found) {
       found = this.walk(
-        () => pullDiff({ stub: r.stub, read: (placed) => this.host.read(placed) }, this.host.differ, it.head!, it.base!),
+        (left) => pullDiff({ stub: r.stub, read: (placed) => this.host.read(placed) }, this.host.differ, it.head!, it.base!, left),
         (d) => d.walked,
       );
       this.diffs.set(key, found);
@@ -240,8 +247,8 @@ class Ask {
     let found = this.listed.get(key);
     if (!found) {
       found = this.walk(
-        async () => {
-          const said = await r.stub.pullCommits(it.head!, it.base!, PULL_COMMITS_MAX, null);
+        async (left) => {
+          const said = await r.stub.pullCommits(it.head!, it.base!, left, null);
           if ("why" in said) throw Object.assign(new Refused(said.why), { walked: said.walked });
           return { commits: said.commits as PullCommit[], walked: said.walked };
         },
@@ -256,25 +263,26 @@ class Ask {
   /// base..head` writes them; `Refused` where they are not made.
   async patch(r: RepoAt, it: CommItem): Promise<Uint8Array | Refused> {
     const made = await this.walk(
-      async () => ({ bytes: await this.patchNow(r, it), walked: 0 }),
-      () => 0,
+      (left) => this.patchNow(r, it, left),
+      (p) => p.walked,
     );
     return made instanceof Refused ? made : made.bytes;
   }
 
-  private async patchNow(r: RepoAt, it: CommItem): Promise<Uint8Array | Refused> {
+  private async patchNow(r: RepoAt, it: CommItem, left: number): Promise<{ bytes: Uint8Array; walked: number }> {
+    const reader = { stub: r.stub, read: (placed: Placed[]) => this.host.read(placed) };
+    const { commits, walked } = await pullCommitDiffs(reader, this.host.differ, it.head!, it.base!, left);
+    if (commits.length === 0) return { bytes: new Uint8Array(), walked };
     try {
-      const reader = { stub: r.stub, read: (placed: Placed[]) => this.host.read(placed) };
-      const commits = await pullCommitDiffs(reader, this.host.differ, it.head!, it.base!);
-      if (commits.length === 0) return new Uint8Array();
       const reading = { repo: r.stub, read: (placed: Placed[]) => this.host.read(placed), direct: (placed: Placed) => this.host.direct(placed) };
       const shas = await commitShas(reading, unhex(commits.at(-1)!.id), commits.map((c) => unhex(c.id)));
-      return patches(
+      const bytes = patches(
         this.host.differ,
         commits.map((c) => ({ sha: shas.get(c.id)!, rest: c.rest, files: c.files })),
       );
+      return { bytes, walked };
     } catch (error) {
-      if (error instanceof Refused) return error;
+      if (error instanceof Refused) error.walked = walked;
       throw error;
     }
   }
@@ -343,8 +351,10 @@ class Ask {
       );
       const said = (await pushed.json().catch(() => ({}))) as { error?: string; numbers?: Record<string, number> };
       if (pushed.status === 200) {
-        // What was read of an issue before it was written to is not what it is now.
+        // What was read of an issue, or listed, before it was written to is not what it is now
+        // (a review of mizchi/newvcs#110: a listing asked again after a write was the one before).
         this.fulls.clear();
+        this.lists.clear();
         return said.numbers ?? {};
       }
       if (pushed.status === 409 && tries < 4) continue;

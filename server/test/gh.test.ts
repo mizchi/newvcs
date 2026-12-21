@@ -460,6 +460,15 @@ test("a store from before the gh change has its labels and times filled in when 
 // What a pull request changes, against what Git says of the same history: the same files, in
 // the same commits, on both sides; `gh pr diff` printing what `git diff base...head` prints.
 type Put = { mode: number; bytes: Uint8Array } | { dir: Record<string, Put> } | { gitlink: string } | null;
+/// What Git's diff does by default, set where Git is the oracle, so that a developer's own
+/// configuration (`diff.renames=false`, another algorithm) does not change what it says (a
+/// review of mizchi/newvcs#110).
+const ORACLE_DIFF = [
+  ["diff.renames", "true"],
+  ["diff.algorithm", "myers"],
+  ["diff.noprefix", "false"],
+  ["diff.mnemonicPrefix", "false"],
+];
 const file = (s: string | Uint8Array, mode = 0o100644): Put => ({ mode, bytes: typeof s === "string" ? text(s) : s });
 const treeBytes = (entries: [string, number, Uint8Array][]) => {
   const parts = [...entries]
@@ -557,7 +566,7 @@ test("a pull request's diff is Git's diff of its head against where it left its 
   const gitDir = join(dir, "twin");
   mkdirSync(gitDir);
   execFileSync("git", ["init", "-q", "-b", "main", gitDir]);
-  for (const [k, v] of [["user.name", "t"], ["user.email", "t@example.com"], ["core.autocrlf", "false"]]) execFileSync("git", ["-C", gitDir, "config", k, v]);
+  for (const [k, v] of [["user.name", "t"], ["user.email", "t@example.com"], ["core.autocrlf", "false"], ...ORACLE_DIFF]) execFileSync("git", ["-C", gitDir, "config", k, v]);
   assert.equal((await ask("/o/d/rule/comm?rule=comm", { method: "POST" })).status, 200);
   const vendor1 = { "x.rs": file("fn x() {}\n"), tool: file("#!/bin/sh\necho 1\n", 0o100755), sub: { dir: { "y.rs": file("fn y() {}\n") } } };
   const B0 = await both("o/d", "main", 0, null, gitDir, {
@@ -652,7 +661,7 @@ test("a pull request's commits are Git's, and its patches are git format-patch's
   mkdirSync(gitDir);
   execFileSync("git", ["init", "-q", "-b", "main", gitDir]);
   // Unsigned, as the server's commits are: a signature is part of what Git's id is of.
-  for (const [k, v] of [["user.name", "t"], ["user.email", "t@example.com"], ["core.autocrlf", "false"], ["commit.gpgsign", "false"]]) execFileSync("git", ["-C", gitDir, "config", k, v]);
+  for (const [k, v] of [["user.name", "t"], ["user.email", "t@example.com"], ["core.autocrlf", "false"], ...ORACLE_DIFF, ["commit.gpgsign", "false"]]) execFileSync("git", ["-C", gitDir, "config", k, v]);
   assert.equal((await ask("/o/p/rule/comm?rule=comm", { method: "POST" })).status, 200);
   const B0 = await both("o/p", "main", 0, null, gitDir, {
     "edit.txt": file(lines(40)),
@@ -750,7 +759,7 @@ test("a pull request's moves are paired as Git pairs them, and its attributes re
   const gitDir = join(dir, "twin-moves");
   mkdirSync(gitDir);
   execFileSync("git", ["init", "-q", "-b", "main", gitDir]);
-  for (const [k, v] of [["user.name", "t"], ["user.email", "t@example.com"], ["core.autocrlf", "false"], ["commit.gpgsign", "false"]]) execFileSync("git", ["-C", gitDir, "config", k, v]);
+  for (const [k, v] of [["user.name", "t"], ["user.email", "t@example.com"], ["core.autocrlf", "false"], ...ORACLE_DIFF, ["commit.gpgsign", "false"]]) execFileSync("git", ["-C", gitDir, "config", k, v]);
   assert.equal((await ask("/o/mv/rule/comm?rule=comm", { method: "POST" })).status, 200);
   const B0 = await both("o/mv", "main", 0, null, gitDir, {
     "a.txt": file(lines(50)),
@@ -764,6 +773,8 @@ test("a pull request's moves are paired as Git pairs them, and its attributes re
     "bin/t.txt": file("text\n"),
     "sub/s.txt": file("sub\n"),
     "plain.txt": file("plain\n"),
+    "link.dat": file("a.txt", 0o120000),
+    "kind.dat": file("kind\n"),
   });
   execFileSync("git", ["-C", gitDir, "branch", "topic"]);
   execFileSync("git", ["-C", gitDir, "branch", "attrs"]);
@@ -822,11 +833,18 @@ test("a pull request's moves are paired as Git pairs them, and its attributes re
     "bin/t.txt": file("text, more\n"),
     "sub/s.txt": file("sub, more\n"),
     "plain.txt": file("plain, more\n"),
+    // What Git reads attributes for is a file's contents: a link under `-diff` is still shown as
+    // its target, and a file become a link is the file removed, as binary, and the link added (a
+    // review of mizchi/newvcs#110).
+    "link.dat": file("b.txt", 0o120000),
+    "kind.dat": file("plain.txt", 0o120000),
   });
   void A1;
   const a = (await ok(mover, "pr", "create", "-R", "o/mv", "--head", "attrs", "--base", "main", "-t", "attrs", "-b", "")).trim().split("/").pop()!;
   const attributed = git("diff", "--no-color", "--no-ext-diff", "main...attrs");
   assert.match(attributed, /Binary files a\/notes.dat and b\/notes.dat differ/);
+  assert.match(attributed, /\+\+\+ b\/link.dat\n@@ -1 \+1 @@\n-a.txt/);
+  assert.match(attributed, /Binary files a\/kind.dat and \/dev\/null differ\n.*\n.*\n.*\n--- \/dev\/null\n\+\+\+ b\/kind.dat/);
   assert.equal(await ok(mover, "pr", "diff", a, "-R", "o/mv", "--color", "never"), attributed);
   const counted = JSON.parse(await ok(mover, "pr", "view", a, "-R", "o/mv", "--json", "files"));
   assert.deepEqual(
@@ -1008,15 +1026,36 @@ test("what one GraphQL request asks of issues and pull requests is worked out on
     const { answer } = await direct(k, `mutation { createPullRequest(input: {repositoryId: "${id}", baseRefName: "${base}", headRefName: "long", title: "t", body: ""}) { pullRequest { number } } }`);
     assert.equal(answer.errors, undefined, JSON.stringify(answer.errors));
   }
-  const all = await direct(k, `{ repository(owner: "o", name: "many") { pullRequests(first: 10) { nodes { number baseRefName changedFiles commits(first: 1) { totalCount } } } } }`);
+  // How many commits the repository goes over for the request, counted where it goes over them.
+  const walked = { n: 0 };
+  const keptChanges = Repo.prototype.pullChanges;
+  const keptCommits = Repo.prototype.pullCommits;
+  Repo.prototype.pullChanges = function (this: InstanceType<typeof Repo>, ...args: Parameters<typeof keptChanges>) {
+    const said = keptChanges.apply(this, args);
+    walked.n += said.walked;
+    return said;
+  };
+  Repo.prototype.pullCommits = function (this: InstanceType<typeof Repo>, ...args: Parameters<typeof keptCommits>) {
+    const said = keptCommits.apply(this, args);
+    walked.n += said.walked;
+    return said;
+  };
+  let all: Awaited<ReturnType<typeof direct>>;
+  try {
+    all = await direct(k, `{ repository(owner: "o", name: "many") { pullRequests(first: 10) { nodes { number baseRefName changedFiles commits(first: 1) { totalCount } } } } }`);
+  } finally {
+    Repo.prototype.pullChanges = keptChanges;
+    Repo.prototype.pullCommits = keptCommits;
+  }
   const nodes = all.answer.data.repository.pullRequests.nodes as { baseRefName: string; changedFiles: number | null; commits: { totalCount: number } | null }[];
-  // Two comparisons, each its diff and its commits, 6,000 commits gone over each: the third is
-  // past what one request goes over, said where it is asked; the last is the first again.
+  // A comparison is its diff and its commits, 3,000 commits gone over for each: the first takes
+  // 6,000 of the request's 10,000, the second's diff 3,000 more, and its commits are stopped at
+  // the 1,000 left; past that each is said where it is asked, and the last is the first again.
   assert.deepEqual(
     nodes.map((n) => [n.baseRefName, n.changedFiles, n.commits?.totalCount ?? null]),
     [
       ["main", 1, 3000],
-      ["b1", 1, 3000],
+      ["b1", 1, null],
       ["b2", null, null],
       ["b3", null, null],
       ["b4", null, null],
@@ -1024,6 +1063,16 @@ test("what one GraphQL request asks of issues and pull requests is worked out on
     ],
   );
   assert.match(all.answer.errors![0]!.message, /this request has gone over 10,000 commits of pull requests, as many as one may: ask for fewer at once/);
+  assert.ok(walked.n <= 10_001, `${walked.n} commits gone over in one request`);
+
+  // A listing asked again after a write in the same request is what is there after it (a review
+  // of mizchi/newvcs#110: the second count was the first).
+  const twice = await direct(
+    k,
+    `mutation { a: createIssue(input: {repositoryId: "${id}", title: "a", body: ""}) { issue { repository { issues(first: 1) { totalCount } } } } b: createIssue(input: {repositoryId: "${id}", title: "b", body: ""}) { issue { repository { issues(first: 1) { totalCount } } } } }`,
+  );
+  assert.equal(twice.answer.errors, undefined, JSON.stringify(twice.answer.errors));
+  assert.deepEqual([twice.answer.data.a.issue.repository.issues.totalCount, twice.answer.data.b.issue.repository.issues.totalCount], [61, 62]);
 });
 
 test("what the viewer may do to an issue and a comment is what the server lets its key do", { skip }, async () => {
@@ -1203,4 +1252,41 @@ test("an author's date Git will not write a patch for is refused in words, and o
   const iso = await graphql(dot, `{ repository(owner: "o", name: "dates") { pullRequest(number: ${late}) { commits(first: 1) { nodes { commit { authoredDate committedDate } } } } } }`);
   assert.deepEqual(iso.data.repository.pullRequest.commits.nodes[0].commit, { authoredDate: null, committedDate: "1970-01-01T00:00:01Z" });
   assert.match(await ok(dot, "pr", "diff", late, "-R", "o/dates", "--patch"), /\nDate: Sat, 1 Jan 10000 00:00:00 \+0000\n/);
+});
+
+test("the rules of a deep path are looked up once a directory, not once a directory for each below it", { skip }, async () => {
+  // A review of mizchi/newvcs#110: each directory's `.gitattributes` on the way to a file 400
+  // levels down looked up every directory above it again, 80,000 lookups for one file.
+  const kept = storage();
+  const asked = { on: false, n: 0 };
+  const exec = kept.sql.exec.bind(kept.sql);
+  kept.sql.exec = <T>(query: string, ...args: unknown[]) => {
+    if (asked.on && /FROM (path_index|tree_entries)/.test(query)) asked.n++;
+    return exec<T>(query, ...args);
+  };
+  objects.set("o/deep", stub(new Repo({ storage: kept } as never, {} as never)));
+  const tracked = Repo.prototype.pullAttributes;
+  Repo.prototype.pullAttributes = function (this: InstanceType<typeof Repo>, ...args: Parameters<typeof tracked>) {
+    asked.on = true;
+    try {
+      return tracked.apply(this, args);
+    } finally {
+      asked.on = false;
+    }
+  };
+  try {
+    assert.equal((await ask("/o/deep/rule/comm?rule=comm", { method: "POST" })).status, 200);
+    const path = `${"d/".repeat(400)}f`;
+    const [a, b] = [text("a\n"), text("b\n")];
+    const base = commit(null, [[path, a]]);
+    assert.equal((await ask("/o/deep/push/main?after=0", { method: "POST", body: frame(base, a) })).status, 200);
+    assert.equal((await ask("/o/deep/push/topic?after=0", { method: "POST", body: frame(commit(idOf(base), [[path, b]]), b) })).status, 200);
+    const made = await ask(`/o/deep/keys/deep?may=write`, { method: "POST" });
+    const k = ((await made.json()) as { key: string }).key;
+    const n = (await ok(k, "pr", "create", "-R", "o/deep", "--head", "topic", "--base", "main", "-t", "deep", "-b", "")).trim().split("/").pop()!;
+    assert.match(await ok(k, "pr", "diff", n, "-R", "o/deep", "--color", "never"), /-a\n\+b\n/);
+    assert.ok(asked.n > 0 && asked.n <= 4 * 401, `${asked.n} lookups for 401 directories`);
+  } finally {
+    Repo.prototype.pullAttributes = tracked;
+  }
 });

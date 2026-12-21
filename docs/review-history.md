@@ -9163,3 +9163,24 @@ tree entries Git's own commands do not write, which imported histories have:
   100)`), and the server pages all of them; gh shows control characters in caret notation; Git's
   own `rev-list main..topic` listed the merge base itself when committer dates went backwards,
   where the server was right.
+
+The review of mizchi/newvcs#110 (CodeRabbit, on the round's changes) found eight more, each
+fixed with a test that failed first:
+
+- **A file of a kind the server does not know made its issue unreadable,** as it was read back
+  from `comm`, where an earlier or a later server may have kept it. It is refused as it comes
+  and passed over as it is read.
+- **A listing asked again after a write in the same request was the one before it.**
+- **Each pull request was given the whole of a request's 10,000 commits,** so that one request
+  went over 12,000; and patches were not counted. Each is now given what is left.
+- **A fragment on a type the schema does not have was opened when nodes were counted,** though
+  it was passed over when the query was checked: one that spread itself never ended, and thirty
+  that each spread the one before twice were a billion fields.
+- **A field asked twice under one name was counted twice** towards 500,000 nodes, and a query
+  GitHub answers was refused.
+- **`-diff` made a link's target and a submodule's commit binary,** where Git reads attributes
+  for a regular file's contents only.
+- **Each directory's `.gitattributes` on the way to a deep file looked up every directory above
+  it again:** 161,202 lookups for a file 400 levels down, now 1,602 (four for each directory).
+- **The tests that compare with Git took the developer's Git configuration:** `diff.renames=false`
+  failed them. The defaults they compare with are set in the twin repositories.

@@ -1375,6 +1375,18 @@ export class Repo extends DurableObject<Env> {
   /// asked once it is needed. Held for the length of one reading of many paths (`sides`), which
   /// writes nothing.
   private held: Map<string, RefFacts> | null = null;
+  /// The last change at or before a position to a path, and a tree's entry of a name, as
+  /// `entryOf` finds them, for the same length: the paths read share the directories above them
+  /// (a review of mizchi/newvcs#110: each directory's `.gitattributes` on the way to a file 400
+  /// levels down looked up every directory above it again).
+  private heldLast: Map<string, unknown> | null = null;
+  private heldOr<T>(key: string, find: () => T): T {
+    if (!this.heldLast) return find();
+    if (this.heldLast.has(key)) return this.heldLast.get(key) as T;
+    const found = find();
+    this.heldLast.set(key, found);
+    return found;
+  }
   private factsOf(ref: string): RefFacts {
     const known = this.held?.get(ref);
     if (known) return known;
@@ -1400,15 +1412,17 @@ export class Repo extends DurableObject<Env> {
     if (!facts.indexed) return undefined;
     const parts = path.split("/");
     let best: { n: number; seq: number; mode: number | null; id: ArrayBuffer | null } | null = null;
-    for (let n = 1; n <= parts.length; n++) {
-      const [row] = sql
-        .exec<{ seq: number; mode: number | null; id: ArrayBuffer | null }>(
-          "SELECT seq, mode, id FROM path_index WHERE ref = ? AND path = ? AND seq <= ? ORDER BY seq DESC LIMIT 1",
-          ref,
-          parts.slice(0, n).join("/"),
-          seq,
-        )
-        .toArray();
+    for (let n = 1, prefix = parts[0]!; n <= parts.length; prefix += `/${parts[n]}`, n++) {
+      const row = this.heldOr(`p\0${ref}\0${seq}\0${prefix}`, () =>
+        sql
+          .exec<{ seq: number; mode: number | null; id: ArrayBuffer | null }>(
+            "SELECT seq, mode, id FROM path_index WHERE ref = ? AND path = ? AND seq <= ? ORDER BY seq DESC LIMIT 1",
+            ref,
+            prefix,
+            seq,
+          )
+          .toArray()[0],
+      );
       // Of a change to a directory and one below it in the same commit, the one below came after.
       if (row && (!best || row.seq >= best.seq)) best = { n, ...row };
     }
@@ -1431,7 +1445,8 @@ export class Repo extends DurableObject<Env> {
     let entry: { mode: number; id: Uint8Array; set: boolean; within?: Uint8Array } = { mode: best.mode, id: new Uint8Array(best.id), set: best.n === parts.length && best.mode === MODE_DIR };
     for (let n = best.n; n < parts.length; n++) {
       if (entry.mode !== MODE_DIR) return null;
-      const [row] = sql.exec<{ child: ArrayBuffer; dir: number }>("SELECT child, dir FROM tree_entries WHERE tree = ? AND name = ?", entry.id, parts[n]!).toArray();
+      const [tree, name] = [entry.id, parts[n]!];
+      const row = this.heldOr(`t\0${hex(tree)}\0${name}`, () => sql.exec<{ child: ArrayBuffer; dir: number }>("SELECT child, dir FROM tree_entries WHERE tree = ? AND name = ?", tree, name).toArray()[0]);
       if (!row) return null;
       // A file's mode is not kept in the table: `within` names the tree that has it.
       entry = { mode: row.dir === 1 ? MODE_DIR : row.dir === 2 ? MODE_GITLINK : 0o100644, id: new Uint8Array(row.child), set: false, ...(row.dir === 0 ? { within: entry.id } : {}) };
@@ -2483,6 +2498,7 @@ export class Repo extends DurableObject<Env> {
     if (!tip) return { why: `there is no ref \`${head}\`` };
     const files: { dir: string; side: PullSide }[] = [];
     this.held = new Map();
+    this.heldLast = new Map();
     try {
       for (const dir of new Set(dirs)) {
         const path = dir === "" ? ".gitattributes" : `${dir}/.gitattributes`;
@@ -2492,6 +2508,7 @@ export class Repo extends DurableObject<Env> {
       }
     } finally {
       this.held = null;
+      this.heldLast = null;
     }
     return { files };
   }
@@ -2585,6 +2602,7 @@ export class Repo extends DurableObject<Env> {
     const side = (e: { mode: number; id: Uint8Array; within?: Uint8Array } | null): PullSide => (e ? { mode: e.mode, id: hex(e.id), within: e.within ? hex(e.within) : null } : null);
     const changes: PullChange[] = [];
     this.held = new Map();
+    this.heldLast = new Map();
     try {
       for (const path of paths) {
         const before = was ? this.entryOf(was.ref, path, was.seq) : null;
@@ -2594,6 +2612,7 @@ export class Repo extends DurableObject<Env> {
       }
     } finally {
       this.held = null;
+      this.heldLast = null;
     }
     return { changes };
   }
