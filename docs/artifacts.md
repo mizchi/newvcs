@@ -100,6 +100,8 @@ repository's object keeps, for each mirrored ref:
 
 - `sent`: Git's id of the commit Artifacts is known to have on the ref,
   or none;
+- `sending`: the one push a run has sent and not yet heard `ok` for,
+  as its old value and the commit it moves the ref to, or none;
 - `due`: whether the ref has moved since.
 
 A push that lands sets `due` in the same write that moves the ref, and
@@ -114,12 +116,22 @@ pushes in a second are one push to Artifacts. Each run:
 2. Makes a pack of what the ref's tip has that `sent` does not: the
    commits, and the trees and contents each changed, as the fetch's
    pack is made. Past 64 MiB or 50,000 objects it is cut at a commit,
-   and the ref is pushed to that commit first, then on from there.
-3. Pushes it with `receive-pack` version 1:
-   `<sent or zeros> <tip> refs/heads/<ref>` with `report-status`, and
-   `atomic` where it is offered.
-4. Only once Artifacts says `ok` for the ref, writes `sent = tip`, and
-   clears `due` if the ref has not moved again meanwhile.
+   and the ref is pushed to that commit first, then on from there. A
+   commit is never cut: one that alone is past either limit (the nv
+   server takes 100,000 paths in a push, `PUSH_PATHS_MAX`) stops the
+   mirror of the ref at that commit, which is recorded with the limit it
+   is past and shown as a diverged ref is (below). It is not tried again
+   until the server's key says so, after the commit was replaced by
+   smaller ones or the limit was raised.
+3. Writes `sending`, the old value and the commit this push moves the
+   ref to (the tip, or where the pack was cut), and only then pushes it
+   with `receive-pack` version 1:
+   `<sent or zeros> <that commit> refs/heads/<ref>` with
+   `report-status`, and `atomic` where it is offered.
+4. Only once Artifacts says `ok` for the ref, writes `sent` as that
+   commit and clears `sending` in the same write, and clears `due` if
+   the ref has not moved again meanwhile. An answer that is not `ok`
+   clears `sending` too.
 
 What it costs, and what it does not:
 
@@ -141,20 +153,23 @@ What it costs, and what it does not:
 
 - **Killed after Artifacts took the push, before `sent` was written:**
   the next run reads the ref from the advertisement of `receive-pack`
-  (or `listRefs()`), finds the tip it pushed, a commit on the ref's own
-  line, writes `sent` and goes on. It pushes nothing twice ("a process
-  killed at any moment leaves what was, or what was meant").
+  (or `listRefs()`), finds the commit `sending` names, writes `sent` as
+  it, clears `sending` and goes on. It pushes nothing twice ("a process
+  killed at any moment leaves what was, or what was meant"). Finding
+  `sending`'s old value instead, it knows the push did not land, clears
+  `sending` and pushes again.
 - **Refused for being busy, limited or out of time** (`UPSTREAM_UNAVAILABLE`,
   `RATE_LIMITED`, `REQUEST_TIMEOUT`): the run ends, `due` stays, and the
   alarm is set again after `Retry-After`, or after a wait that doubles to
   a limit. Every wait goes through `limits` ("nothing waits without
   end").
-- **The ref in Artifacts is not `sent`:** somebody else moved it. If it
-  is a commit the nv ref already has (an earlier run's, whose `ok` was
-  lost), `sent` is moved to it and the run goes on. Otherwise the run
-  stops, writes nothing to Artifacts, and records the ref as *diverged*,
-  naming Git's id it found. nv's writers go on pushing to the nv server,
-  and the ref goes on landing there; Git's copy of it stays where the
+- **The ref in Artifacts is neither `sent` nor what `sending` names:**
+  somebody else moved it. That it is a commit the nv ref has says
+  nothing: a Git writer who moved it back to an older commit of nv's
+  moved it too, and only the one push recorded in `sending` is taken as
+  nv's own. The run stops, writes nothing to Artifacts, and records the
+  ref as *diverged*, naming Git's id it found. nv's writers go on
+  pushing to the nv server, and the ref goes on landing there; Git's copy of it stays where the
   other writer left it. A diverged ref is shown by `nv team events`
   and in the answer of each push to it, and the mirror of it starts
   again when the server's key says so (after a Git writer's commits
@@ -182,19 +197,32 @@ is dropped, and nothing nv's writers committed is either.
 - **Learning of it:** the `pushed` event, through a queue the Worker
   consumes, and a look at `listRefs()` at each mirror run in case an
   event was lost. An event that comes twice is a ref already followed.
+  A lost event on a repository nv's writers have stopped pushing to
+  would bring no mirror run, so a followed repository also has an alarm
+  of its own that looks at `listRefs()` every so often whether or not
+  anything is due: an interval of `limits`, set from what the deployment
+  check finds of how often events are lost, and counted in the cost
+  above (a `listRefs()` is a read, one hundredth of an operation).
 - **Reading it:** `upload-pack` from Artifacts, asking for what is past
   the commits the nv server has. The pack is read in the Worker: inflated,
   its deltas resolved, each object's SHA-1 checked, held to the same
   sizes as a push to the nv server, and every commit and tree held to
   the checks a push is held to, in the one place they are made ("what
   comes from outside is checked where it comes in"). A commit that does
-  not pass is not taken, and the ref is diverged as above. The reading
-  of packs and the making of nv's commits from Git's are the client's
-  (`src/git.rs`, `nv import`), built into the Worker's WebAssembly as the
-  merger is, not written a second time. What that adds to the Worker's
-  size, and how much memory a pack takes to read within its 128 MB, is
-  measured before it is chosen; a pack too large to read at once is read
-  a commit at a time, as Git ids are worked out now.
+  not pass is not taken, and the ref is diverged as above. The making of
+  nv's commits from Git's objects is the client's (`nv import`), built
+  into the Worker's WebAssembly as the merger is, not written a second
+  time. A pack reader is not there to be built in: the client reads
+  loose objects itself and asks `git cat-file` for packed ones
+  (`src/git.rs`), and a Worker has no Git to ask. One has to be chosen
+  or written: inflating a pack's objects and resolving their deltas,
+  both kinds, held to the sizes above before an object is unpacked. A
+  pack's format is Git's and nothing more, so gitoxide's (`gix-pack`'s
+  decoding of pack data, not its store) is the first to be weighed,
+  under "Borrowing from gitoxide" in `AGENTS.md`. What it adds to the
+  Worker's size, and how much memory a pack takes to read within its
+  128 MB, is measured before it is chosen; a pack too large to read at
+  once is read a commit at a time, as Git ids are worked out now.
 - **Taking it in:** Git's commits are kept as Git made them, with their
   own ids: they are what every Git clone of Artifacts already has, and a
   rebase would give them others. If nv's ref has not moved past the
@@ -206,6 +234,25 @@ is dropped, and nothing nv's writers committed is either.
   file otherwise, there is no merge: the ref is diverged, and the nv
   tip is pushed to Artifacts under `refs/heads/nv/<ref>` for a Git
   writer to merge and push.
+- **What a merge needs of the nv server:** today a ref there is one line
+  of commits. The decoder refuses a commit of more than one parent
+  (`server/src/commit.ts`), and Git's ids are worked out with one parent
+  each (`server/src/git.ts`). A Git writer's merge, or the server's own
+  merge above, is neither, so following needs, before anything is taken
+  in:
+  - a commit of more than one parent kept and checked, as a commit is
+    a list of parents and the paths changed against the first;
+  - the line check of a push and of a sync made to allow a merge's other
+    parents, as long as each is a commit the ref already had or one the
+    same push brings;
+  - history walks (what a sync is sent, what a pull request is ahead by,
+    the rebase of a push behind the tip) along the first parent, with a
+    merge's other parents' commits reachable for a fetch;
+  - Git's ids of a commit with every parent it has.
+  Each is its own step with a test that fails first. Until they are
+  built, only a Git push that is a fast-forward of the nv ref, one line
+  of commits of one parent each, is taken in, and anything else leaves
+  the ref diverged.
 
 (Leans on "where Git shares the directory, Git is Git and nv follows",
 at the size of a server, and on "a push lands whole": a followed push
@@ -256,13 +303,17 @@ and decide the questions above before the mirror is turned on.
    written), and of one cut in two at the object limit.
 2. **The mirror in the repository's object:** `sent` and `due`, the
    alarm, the run, and each way it is killed, refused or finds the ref
-   moved, each with a test that fails first. A push to the nv server is
+   moved (a lost `ok`, and a ref another writer moved back to an older
+   commit of nv's, which is diverged), and a commit past a push's
+   limits, each with a test that fails first. A push to the nv server is
    timed with the mirror on and off, against the 4–6 ms in `AGENTS.md`.
 3. **Tokens for Git's readers**, minted for a key that may read.
 4. **The deployment check** above, by the deployer, and this document
    brought up to date with what it found.
-5. **Following Git's writes**, with the pack reader built from the
-   client's.
+5. **Following Git's writes:** first a pack reader for the Worker,
+   chosen and measured as above; then fast-forwards of one line taken
+   in; then merges, with the server's changes for commits of more than
+   one parent listed above.
 6. **The Worker taking Git's push**, if it is still needed.
 
 ## Given up, and open
