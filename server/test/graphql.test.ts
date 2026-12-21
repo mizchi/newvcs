@@ -147,3 +147,63 @@ test("two fields under one name are one field: with other arguments or another f
   const same = await execute(schema(), `{ r: repository(owner: "o", name: "r") { name } r: repository(name: "r", owner: "o") { owner } }`, {}, null, {});
   assert.deepEqual(same, { data: { r: { name: "r", owner: "o" } } });
 });
+
+// A repository of 100 issues, each of which names its repository: connections inside
+// connections, as GitHub's schema has them. Each listing is counted.
+const nested = (calls: { n: number }): Schema => {
+  const repo = { name: "r" };
+  const issues = Array.from({ length: 100 }, (_, i) => ({ number: i + 1, title: "t", repository: repo }));
+  return {
+    query: "Query",
+    types: {
+      Query: { fields: { repository: { type: "Repository", args: ["owner", "name"], resolve: () => repo } } },
+      Repository: { fields: { name: { type: "String" }, issues: { type: "IssueConnection", args: ["first", "last"], resolve: (_p, a) => (calls.n++, { nodes: issues.slice(0, (a.first ?? a.last ?? 100) as number), totalCount: 100 }) } } },
+      IssueConnection: { fields: { nodes: { type: "[Issue]" }, totalCount: { type: "Int" } } },
+      Issue: { fields: { number: { type: "Int" }, title: { type: "String" }, repository: { type: "Repository" } } },
+    },
+  };
+};
+
+test("a query that could come to more than 500,000 nodes is refused before anything runs, as GitHub refuses it", async () => {
+  // The server adversary of the hundred and first round: three levels of `issues(first: 100)`
+  // from a read key held the server 26 s, and four 85 s.
+  const calls = { n: 0 };
+  const query = `query($n: Int) { repository(owner: "o", name: "r") { issues(first: 100) { nodes { repository { issues(first: $n) { nodes { repository { issues(first: 100) { totalCount } } } } } } } } }`;
+  const answer = await execute(nested(calls), query, { n: 50 }, null, {});
+  assert.equal(answer.data, undefined);
+  assert.deepEqual(answer.errors, [
+    { message: "By the time this query traverses to the issues connection, it is requesting up to 505,100 possible nodes which exceeds the maximum limit of 500,000.", type: "MAX_NODE_LIMIT_EXCEEDED" },
+  ]);
+  assert.equal(calls.n, 0);
+  // As many as may be asked for are answered.
+  const fewer = await execute(nested(calls), query, { n: 49 }, null, {});
+  assert.equal(fewer.errors, undefined);
+  assert.equal(calls.n, 1 + 100 + 100 * 49);
+  // A connection asked for how many it has, and for none of its nodes, is no page of them: as on
+  // GitHub, where `gh pr list --json` asks `reactionGroups { users { totalCount } }` of each.
+  const counted = await execute(nested(calls), `{ repository(owner: "o", name: "r") { issues(first: 100) { nodes { repository { issues(first: 100) { nodes { repository { issues { totalCount } } } } } } } } }`, {}, null, {});
+  assert.equal(counted.errors, undefined);
+});
+
+test("a query that resolves as many fields as it may is stopped there, whole", async () => {
+  const calls = { n: 0 };
+  const fields = Array.from({ length: 12 }, (_, i) => `t${i}: title`).join(" ");
+  const answer = await execute(nested(calls), `{ repository(owner: "o", name: "r") { issues(first: 100) { nodes { repository { issues(first: 100) { nodes { ${fields} } } } } } } }`, {}, null, {});
+  assert.equal(answer.data, undefined);
+  // One error, not one for each field past the limit.
+  assert.deepEqual(answer.errors, [{ message: "A query resolves at most 100,000 fields", type: "MAX_NODE_LIMIT_EXCEEDED" }]);
+});
+
+test("what the GraphQL specification refuses is refused: unused fragments and variables, impossible fragments, defaults of the wrong type", async () => {
+  // Hundred and first round: each of these was answered.
+  const said = async (query: string, variables: unknown = {}) => (await execute(schema(), query, variables, null, {})).errors?.map((e) => e.message) ?? [];
+  assert.deepEqual(await said(`{ repository(owner: "o", name: "r") { name } } fragment Unused on Query { __typename }`), ["Fragment Unused was defined, but not used"]);
+  assert.deepEqual(await said(`query Q($x: [[Int]]) { repository(owner: "o", name: "r") { name } }`, { x: [[1]] }), ["Variable $x is declared by Q but not used"]);
+  assert.deepEqual(await said(`{ repository(owner: "o", name: "r") { ... on User { login } } }`), ["Fragment on User can't be spread inside Repository"]);
+  assert.deepEqual(await said(`{ repository(owner: "o", name: "r") { ...u } } fragment u on User { login }`), ["Fragment u on User can't be spread inside Repository"]);
+  assert.deepEqual(await said(`query Q($n: Int = "s") { repository(owner: "o", name: "r") { issues(first: $n) { args } } }`), ['Default value for $n doesn\'t match type Int']);
+  assert.deepEqual(await said(`query Q($n: Int) { repository(owner: "o", name: "r") { issues(first: $n) { args } } }`, { n: "s" }), ["Variable $n of type Int was provided invalid value"]);
+  // What is possible still is: a fragment on an interface inside one of its types, and the other way.
+  assert.deepEqual(await said(`{ node(id: "u") { ... on User { login } } repository(owner: "o", name: "r") { issues(first: 1) { nodes { ... on Node { __typename } } } } }`), []);
+  assert.deepEqual(await said(`query Q($n: Int = 3, $s: [String!] = "a", $f: Float = 1) { repository(owner: "o", name: $s) { issues(first: $n, states: $f) { args } } }`), []);
+});

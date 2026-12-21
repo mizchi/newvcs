@@ -52,6 +52,9 @@ export type Host = {
 type Who = { admin: boolean; hash: string; key: string };
 type PullCommit = { id: string; parent: string | null; rest: Uint8Array };
 type RepoAt = { owner: string; name: string; full: string; stub: DurableObjectStub<Repo>; may: May | "admin"; label: string };
+/// Whether the asker may edit what `by` wrote: a key that may write edits anyone's, one that may
+/// comment only its own (as the server refuses the rest).
+const mayEdit = (r: RepoAt, by: string) => r.may === "admin" || enough(r.may, "write") || (enough(r.may, "comment") && by === r.label);
 type File = { name: string; kind: string; headers: Record<string, string>; body: string; by: string; at: number };
 type Full = { item: CommItem; open: File; body: string; edited: File | null; comments: File[]; reviews: File[]; bodies: Map<string, File>; hidden: Map<string, File> };
 
@@ -137,6 +140,15 @@ class Ask {
   private fulls = new Map<string, Promise<Full>>();
   private diffs = new Map<string, Promise<PullDiff | Refused>>();
   private listed = new Map<string, Promise<PullCommit[] | Refused>>();
+  private lists = new Map<string, Promise<unknown>>();
+  /// A listing, once for the request for what it asks (hundred and first round: the same listing
+  /// asked for in each of a hundred issues, a hundred times over, held the repository 7 s).
+  listOnce<T>(key: unknown[], run: () => Promise<T>): Promise<T> {
+    const said = JSON.stringify(key);
+    let found = this.lists.get(said);
+    if (!found) this.lists.set(said, (found = run()));
+    return found as Promise<T>;
+  }
   readonly host: Host;
   readonly who: Who;
   readonly origin: string;
@@ -154,11 +166,16 @@ class Ask {
     if (!found) {
       found = (async () => {
         const stub = this.host.stub(owner, name);
-        const missing = new GraphQLError(`Could not resolve to a Repository with the name '${full}'.`, "NOT_FOUND");
-        if (!stub || !(await stub.inUse())) throw missing;
-        if (this.who.admin) return { owner, name, full, stub, may: "admin" as const, label: "server" };
+        // Said alike of a repository that is not there and of one this key opens nothing in, so
+        // that a key learns nothing of repositories it may not read (hundred and first round).
+        const missing = new GraphQLError(`Could not resolve to a Repository with the name '${full}': this key opens nothing there, if it is there.`, "NOT_FOUND");
+        if (!stub) throw missing;
+        if (this.who.admin) {
+          if (!(await stub.inUse())) throw missing;
+          return { owner, name, full, stub, may: "admin" as const, label: "server" };
+        }
         const may = await stub.may(this.who.hash);
-        if (!may) throw new GraphQLError(`Could not resolve to a Repository with the name '${full}': this key opens nothing in ${full}.`, "NOT_FOUND");
+        if (!may) throw missing;
         return { owner, name, full, stub, may, label: (await stub.labelFor(this.who.hash)) ?? "?" };
       })();
       this.repos.set(full, found);
@@ -177,16 +194,40 @@ class Ask {
     return found as never;
   }
 
-  /// What a pull request changes, worked out once for the request; `Refused` where it is not
-  /// worked out, with why.
+  /// How many commits of pull requests this request has gone over, and the last of what goes
+  /// over them: one after another, so that each knows what those before it went over.
+  private walked = 0;
+  private walking: Promise<unknown> = Promise.resolve();
+  /// Something that goes over the commits of a pull request, once as many as one pull request
+  /// may have have been gone over in this request no more (hundred and first round: twenty pull
+  /// requests of 9,900 commits each, in one listing, held the repository 23 s).
+  private walk<T>(run: () => Promise<T>, walked: (t: T) => number): Promise<T | Refused> {
+    const next = this.walking.then(async () => {
+      if (this.walked >= PULL_COMMITS_MAX) return new Refused(`this request has gone over ${PULL_COMMITS_MAX.toLocaleString("en-US")} commits of pull requests, as many as one may: ask for fewer at once`);
+      try {
+        const got = await run();
+        this.walked += walked(got);
+        return got;
+      } catch (error) {
+        if (!(error instanceof Refused)) throw error;
+        this.walked += error.walked;
+        return error;
+      }
+    });
+    this.walking = next.catch(() => {});
+    return next;
+  }
+
+  /// What a pull request changes, worked out once for the request for its head and base;
+  /// `Refused` where it is not worked out, with why.
   diff(r: RepoAt, it: CommItem): Promise<PullDiff | Refused> {
-    const key = `${r.full}#${it.number}`;
+    const key = JSON.stringify([r.full, it.head, it.base]);
     let found = this.diffs.get(key);
     if (!found) {
-      found = pullDiff({ stub: r.stub, read: (placed) => this.host.read(placed) }, this.host.differ, it.head!, it.base!).catch((error) => {
-        if (error instanceof Refused) return error;
-        throw error;
-      });
+      found = this.walk(
+        () => pullDiff({ stub: r.stub, read: (placed) => this.host.read(placed) }, this.host.differ, it.head!, it.base!),
+        (d) => d.walked,
+      );
       this.diffs.set(key, found);
     }
     return found;
@@ -195,13 +236,17 @@ class Ask {
   /// The commits of a pull request, oldest first, as Git's `base..head` has them; `Refused` past
   /// as many as are worked out.
   commits(r: RepoAt, it: CommItem): Promise<PullCommit[] | Refused> {
-    const key = `${r.full}#${it.number}`;
+    const key = JSON.stringify([r.full, it.head, it.base]);
     let found = this.listed.get(key);
     if (!found) {
-      found = (async () => {
-        const said = await r.stub.pullCommits(it.head!, it.base!, PULL_COMMITS_MAX, null);
-        return "why" in said ? new Refused(said.why) : (said.commits as PullCommit[]);
-      })();
+      found = this.walk(
+        async () => {
+          const said = await r.stub.pullCommits(it.head!, it.base!, PULL_COMMITS_MAX, null);
+          if ("why" in said) throw Object.assign(new Refused(said.why), { walked: said.walked });
+          return { commits: said.commits as PullCommit[], walked: said.walked };
+        },
+        (c) => c.walked,
+      ).then((c) => (c instanceof Refused ? c : c.commits));
       this.listed.set(key, found);
     }
     return found;
@@ -210,6 +255,14 @@ class Ask {
   /// A pull request's commits as patches, as `git format-patch --stdout --no-signature
   /// base..head` writes them; `Refused` where they are not made.
   async patch(r: RepoAt, it: CommItem): Promise<Uint8Array | Refused> {
+    const made = await this.walk(
+      async () => ({ bytes: await this.patchNow(r, it), walked: 0 }),
+      () => 0,
+    );
+    return made instanceof Refused ? made : made.bytes;
+  }
+
+  private async patchNow(r: RepoAt, it: CommItem): Promise<Uint8Array | Refused> {
     try {
       const reader = { stub: r.stub, read: (placed: Placed[]) => this.host.read(placed) };
       const commits = await pullCommitDiffs(reader, this.host.differ, it.head!, it.base!);
@@ -389,9 +442,9 @@ function commentObject(a: Ask, r: RepoAt, full: Full, f: File) {
     reactionGroups: [],
     url: `${a.origin}/${r.full}/${full.item.kind === "pull" ? "pull" : "issues"}/${n}#issuecomment-${f.name}`,
     viewerDidAuthor: f.by === r.label,
-    viewerCanUpdate: true,
+    viewerCanUpdate: mayEdit(r, f.by),
     viewerCanDelete: false,
-    viewerCanMinimize: true,
+    viewerCanMinimize: r.may === "admin" || enough(r.may, "comment"),
     viewerCanReact: false,
     replyTo: f.headers["reply-to"] ?? null,
   };
@@ -427,7 +480,7 @@ function latest(full: Full): File[] {
 }
 
 function repoObject(a: Ask, r: RepoAt): Record<string, unknown> {
-  const listing = (kind: "issue" | "pull") => (args: Record<string, unknown>) => list(a, r, kind, args);
+  const listing = (kind: "issue" | "pull") => (args: Record<string, unknown>) => a.listOnce([r.full, kind, args], () => list(a, r, kind, args));
   const itemOf = (kind: "issue" | "pull" | null) => async (args: Record<string, unknown>) => {
     const item = await a.item(r, args.number);
     if (kind !== null && item.kind !== kind) {
@@ -544,7 +597,7 @@ function itemObject(a: Ask, r: RepoAt, it: CommItem): Record<string, unknown> {
     locked: false,
     activeLockReason: null,
     viewerDidAuthor: it.by === r.label,
-    viewerCanUpdate: true,
+    viewerCanUpdate: mayEdit(r, it.by),
     repository: repoObject(a, r),
   };
   if (!pull) {
@@ -676,6 +729,7 @@ function commitJson(a: Ask, r: RepoAt, c: PullCommit) {
 
 /// What GitHub calls a change to a file: one whose kind or mode alone changed is `CHANGED`.
 function changeType(f: FileDiff): string {
+  if (f.from !== null) return "RENAMED";
   if (!f.old) return "ADDED";
   if (!f.new) return "DELETED";
   return f.old.mode !== f.new.mode ? "CHANGED" : "MODIFIED";
@@ -684,7 +738,7 @@ function changeType(f: FileDiff): string {
 /// A file of a pull request, as GitHub's REST lists it: its hunks as `patch`, where it has lines.
 function fileJson(a: Ask, r: RepoAt, it: CommItem, f: FileDiff) {
   const side = f.new ?? f.old!;
-  const status = { ADDED: "added", DELETED: "removed", CHANGED: "changed", MODIFIED: "modified" }[changeType(f)];
+  const status = { ADDED: "added", DELETED: "removed", CHANGED: "changed", MODIFIED: "modified", RENAMED: "renamed" }[changeType(f)];
   const at = `${a.origin}/${r.full}`;
   const ref = encodeURIComponent(f.new ? it.head! : it.base!);
   const path = f.path.split("/").map(encodeURIComponent).join("/");
@@ -693,6 +747,7 @@ function fileJson(a: Ask, r: RepoAt, it: CommItem, f: FileDiff) {
     sha: side.sha,
     filename: f.path,
     status,
+    ...(f.from !== null ? { previous_filename: f.from } : {}),
     additions: f.additions,
     deletions: f.deletions,
     changes: f.additions + f.deletions,
@@ -761,13 +816,18 @@ async function list(a: Ask, r: RepoAt, kind: "issue" | "pull" | null, args: Reco
   if (found === null) throw notKept(r);
   const items = last !== null ? found.items.reverse() : found.items;
   const nodes = items.map((it) => itemObject(a, r, it));
+  const start = items.length > 0 ? String(items[0]!.number) : null;
   const end = items.length > 0 ? String(items[items.length - 1]!.number) : null;
+  // Taken from the end with `last`, what more there is comes before the page, and nothing after it
+  // (`before` is not answered); taken with `first`, what more there is comes after it, and a page
+  // after a cursor has at least the item of the cursor before it.
+  const after = args.after !== null && args.after !== undefined;
   return {
     nodes,
     edges: nodes.map((node) => ({ node, cursor: String(node.number) })),
     totalCount: found.total,
     issueCount: found.total,
-    pageInfo: pageInfo(found.more, end),
+    pageInfo: last !== null ? pageInfo(false, end, found.more, start) : pageInfo(found.more, end, after, start),
   };
 }
 
@@ -1468,6 +1528,22 @@ async function issueJson(a: Ask, r: RepoAt, it: CommItem, body?: string) {
   };
 }
 
+/// The page a REST listing is asked for: whole numbers, `per_page` up to `most`. A page past any a
+/// listing could have is still a page, and empty.
+function pageOf(url: URL, most: number): { per: number; page: number } | Response {
+  const whole = (name: string, otherwise: number) => {
+    const said = url.searchParams.get(name);
+    if (said === null) return otherwise;
+    return /^[0-9]{1,30}$/.test(said) && Number(said) >= 1 ? Number(said) : null;
+  };
+  const per = whole("per_page", 30);
+  const page = whole("page", 1);
+  if (per === null || page === null) return message(422, "`per_page` and `page` are each a whole number, 1 or more");
+  return { per: Math.min(per, most), page: Math.min(page, PAGE_FAR) };
+}
+/// A page no listing reaches: past it, every page is as empty as this one.
+const PAGE_FAR = 2 ** 31;
+
 function userJson(a: Ask, login: string) {
   return { login, id: null, node_id: nodeId("U", [login]), type: "User", site_admin: false, html_url: `${a.origin}/${login}` };
 }
@@ -1491,7 +1567,9 @@ async function pullJson(a: Ask, r: RepoAt, it: CommItem, whole = false) {
     ...(await (async () => {
       if (!whole) return {};
       const d = await a.diff(r, it);
-      return d instanceof Refused ? { additions: null, deletions: null, changed_files: null } : { additions: d.additions, deletions: d.deletions, changed_files: d.files.length };
+      // How many commits, as Git's `base..head` counts them (hundred and first round: not said).
+      const commits = await r.stub.ahead(it.head!, it.base!, AHEAD_MAX);
+      return d instanceof Refused ? { additions: null, deletions: null, changed_files: null, commits } : { additions: d.additions, deletions: d.deletions, changed_files: d.files.length, commits };
     })()),
   };
 }
@@ -1527,8 +1605,9 @@ async function rest(a: Ask, request: Request, path: string, url: URL, host: Host
         return gh(201, await issueJson(a, r, await a.item(r, made.number)));
       }
       if (method !== "GET") return message(405, "issues are listed with GET and opened with POST");
-      const per = Math.min(Math.max(Number(url.searchParams.get("per_page") ?? 30) || 30, 1), 100);
-      const page = Math.max(Number(url.searchParams.get("page") ?? 1) || 1, 1);
+      const paged = pageOf(url, 100);
+      if (paged instanceof Response) return paged;
+      const { per, page } = paged;
       const state = url.searchParams.get("state") ?? "open";
       if (!["open", "closed", "all"].includes(state)) return message(422, "`state` is open, closed or all");
       const labels = (url.searchParams.get("labels") ?? "").split(",").filter(Boolean);
@@ -1579,8 +1658,9 @@ async function rest(a: Ask, request: Request, path: string, url: URL, host: Host
     if (sub === "commits") {
       if (area !== "pulls") return message(404, "Not Found: the commits of a pull request are under `pulls/<number>/commits`");
       if (method !== "GET") return message(405, "the commits of a pull request are read with GET");
-      const per = Math.min(Math.max(Number(url.searchParams.get("per_page") ?? 30) || 30, 1), FILES_PAGE_MAX);
-      const page = Math.max(Number(url.searchParams.get("page") ?? 1) || 1, 1);
+      const paged = pageOf(url, FILES_PAGE_MAX);
+      if (paged instanceof Response) return paged;
+      const { per, page } = paged;
       const listed = await a.commits(r, it);
       if (listed instanceof Refused) return message(406, listed.message);
       const headers: Record<string, string> = {};
@@ -1594,8 +1674,9 @@ async function rest(a: Ask, request: Request, path: string, url: URL, host: Host
     if (sub === "files") {
       if (area !== "pulls") return message(404, "Not Found: the files of a pull request are under `pulls/<number>/files`");
       if (method !== "GET") return message(405, "the files of a pull request are read with GET");
-      const per = Math.min(Math.max(Number(url.searchParams.get("per_page") ?? 30) || 30, 1), FILES_PAGE_MAX);
-      const page = Math.max(Number(url.searchParams.get("page") ?? 1) || 1, 1);
+      const paged = pageOf(url, FILES_PAGE_MAX);
+      if (paged instanceof Response) return paged;
+      const { per, page } = paged;
       const d = await a.diff(r, it);
       if (d instanceof Refused) return message(406, d.message);
       const files = d.files.slice((page - 1) * per, page * per);

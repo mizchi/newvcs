@@ -321,3 +321,15 @@ test("a push carries only contents its commits name, refused before any is hashe
   // What it names, taken; the same content named twice is sent once or twice.
   assert.equal((await push(repo, "main", [commit(null, [["a", file("a\n")], ["b", file("a\n")]])], ["a\n", "a\n"])).status, 200);
 });
+
+test("a commit refused for what it says is named, and so is what is wrong with it", async () => {
+  // Hundred and first round: a NUL in the second of three commits was refused as "not a commit's
+  // header and message as Git takes them", which named neither the commit nor the NUL.
+  const repo = fresh();
+  const first = commit(null, [["a", file("a\n")]]);
+  const bad = encode({ parents: [idOf(first)], rest: text("author t <t@example.com> 1 +0000\ncommitter t <t@example.com> 1 +0000\n\nm\0x\n"), changes: [{ path: text("b"), entry: file("b\n") }] });
+  const pushed = await push(repo, "main", [first, bad], ["a\n", "b\n"]);
+  assert.equal(pushed.status, 400, JSON.stringify(pushed.answer));
+  assert.match(pushed.answer.error ?? "", new RegExp(`commit ${hexOf(idOf(bad))}, the 2nd of 2`));
+  assert.match(pushed.answer.error ?? "", /NUL/);
+});

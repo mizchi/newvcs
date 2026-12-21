@@ -107,7 +107,7 @@ import { BodyRefused, type Bounds, guarded, readBody, saidLength, TAKEN_BACK, ta
 import { blobHasher, blobId, hash, hasher, objectId } from "./hash.ts";
 import { MERGE_PUSH_LINES, mergeBytes, mergeLines, merging } from "./merger.ts";
 import compiledMerger from "./merger.wasm";
-import { ADOPT_NOTES, type Answer, type Attested, COMM_PAGE, COMM_REFUSED, enough, EVENTS_PAGE, KINDS, type Landed, type May, type Need, PROMOTED, PROMOTED_ONLY, promotedOnly, PUSH_COMMITS_MAX, PUSH_PARTS_MAX, PUSH_PATHS_MAX, partsOf, SAY_MAX, SCOPE_PATHS, SCOPE_TTL, SCOPE_TTL_MAX, LOG_PAGE, Repo, type Placed, placedOf, type Spots, type Stated, type Step } from "./repo.ts";
+import { ADOPT_NOTES, type Answer, type Attested, COMM_FORBIDDEN, COMM_PAGE, COMM_REFUSED, enough, EVENTS_PAGE, KINDS, type Landed, type May, type Need, PROMOTED, PROMOTED_ONLY, promotedOnly, PUSH_COMMITS_MAX, PUSH_PARTS_MAX, PUSH_PATHS_MAX, partsOf, SAY_MAX, SCOPE_PATHS, SCOPE_TTL, SCOPE_TTL_MAX, LOG_PAGE, Repo, type Placed, placedOf, type Spots, type Stated, type Step } from "./repo.ts";
 import { PACKED_MAX, asKept, unpacking } from "./unpack.ts";
 import compiledUnpacker from "./unpacker.wasm";
 import { dirsOf, KIND_TREE, knownTree, MAX_FILES, MODE_DIR, MODE_GITLINK, scanTree, type Tree } from "./tree.ts";
@@ -1302,6 +1302,12 @@ async function gunzip(bytes: Uint8Array, max: number): Promise<Uint8Array> {
   return out;
 }
 
+/// 1st, 2nd, 3rd, 4th, 11th, 12th, 13th, 21st: a commit's place in a push, as a refusal says it.
+function ordinal(n: number): string {
+  const teen = n % 100 >= 11 && n % 100 <= 13;
+  return `${n}${teen ? "th" : (["th", "st", "nd", "rd"][n % 10] ?? "th")}`;
+}
+
 const worker = {
   async fetch(request: Request, given: Env): Promise<Response> {
     const env: Env = { ...given, OBJECTS: answering(given.OBJECTS) };
@@ -1495,7 +1501,7 @@ const worker = {
         }
         if (request.method !== "POST") return json({ error: "method not allowed" }, 405);
         const may = url.searchParams.get("may") as May | null;
-        if (!may || !KINDS.includes(may)) return json({ error: "a key may `read`, `write`, or be a `worker`, a `checker`, a `supervisor` or a `commenter`: ?may=" }, 400);
+        if (!may || !KINDS.includes(may)) return json({ error: `a key may \`read\`, \`write\`, or be a \`worker\`, a \`checker\`, a \`supervisor\` or a \`commenter\`: ?may=${JSON.stringify(may ?? "").slice(1, -1).slice(0, 64)}` }, 400);
         // A key someone has already, known here by its hash, for a second repository; or a new
         // one, said once in this answer and kept nowhere.
         const known = url.searchParams.get("hash");
@@ -1770,9 +1776,17 @@ const worker = {
           // or a pull request, added, which is read below.
           const commChanges: { path: string; id: Uint8Array }[] = [];
           const commRefused = (error: string) => json({ error, rule: COMM }, 400);
-          for (const bytes of all.slice(0, count)) {
+          for (const [at, bytes] of all.slice(0, count).entries()) {
             const numbered = new Map<string, number>();
-            for (const c of decode(bytes).changes) {
+            // A refusal names the commit it is of, by its id and its place in the push (hundred
+            // and first round: one in a hundred was refused, and nothing said which).
+            let commit: ReturnType<typeof decode>;
+            try {
+              commit = decode(bytes);
+            } catch (error) {
+              return json({ error: `commit ${hex(idOf(bytes))}, the ${ordinal(at + 1)} of ${count}: ${error instanceof Error ? error.message : String(error)}` }, 400);
+            }
+            for (const c of commit.changes) {
               if (rule === COMM) {
                 const path = nameText.decode(c.path);
                 const wrong = commChange(path, c.entry?.mode ?? null);
@@ -2431,6 +2445,7 @@ const worker = {
       // A ref put under its rule while the push was sent: refused as one sent after (fifty-fifth round: 400).
       if (error instanceof Error && error.message.includes(PROMOTED_ONLY)) return json({ error: error.message, rule: PROMOTED }, 403);
       // Refused for the rule `comm` as it landed: said as the rule's.
+      if (error instanceof Error && error.message.includes(COMM_FORBIDDEN)) return json({ error: error.message.replace(COMM_FORBIDDEN, ""), rule: COMM }, 403);
       if (error instanceof Error && error.message.includes(COMM_REFUSED)) return json({ error: error.message.replace(COMM_REFUSED, ""), rule: COMM }, 400);
       return json({ error: String(error instanceof Error ? error.message : error) }, 400);
     }

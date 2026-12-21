@@ -335,3 +335,52 @@ test("a commenter's key withdraws what it sent to comm", async () => {
   // A reader's key withdraws nothing.
   await refused(await t.ask(`/o/r/withdraw/comm?sent=${hex(idOf(c))}&sending=${"ce".repeat(16)}`, { method: "POST", key: t.reader }), 403, /may read/);
 });
+
+test("a commenter's key edits what it wrote and not what another key wrote; a writer's edits either", async () => {
+  // Hundred and first round: a commenter's key retitled another's issue and rewrote another's
+  // comment, and the listing went on showing them under the key that wrote them first.
+  const t = await repository();
+  const made = await t.ask(`/o/r/keys/dave?may=commenter`, { method: "POST" });
+  assert.equal(made.status, 200, await made.clone().text());
+  const other = (await body(made)).key as string;
+  const [i, c] = [ulid(), ulid()];
+  assert.equal((await t.push([[`issues/${i}/open.md`, t.issue("bob's")]], t.commenter)).status, 200);
+  assert.equal((await t.push([[`issues/${i}/${c}.md`, file({ kind: "comment" }, "bob says")]], t.commenter)).status, 200);
+  const on = t.at();
+  for (const target of ["open.md", `${c}.md`]) {
+    const edit = file({ kind: "edit", of: target, title: "dave's now" }, "rewritten");
+    await refused(await t.push([[`issues/${i}/${ulid()}.md`, edit]], other, on), 403, /`dave`.*may edit only what it wrote|wrote/);
+  }
+  // An edit of a file that is nowhere names nothing to edit.
+  await refused(await t.push([[`issues/${i}/${ulid()}.md`, file({ kind: "edit", of: `${ulid()}.md` }, "x")]], t.writer, on), 400, /names no file/);
+  // Its own comment, and one it adds in the same push, a commenter's key edits.
+  const mine = ulid();
+  const own = await t.push([
+    [`issues/${i}/${mine}.md`, file({ kind: "comment" }, "dave says")],
+    [`issues/${i}/${ulid()}.md`, file({ kind: "edit", of: `${mine}.md` }, "dave said")],
+  ], other, on);
+  assert.equal(own.status, 200, await own.clone().text());
+  // Hiding another's comment is a commenter's (as GitHub's triage hides it).
+  assert.equal((await t.push([[`issues/${i}/${ulid()}.md`, file({ kind: "hide", of: `${c}.md` })]], other)).status, 200);
+  // The writer's key edits anyone's.
+  assert.equal((await t.push([[`issues/${i}/${ulid()}.md`, file({ kind: "edit", of: "open.md", title: "alice's title" })]], t.writer)).status, 200);
+  const one = await body(await t.ask("/o/r/comm/comm?number=1"));
+  assert.equal(one.title, "alice's title");
+});
+
+test("a kind the server does not know is refused, and a review is of a commit on the pull request's head", async () => {
+  // Hundred and first round: `kind: merged`, `kind: zzz` and the like were kept for good, for a
+  // later version to give them a meaning; and a review of any commit counted as one of the pull's.
+  const t = await repository();
+  const [i, p] = [ulid(), ulid()];
+  assert.equal((await t.push([[`issues/${i}/open.md`, t.issue("x")], [`pulls/${p}/open.md`, file({ kind: "open", title: "p", head: "main", base: "main" })]])).status, 200);
+  const on = t.at();
+  for (const kind of ["merged", "promoted", "pin", "delete", "transfer", "zzz"]) {
+    await refused(await t.push([[`issues/${i}/${ulid()}.md`, file({ kind })]], t.writer, on), 400, new RegExp(`\`${kind}\` is not a kind this server knows`));
+  }
+  const nowhere = "ab".repeat(32);
+  await refused(await t.push([[`pulls/${p}/${ulid()}.md`, file({ kind: "review", verdict: "approve", commit: nowhere })]], t.commenter, on), 400, /not a commit of `main`/);
+  const head = hex(idOf(t.base));
+  const r = await t.push([[`pulls/${p}/${ulid()}.md`, file({ kind: "review", verdict: "approve", commit: head })]], t.commenter, on);
+  assert.equal(r.status, 200, await r.clone().text());
+});

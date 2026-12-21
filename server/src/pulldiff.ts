@@ -7,6 +7,7 @@
 import { hex, unhex } from "./commit.ts";
 import { blobId, objectId } from "./hash.ts";
 import { eachEntry, KIND_TREE, MODE_DIR, MODE_GITLINK } from "./tree.ts";
+import type { Merger } from "./merger.ts";
 import type { Placed, PullChange, PullSide, Repo } from "./repo.ts";
 
 /// The most commits of a head that are diffed against its base.
@@ -20,19 +21,31 @@ export const PULL_TREES_MAX = 4_096;
 /// The most bytes of contents read and diffed for one answer. A diff costs more than its bytes;
 /// past this it is refused in words, as GitHub refuses a diff too large to show.
 export const PULL_BYTES_MAX = 16 << 20;
+/// The most bytes compared for one answer, a content counted for each file and each commit that
+/// has it: what the answer shows grows with it, and not with what was sent (hundred and first
+/// round: two contents of 330 kB flipped in 150 commits made a patch of 101 MB).
+export const PULL_COMPARED_MAX = 32 << 20;
 
-/// The line diff, from the merger.
-export type Differ = { hunks(a: Uint8Array, b: Uint8Array): Uint8Array };
+/// The line diff, the rules of attributes and the pairing of moves, from the merger.
+export type Differ = Pick<Merger, "hunks" | "diffUnset" | "renamePairs">;
 
 type Entry = { mode: number; id: string };
 /// A side of a file: its entry, its bytes (a submodule's as Git shows it), and Git's id of it.
 export type Side = Entry & { bytes: Uint8Array; sha: string };
 /// `hunks`: what follows `+++` in Git's diff of it, `null` for content Git counts in bytes.
-export type FileDiff = { path: string; old: Side | null; new: Side | null; additions: number; deletions: number; binary: boolean; hunks: Uint8Array | null };
-export type PullDiff = { files: FileDiff[]; additions: number; deletions: number };
+/// `from`: the path a file moved from, `score` how alike the two are, of `SAME`.
+export type FileDiff = { path: string; from: string | null; score: number; old: Side | null; new: Side | null; additions: number; deletions: number; binary: boolean; hunks: Uint8Array | null };
+/// Two contents wholly alike, as Git scores them.
+export const SAME = 60_000;
+/// `walked`: how many commits were gone over to find it.
+export type PullDiff = { files: FileDiff[]; additions: number; deletions: number; walked: number };
 
 const encoder = new TextEncoder();
 const kind = (mode: number) => mode & 0o170000;
+/// A mode as Git reads it from a tree (`canon_mode`): a regular file's is 100644 or 100755 by
+/// whether it may be run, whatever else a tree says of it (hundred and first round: a tree's
+/// 100664 was shown, and a change of 100644 to it alone was a change Git does not see).
+export const canonMode = (mode: number) => (kind(mode) === 0o100000 ? (mode & 0o100 ? 0o100755 : 0o100644) : mode);
 const same = (a: Entry | null, b: Entry | null) => (a === null ? b === null : b !== null && a.mode === b.mode && a.id === b.id);
 /// Paths in the order Git writes them: by their bytes.
 const byBytes = (a: string, b: string) => {
@@ -44,7 +57,11 @@ const byBytes = (a: string, b: string) => {
 const binary = (bytes: Uint8Array) => bytes.subarray(0, 8000).includes(0);
 
 /// Thrown where the diff is not worked out: said to the asker as it is.
-export class Refused extends Error {}
+/// `walked`: how many commits were gone over before it was refused.
+export class Refused extends Error {
+  walked = 0;
+}
+const refused = (why: string, walked: number) => Object.assign(new Refused(why), { walked });
 
 /// Reads what the repository holds, each object held to its id before it is used.
 type Reader = { stub: DurableObjectStub<Repo>; read(placed: Placed[]): Promise<Map<string, Uint8Array>> };
@@ -76,22 +93,32 @@ const COMMITS: Omit<Budget, "trees" | "files"> = { changes: "the pull request's 
 /// them. Throws `Refused` where it is not worked out.
 export async function pullDiff(r: Reader, differ: Differ, head: string, base: string): Promise<PullDiff> {
   const said = await r.stub.pullChanges(head, base, PULL_COMMITS_MAX, PULL_PATHS_MAX);
-  if ("why" in said) throw new Refused(said.why);
+  if ("why" in said) throw refused(said.why, said.walked);
   const budget: Budget = { ...PULL, trees: 0, files: 0 };
-  const [files] = await filesOf(r, differ, [await pairsOf(r, said.changes as PullChange[], budget)], budget);
-  return { files: files!, additions: files!.reduce((n, f) => n + f.additions, 0), deletions: files!.reduce((n, f) => n + f.deletions, 0) };
+  try {
+    const [files] = await filesOf(r, differ, head, [await pairsOf(r, said.changes as PullChange[], budget)], budget);
+    return { files: files!, additions: files!.reduce((n, f) => n + f.additions, 0), deletions: files!.reduce((n, f) => n + f.deletions, 0), walked: said.walked };
+  } catch (error) {
+    if (error instanceof Refused) error.walked = said.walked;
+    throw error;
+  }
 }
 
 /// The commits of `head` that `base` does not have, oldest first, each with what it changes
 /// against its parent, a file at a time. Throws `Refused` where that is not worked out.
 export async function pullCommitDiffs(r: Reader, differ: Differ, head: string, base: string): Promise<{ id: string; rest: Uint8Array; files: FileDiff[] }[]> {
   const said = await r.stub.pullCommits(head, base, PULL_COMMITS_MAX, PULL_PATHS_MAX);
-  if ("why" in said) throw new Refused(said.why);
+  if ("why" in said) throw refused(said.why, said.walked);
   const budget: Budget = { ...COMMITS, trees: 0, files: 0 };
-  const pairs: Pair[][] = [];
-  for (const c of said.commits) pairs.push(await pairsOf(r, c.changes as PullChange[], budget));
-  const files = await filesOf(r, differ, pairs, budget);
-  return said.commits.map((c, i) => ({ id: c.id, rest: c.rest, files: files[i]! }));
+  try {
+    const pairs: Pair[][] = [];
+    for (const c of said.commits) pairs.push(await pairsOf(r, c.changes as PullChange[], budget));
+    const files = await filesOf(r, differ, head, pairs, budget);
+    return said.commits.map((c, i) => ({ id: c.id, rest: c.rest, files: files[i]! }));
+  } catch (error) {
+    if (error instanceof Refused) error.walked = said.walked;
+    throw error;
+  }
 }
 
 /// Each file a list of changes changes, with what it was and is, in the order Git writes them.
@@ -103,14 +130,14 @@ async function pairsOf(r: Reader, changes: PullChange[], budget: Budget): Promis
   const holding = await contents(r, within, (bytes) => objectId(KIND_TREE, bytes));
   const entry = (path: string, side: PullSide): Entry | null => {
     if (!side) return null;
-    if (!side.within) return { mode: side.mode, id: side.id };
+    if (!side.within) return { mode: canonMode(side.mode), id: side.id };
     const name = path.slice(path.lastIndexOf("/") + 1);
     let mode: number | null = null;
     eachEntry(holding.get(side.within)!, (n, child, m) => {
       if (n === name && hex(child) === side.id) mode = m;
     });
     if (mode === null) throw new Error(`\`${path}\` is not in the directory it was found in`);
-    return { mode, id: side.id };
+    return { mode: canonMode(mode), id: side.id };
   };
 
   // What each path says of everything below it, the shallowest first: a deeper one says what is
@@ -126,7 +153,9 @@ async function pairsOf(r: Reader, changes: PullChange[], budget: Budget): Promis
     let level: { path: string; old: Entry | null; new: Entry | null }[] = [{ path, old, new: now }];
     while (level.length > 0) {
       const ids = level.flatMap((l) => [l.old, l.new].filter((e): e is Entry => e !== null && e.mode === MODE_DIR).map((e) => e.id));
-      budget.trees += new Set(ids).size;
+      // Each directory where it is, however many places one tree is (hundred and first round: a
+      // tree that is each other twice over is a million paths from 21 trees).
+      budget.trees += level.length;
       if (budget.trees > PULL_TREES_MAX) throw tooMany(budget, `files in more than ${PULL_TREES_MAX.toLocaleString("en-US")} directories`);
       const read = await contents(r, ids, (bytes) => objectId(KIND_TREE, bytes));
       const next: typeof level = [];
@@ -139,7 +168,7 @@ async function pairsOf(r: Reader, changes: PullChange[], budget: Budget): Promis
             return;
           }
           eachEntry(read.get(e.id)!, (name, child, mode) => {
-            names.set(name, { ...(names.get(name) ?? { old: null, new: null }), [side]: { mode, id: hex(child) } });
+            names.set(name, { ...(names.get(name) ?? { old: null, new: null }), [side]: { mode: canonMode(mode), id: hex(child) } });
           });
         };
         take(l.old, "old");
@@ -173,8 +202,9 @@ async function pairsOf(r: Reader, changes: PullChange[], budget: Budget): Promis
 }
 
 /// Each list of files diffed, their contents read once for all of them, at most
-/// `PULL_BYTES_MAX` of them in all.
-async function filesOf(r: Reader, differ: Differ, lists: Pair[][], budget: Budget): Promise<FileDiff[][]> {
+/// `PULL_BYTES_MAX` of them in all; files moved paired as Git pairs them, and each read by the
+/// rules of attributes at the tip of `head`, as Git reads a diff by those of what is checked out.
+async function filesOf(r: Reader, differ: Differ, head: string, lists: Pair[][], budget: Budget): Promise<FileDiff[][]> {
   const ids = lists.flat().flatMap((f) => [f.old, f.new].filter((e): e is Entry => e !== null && e.mode !== MODE_GITLINK).map((e) => e.id));
   // Each content once, however many files have it.
   const read = await contents(r, ids, blobId, PULL_BYTES_MAX, budget);
@@ -198,24 +228,80 @@ async function filesOf(r: Reader, differ: Differ, lists: Pair[][], budget: Budge
     }
     return { ...e, bytes: read.get(e.id)!, sha: shas.get(e.id)! };
   };
-  return lists.map((files) =>
-    files.map((f) => {
-      const [old, now] = [sideOf(f.old), sideOf(f.new)];
-      const empty = new Uint8Array();
-      const [a, b] = [old?.bytes ?? empty, now?.bytes ?? empty];
-      const isBinary = binary(a) || binary(b);
-      const hunks = isBinary ? null : differ.hunks(a, b);
-      // What `--numstat` counts: each line of the hunks that one side has and the other not.
-      let [added, removed] = [0, 0];
-      if (hunks) {
-        for (let i = 0; i < hunks.length; i = hunks.indexOf(10, i) + 1 || hunks.length) {
-          if (hunks[i] === 0x2b) added++;
-          else if (hunks[i] === 0x2d) removed++;
-        }
+  let compared = 0;
+  for (const f of lists.flat()) for (const e of [f.old, f.new]) if (e && e.mode !== MODE_GITLINK) compared += read.get(e.id)!.length;
+  if (compared > PULL_COMPARED_MAX) throw tooMany(budget, `more than ${PULL_COMPARED_MAX / (1 << 20)} MiB of files`);
+  const unset = await attributesOf(r, differ, head, lists.flat().map((f) => f.path), budget);
+  const empty = new Uint8Array();
+  return lists.map((files) => {
+    type Paired = { path: string; from: string | null; score: number; old: Side | null; new: Side | null; unset: boolean };
+    const all: (Paired | null)[] = files.map((f) => ({ path: f.path, from: null, score: 0, old: sideOf(f.old), new: sideOf(f.new), unset: unset(f.path) }));
+    // A file removed and one added that are one file moved: the added one holds both.
+    const [removed, added] = [all.flatMap((f, i) => (f!.old && !f!.new ? [i] : [])), all.flatMap((f, i) => (f!.new && !f!.old ? [i] : []))];
+    if (removed.length > 0 && added.length > 0) {
+      const moved = (i: number, side: Side) => ({ path: all[i]!.path, mode: side.mode, content: side.id, binary: all[i]!.unset, bytes: side.bytes });
+      for (const [i, j, score] of differ.renamePairs(
+        removed.map((i) => moved(i, all[i]!.old!)),
+        added.map((j) => moved(j, all[j]!.new!)),
+      )) {
+        const [gone, came] = [all[removed[i]!]!, all[added[j]!]!];
+        // Either name's attributes may say so, as Git asks of each side.
+        all[added[j]!] = { ...came, from: gone.path, score, old: gone.old, unset: came.unset || gone.unset };
+        all[removed[i]!] = null;
       }
-      return { path: f.path, old, new: now, additions: added, deletions: removed, binary: isBinary, hunks };
-    }),
-  );
+    }
+    return all
+      .filter((f): f is Paired => f !== null)
+      .map((f) => {
+        const [a, b] = [f.old?.bytes ?? empty, f.new?.bytes ?? empty];
+        const isBinary = f.unset || binary(a) || binary(b);
+        const hunks = isBinary ? null : differ.hunks(a, b);
+        // What `--numstat` counts: each line of the hunks that one side has and the other not.
+        let [added, removed] = [0, 0];
+        if (hunks) {
+          for (let i = 0; i < hunks.length; i = hunks.indexOf(10, i) + 1 || hunks.length) {
+            if (hunks[i] === 0x2b) added++;
+            else if (hunks[i] === 0x2d) removed++;
+          }
+        }
+        return { path: f.path, from: f.from, score: f.score, old: f.old, new: f.new, additions: added, deletions: removed, binary: isBinary, hunks };
+      });
+  });
+}
+
+/// Whether the rules at the tip of `head` say a path's changes are not shown as lines: each
+/// directory's `.gitattributes` on the way to one of `paths`, a file, read as Git reads them.
+async function attributesOf(r: Reader, differ: Differ, head: string, paths: string[], budget: Budget): Promise<(path: string) => boolean> {
+  const dirs = new Set<string>([""]);
+  for (const path of paths) for (let i = path.indexOf("/"); i > 0; i = path.indexOf("/", i + 1)) dirs.add(path.slice(0, i));
+  const said = await r.stub.pullAttributes(head, [...dirs]);
+  if ("why" in said) throw new Refused(said.why);
+  const found = said.files as { dir: string; side: NonNullable<PullSide> }[];
+  if (found.length === 0) return () => false;
+  // A file found in a directory set whole has its mode in that directory's tree.
+  const within = [...new Set(found.flatMap((f) => (f.side.within ? [f.side.within] : [])))];
+  budget.trees += within.length;
+  if (budget.trees > PULL_TREES_MAX) throw tooMany(budget, `files in more than ${PULL_TREES_MAX.toLocaleString("en-US")} directories`);
+  const holding = await contents(r, within, (bytes) => objectId(KIND_TREE, bytes));
+  const modeOf = (side: NonNullable<PullSide>) => {
+    if (!side.within) return canonMode(side.mode);
+    let mode: number | null = null;
+    eachEntry(holding.get(side.within)!, (name, child, m) => {
+      if (name === ".gitattributes" && hex(child) === side.id) mode = canonMode(m);
+    });
+    return mode;
+  };
+  // Only a file: Git does not follow a link there.
+  const files = found.filter((f) => modeOf(f.side) === 0o100644 || modeOf(f.side) === 0o100755);
+  const read = await contents(r, files.map((f) => f.side.id), blobId, PULL_BYTES_MAX, budget);
+  const rules = new Map(files.map((f) => [f.dir, read.get(f.side.id)!]));
+  if (rules.size === 0) return () => false;
+  const known = new Map<string, boolean>();
+  return (path) => {
+    let unset = known.get(path);
+    if (unset === undefined) known.set(path, (unset = differ.diffUnset(path, rules)));
+    return unset;
+  };
 }
 
 /// A name as Git writes it in a diff, with `core.quotePath` as Git has it by default: in quotes,
@@ -230,32 +316,60 @@ export function quoted(name: string): string {
   return `${out}"`;
 }
 
+/// A move as Git writes it where room matters (`pprint_rename`): what the two names share, once,
+/// around what differs. The shared start ends in a slash and the shared end begins with one, and
+/// the two may share a slash between them, so that a directory taken out or put in leaves one
+/// side of the braces empty. A name Git quotes is written whole, each side quoted for itself.
+export function renameName(from: string, to: string): string {
+  const [a, b] = [quoted(from), quoted(to)];
+  if (a !== from || b !== to) return `${a} => ${b}`;
+  // Neither is quoted: each character is a byte.
+  let prefix = 0;
+  for (let i = 0; i < Math.min(from.length, to.length) && from[i] === to[i]; i++) if (from[i] === "/") prefix = i + 1;
+  // The end may begin with the slash the start ends with, and no further back.
+  const least = Math.max(prefix - 1, 0);
+  let suffix = 0;
+  for (let i = 0; i < Math.min(from.length, to.length); i++) {
+    const x = from[from.length - 1 - i];
+    if (x !== to[to.length - 1 - i] || i >= from.length - least || i >= to.length - least) break;
+    if (x === "/") suffix = i + 1;
+  }
+  const [was, is] = [from.slice(prefix, Math.max(from.length - suffix, prefix)), to.slice(prefix, Math.max(to.length - suffix, prefix))];
+  return prefix + suffix === 0 ? `${was} => ${is}` : `${from.slice(0, prefix)}{${was} => ${is}}${from.slice(from.length - suffix)}`;
+}
+
 const ABBREV = 7;
+const NULL_SHA = /^0+$/;
 const octal = (mode: number) => mode.toString(8).padStart(6, "0");
 
 /// One file's part of the diff, as `git diff` writes it, as parts of bytes: a change of kind (a
 /// file become a link) as the one removed and the other added.
 export function patchOf(differ: Differ, f: FileDiff, out: Uint8Array[] = []): Uint8Array[] {
-  if (f.old && f.new && kind(f.old.mode) !== kind(f.new.mode)) {
+  if (f.old && f.new && f.from === null && kind(f.old.mode) !== kind(f.new.mode)) {
     const empty = new Uint8Array();
     const half = (old: Side | null, now: Side | null): FileDiff => ({ ...f, old, new: now, hunks: f.binary ? null : differ.hunks(old?.bytes ?? empty, now?.bytes ?? empty) });
     patchOf(differ, half(f.old, null), out);
     return patchOf(differ, half(null, f.new), out);
   }
   // Every name is quoted to ASCII: the text before the hunks is one byte a character.
-  const [a, b] = [quoted(`a/${f.path}`), quoted(`b/${f.path}`)];
+  const [a, b] = [quoted(`a/${f.from ?? f.path}`), quoted(`b/${f.path}`)];
   const lines = [`diff --git ${a} ${b}`];
   const none = "0".repeat(ABBREV);
   const short = (s: Side) => s.sha.slice(0, ABBREV);
   const said = () => out.push(encoder.encode(lines.map((l) => `${l}\n`).join("")));
   if (f.old && f.new) {
+    // A change of mode is said first, a move after it.
     if (f.old.mode !== f.new.mode) lines.push(`old mode ${octal(f.old.mode)}`, `new mode ${octal(f.new.mode)}`);
+    if (f.from !== null) lines.push(`similarity index ${Math.trunc((f.score * 100) / SAME)}%`, `rename from ${quoted(f.from)}`, `rename to ${quoted(f.path)}`);
     if (f.old.sha === f.new.sha) return (said(), out);
     lines.push(f.old.mode !== f.new.mode ? `index ${short(f.old)}..${short(f.new)}` : `index ${short(f.old)}..${short(f.new)} ${octal(f.new.mode)}`);
   } else if (f.new) {
-    lines.push(`new file mode ${octal(f.new.mode)}`, `index ${none}..${short(f.new)}`);
+    lines.push(`new file mode ${octal(f.new.mode)}`);
+    // Git writes the ids only where they differ: a submodule at the all-zero id is the id of nothing.
+    if (!NULL_SHA.test(f.new.sha)) lines.push(`index ${none}..${short(f.new)}`);
   } else if (f.old) {
-    lines.push(`deleted file mode ${octal(f.old.mode)}`, `index ${short(f.old)}..${none}`);
+    lines.push(`deleted file mode ${octal(f.old.mode)}`);
+    if (!NULL_SHA.test(f.old.sha)) lines.push(`index ${short(f.old)}..${none}`);
   }
   const [left, right] = [f.old ? a : "/dev/null", f.new ? b : "/dev/null"];
   // Contents the same on both sides (an empty file added) have no more to say.

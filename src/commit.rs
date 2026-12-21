@@ -89,16 +89,30 @@ pub fn unsigned(rest: &[u8]) -> std::borrow::Cow<'_, [u8]> {
 /// again, and the header ended. Asked of what a server hands over, not of what a store has: a
 /// history Git wrote is read as Git wrote it (second pass of the thirteenth round).
 pub fn header_as_git_takes(rest: &[u8]) -> bool {
+  header_refusal(rest).is_none()
+}
+
+/// What is wrong with a commit's header and message as Git's `fsck` takes them, or `None` where
+/// nothing is (`headerRefusal` in `server/src/commit.ts`): said for the one thing wrong, so that a
+/// refusal tells which commit to rewrite and how (hundred and first round: a server refused all of
+/// them with one sentence, naming no commit).
+pub fn header_refusal(rest: &[u8]) -> Option<String> {
   let (header, ended) = match rest.windows(2).position(|pair| pair == b"\n\n") {
     Some(end) => (&rest[..end + 1], true),
     None => (rest, rest.ends_with(b"\n")),
   };
   // Nor a NUL anywhere, the message included: Git's commit refuses one and its `fsck --strict`
   // calls it `nulInCommit` (sixty-third round: a server took one, and the history failed fsck).
-  if !ended || !rest_ok(rest) || rest.contains(&0) {
-    return false;
+  if rest.contains(&0) {
+    return Some("it holds a NUL, which Git's commit will not write and its `fsck --strict` calls `nulInCommit`".into());
+  }
+  if !ended {
+    return Some("its header is not ended by a new line".into());
   }
   let lines: Vec<&[u8]> = header.strip_suffix(b"\n").unwrap_or(header).split(|&b| b == b'\n').collect();
+  if lines.iter().any(|line| line.starts_with(b"tree ") || line.starts_with(b"parent ")) {
+    return Some("its header has a `tree` or `parent` line of its own".into());
+  }
   let ident = |line: &[u8], field: &[u8]| -> bool {
     let Some(p) = line.strip_prefix(field) else { return false };
     let stop = |p: &[u8]| p.iter().position(|b| b"<>\n".contains(b)).unwrap_or(p.len());
@@ -132,10 +146,21 @@ pub fn header_as_git_takes(rest: &[u8]) -> bool {
     let Some(tz) = p[digits..].strip_prefix(b" ") else { return false };
     tz.len() == 5 && (tz[0] == b'+' || tz[0] == b'-') && tz[1..].iter().all(u8::is_ascii_digit)
   };
-  lines.len() >= 2
-    && ident(lines[0], b"author ")
-    && ident(lines[1], b"committer ")
-    && !lines[2..].iter().any(|line| line.starts_with(b"author ") || line.starts_with(b"committer "))
+  let as_git = |field: &str| {
+    format!(
+      "its {field} line is not `{field} name <email> date zone` as Git's `fsck` reads one (a name before the email, a date of digits at most 2^63-1, a zone of a sign and four digits)"
+    )
+  };
+  if !ident(lines[0], b"author ") {
+    return Some(if lines[0].starts_with(b"author ") { as_git("author") } else { "its header does not begin with an author line".into() });
+  }
+  if !lines.get(1).is_some_and(|line| ident(line, b"committer ")) {
+    return Some(as_git("committer"));
+  }
+  if lines[2..].iter().any(|line| line.starts_with(b"author ") || line.starts_with(b"committer ")) {
+    return Some("it says who made it twice: a second `author` or `committer` line".into());
+  }
+  None
 }
 
 impl Commit {
@@ -384,6 +409,28 @@ mod tests {
   }
 
   /// Second pass: headers that pass `rest_ok` and that Git's `fsck` refuses.
+  #[test]
+  fn a_header_git_would_not_take_is_refused_for_what_is_wrong_with_it() {
+    // Hundred and first round, as `headerRefusal` on the server: one sentence was said for all of them.
+    let good = "author a <a@b> 1 +0000\ncommitter a <a@b> 1 +0000\n";
+    assert_eq!(header_refusal(format!("{good}\nm\n").as_bytes()), None);
+    let cases: [(String, &str); 8] = [
+      (format!("{good}\nm\0x\n"), "nulInCommit"),
+      ("author <e@x> 1 +0000\ncommitter a <a@b> 1 +0000\n\nm\n".into(), "its author line"),
+      ("author t <t@e>\ncommitter a <a@b> 1 +0000\n\nm\n".into(), "its author line"),
+      ("author a <a@b> 1 +0000\ncommitter a <a@b>\n\nm\n".into(), "its committer line"),
+      ("author a <a@b> 1 +0000\n\nm\n".into(), "its committer line"),
+      (format!("{good}author a <a@b> 1 +0000\n\nm\n"), "says who made it twice"),
+      ("author a <a@b> 1 +0000\ncommitter a <a@b> 1 +0000".into(), "not ended"),
+      (format!("{good}parent 00\n\nm\n"), "`tree` or `parent`"),
+    ];
+    for (rest, reason) in cases {
+      let said = header_refusal(rest.as_bytes()).unwrap_or_default();
+      assert!(said.contains(reason), "{rest:?}: {said}");
+      assert!(!header_as_git_takes(rest.as_bytes()));
+    }
+  }
+
   #[test]
   fn a_header_is_held_to_what_git_takes_where_a_server_hands_it_over() {
     assert!(header_as_git_takes(TEST_REST));

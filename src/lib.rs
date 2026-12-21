@@ -31,6 +31,7 @@ pub mod manifest;
 pub mod mirror;
 pub mod output;
 pub mod remote;
+pub mod renames;
 pub mod safe;
 pub mod store;
 pub mod team;
