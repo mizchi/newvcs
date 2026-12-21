@@ -223,19 +223,28 @@ is dropped, and nothing nv's writers committed is either.
   the checks a push is held to, in the one place they are made ("what
   comes from outside is checked where it comes in"). A commit that does
   not pass is not taken, and the ref is diverged as above. The making of
-  nv's commits from Git's objects is the client's (`nv import`), built
-  into the Worker's WebAssembly as the merger is, not written a second
-  time. A pack reader is not there to be built in: the client reads
-  loose objects itself and asks `git cat-file` for packed ones
-  (`src/git.rs`), and a Worker has no Git to ask. One has to be chosen
-  or written: inflating a pack's objects and resolving their deltas,
-  both kinds, held to the sizes above before an object is unpacked. A
-  pack's format is Git's and nothing more, so gitoxide's (`gix-pack`'s
-  decoding of pack data, not its store) is the first to be weighed,
-  under "Borrowing from gitoxide" in `AGENTS.md`. What it adds to the
-  Worker's size, and how much memory a pack takes to read within its
-  128 MB, is measured before it is chosen; a pack too large to read at
-  once is read a commit at a time, as Git ids are worked out now.
+  an nv commit from a Git commit's changes is the client's (`nv import`),
+  built into the Worker's WebAssembly as the merger is, not written a
+  second time. Two things it leans on are Git's, and a Worker has no Git
+  to ask:
+  - **The changes of each commit.** The client has them from
+    `git log --raw` and `git diff-tree`. The Worker works them out
+    itself, from the commit's tree and its first parent's, going only
+    into directories whose ids differ, so that it costs what changed
+    and not the tree (property 1). Its output is held to `git log
+    --raw`'s for the same commits in a test, before it is used.
+  - **The objects in a pack.** The client reads loose objects itself
+    and asks `git cat-file` for packed ones (`src/git.rs`). One has to
+    be chosen or written: inflating a pack's objects and resolving their
+    deltas, both kinds, held to the sizes above before an object is
+    unpacked. A pack's format is Git's and nothing more, so gitoxide's
+    (`gix-pack`'s decoding of pack data, not its store) is the first to
+    be weighed, under "Borrowing from gitoxide" in `AGENTS.md`.
+
+  What these add to the Worker's size, and how much memory a pack takes
+  to read within its 128 MB, is measured before they are chosen; a pack
+  too large to read at once is read a commit at a time, as Git ids are
+  worked out now.
 - **Taking it in:** Git's commits are kept as Git made them, with their
   own ids: they are what every Git clone of Artifacts already has, and a
   rebase would give them others. If nv's ref has not moved past the
@@ -327,8 +336,9 @@ and decide the questions above before the mirror is turned on.
    with the token is refused after either.
 4. **The deployment check** above, by the deployer, and this document
    brought up to date with what it found.
-5. **Following Git's writes:** first a pack reader for the Worker,
-   chosen and measured as above; then fast-forwards of one line taken
+5. **Following Git's writes:** first a pack reader for the Worker and
+   the changes of a commit worked out from its trees, each chosen and
+   measured as above; then fast-forwards of one line taken
    in; then merges, with the server's changes for commits of more than
    one parent listed above.
 6. **The Worker taking Git's push**, if it is still needed.
