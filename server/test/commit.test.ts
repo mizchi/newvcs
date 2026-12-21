@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { conflicts, decode, encode, folded, refBeside, headerAsGitTakes, hex, idOf, modulesLink, nameOk, pathOk, pathsConflict, restOk, type Commit } from "../src/commit.ts";
+import { conflicts, decode, encode, folded, refBeside, headerAsGitTakes, headerRefusal, hex, idOf, modulesLink, nameOk, pathOk, pathsConflict, restOk, type Commit } from "../src/commit.ts";
 import { decodeTree } from "../src/tree.ts";
 
 const text = (s: string) => new TextEncoder().encode(s);
@@ -142,6 +142,32 @@ test("a NUL in a commit's message is refused, as Git's fsck refuses it", () => {
   const rest = (message: string) => new TextEncoder().encode(`author a <a@b> 1 +0000\ncommitter a <a@b> 1 +0000\n\n${message}`);
   assert.ok(headerAsGitTakes(rest("m\n")));
   for (const message of ["m\0x\n", "\0", "m\n\n\0\n"]) assert.ok(!headerAsGitTakes(rest(message)), JSON.stringify(message));
+});
+
+test("a header Git would not take is refused for what is wrong with it", () => {
+  // Hundred and first round: a NUL in a message, an author with no name or no date, and a second
+  // author were all refused with one sentence of "who made it and why", naming nothing.
+  const rest = (header: string, message = "m\n") => new TextEncoder().encode(`${header}\n${message}`);
+  const good = "author a <a@b> 1 +0000\ncommitter a <a@b> 1 +0000\n";
+  assert.equal(headerRefusal(rest(good)), null);
+  const cases: [Uint8Array, RegExp][] = [
+    [rest(good, "m\0x\n"), /a NUL.*nulInCommit/],
+    [rest("author <e@x> 1 +0000\ncommitter a <a@b> 1 +0000\n"), /author line.*name <email> date zone/],
+    [rest("author t <t@e>\ncommitter a <a@b> 1 +0000\n"), /author line/],
+    [rest("author a <a@b> 1 +0000\ncommitter a <a@b>\n"), /committer line/],
+    [rest("author a <a@b> 1 +0000\n"), /committer line/],
+    [rest(good + "author a <a@b> 1 +0000\n"), /says who made it twice/],
+    [new TextEncoder().encode("author a <a@b> 1 +0000\ncommitter a <a@b> 1 +0000"), /not ended/],
+    [rest("committer a <a@b> 1 +0000\nauthor a <a@b> 1 +0000\n"), /author line/],
+    [rest(good + "parent 0000\n"), /tree.*parent/],
+  ];
+  for (const [given, reason] of cases) {
+    const said = headerRefusal(given);
+    assert.match(said ?? "", reason, new TextDecoder("latin1").decode(given));
+    assert.equal(headerAsGitTakes(given), false);
+  }
+  const commit = encode({ parents: [], rest: rest(good, "m\0x\n"), changes: [] } as unknown as Commit);
+  assert.throws(() => decode(commit), /NUL/);
 });
 
 test("a date is read as Git's fsck reads it", () => {

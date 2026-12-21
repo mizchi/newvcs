@@ -638,6 +638,30 @@ fn a_push_of_more_commits_than_a_server_takes_is_refused_before_anything_is_sent
   assert_eq!(reader.read("a.txt").as_deref(), Some("0\n"));
 }
 
+#[test]
+fn a_commit_git_would_not_take_is_refused_before_anything_is_sent_and_named_by_its_git_id() {
+  // Hundred and first round: a history imported from Git with a NUL in one message was taken in,
+  // and the server then refused the push in one sentence that named neither the commit nor why.
+  let Ok(server) = std::env::var("NV_SERVER") else {
+    eprintln!("NV_SERVER is not set: skipping the test against a server");
+    return;
+  };
+  let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("remote-nul-message");
+  let _ = std::fs::remove_dir_all(&root);
+  std::fs::create_dir_all(root.join("repo")).unwrap();
+  let made = sh(
+    &root.join("repo"),
+    "git init -q -b main . && echo readme > README.md && git add -A && git commit -q -m first && \
+     c=$(git cat-file commit HEAD | sed 's/^first$/first\\x00after a NUL/' | git hash-object -t commit -w --literally --stdin) && \
+     git update-ref refs/heads/main $c && echo $c",
+  );
+  let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+  let url = format!("{server}/t/nul-message-{}-{unique}", std::process::id());
+  let mut writer = Peer::new(&root, "writer", &[], &url);
+  let refused = writer.push().unwrap_err();
+  assert!(refused.contains(&made.trim()[..12]) && refused.contains("NUL") && refused.contains("nothing was sent"), "{refused}");
+}
+
 /// A server, a repository with `shared.txt` of twenty lines, and peers of it on a new ref.
 fn shared_file(name: &str) -> Option<(PathBuf, String)> {
   let Ok(server) = std::env::var("NV_SERVER") else {

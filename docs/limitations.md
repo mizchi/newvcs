@@ -39,10 +39,13 @@
   request's diff, commits and patches included (but not the patches of a
   binary file), and not for `gh issue status`, `gh pr status`,
   free-text search, a merge other than by promotion (squash, rebase, a
-  message of its own) or anything that removes. Any key that may comment may close or label any issue:
-  who opened one does not own it. A pull request's diff and patches show a
-  moved file as removed and added, where Git shows a rename; they do not
-  read `.gitattributes`; and a merged one's are empty.
+  message of its own) or anything that removes. Any key that may comment
+  may close or label any issue, and edit only what it wrote: who opened
+  one does not own it. REST's `raw_url`, `blob_url` and `contents_url` of
+  a pull request's files are not answered, and a front that takes https
+  and asks the server over http makes every URL the server writes http. A pull request's diff and patches
+  read `.gitattributes` at the tip of its head, not a `diff` driver's
+  `textconv` or `funcname`; and a merged one's are empty.
 
 - A deployed server has not been measured, nor checked by anyone but its
   deployer: `tools/check-server.sh` is what a deployer runs
@@ -440,11 +443,21 @@
   they are, unpacked by the server: what it costs is what the answer
   holds, as a read of any content by itself is. What one push unpacks is
   bounded (["The server"](server.md), "What one request may be").
-- A commit whose message holds a NUL, that gives a file mode 100664, or
-  a submodule at the all-zero id, is taken, by the server and the client:
-  Git's history has them, and every imported commit has to give back its
-  Git id. `git fsck` of such a history warns (`--strict` says `nullSha1`
-  as an error); a remote that refuses warnings refuses its export.
+- A commit that gives a file mode 100664, or a submodule at the all-zero
+  id, is taken, by the server and the client: Git's history has them,
+  and every imported commit has to give back its Git id. `git fsck` of
+  such a history warns (`--strict` says `nullSha1` as an error); a
+  remote that refuses warnings refuses its export. A pull request's diff
+  and patches show 100664 as Git does, as 100644, and a change of mode
+  between the two as none (hundred and first round).
+- A commit whose message holds a NUL is read from Git and cannot be
+  pushed: Git's commit will not write one and its `fsck --strict` calls
+  it `nulInCommit` (sixty-third round). Nor can one whose author or
+  committer line Git's `fsck` calls an error (no name before the email,
+  no date, a date past 2^63-1). The client refuses such a commit before
+  it sends anything, by its Git id, and says what is wrong with it; a
+  server refusing one names it by its nv id and its place in the push
+  (hundred and first round: one sentence for all of them, naming none).
 - Changes in another order, or a removal of a path the parent does not
   have, make a commit another nv id for the same Git commit; neither the
   server nor the client refuses them (seventeenth round). The order

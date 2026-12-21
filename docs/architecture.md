@@ -63,6 +63,7 @@ flowchart TB
   subgraph merge["Merging and Git's rules"]
     direction LR
     textdiff["textdiff"]
+    renames["renames: moves, as Git pairs them"]
     drivers["drivers: merge drivers"]
     union["union: merge=union"]
     eol["eol: line endings"]

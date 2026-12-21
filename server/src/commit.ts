@@ -60,7 +60,8 @@ export function decode(bytes: Uint8Array): Commit {
   const rest = take(u32());
   // Git's commit is the tree, the parents, and then these bytes: a `parent` line among them would
   // be a parent every client's Git history has and the ref does not (thirteenth round).
-  if (!headerAsGitTakes(rest)) throw new Error("what a commit says of who made it and why is not a commit's header and message as Git takes them");
+  const wrong = headerRefusal(rest);
+  if (wrong !== null) throw new Error(`what a commit says of who made it and why is not as Git takes it: ${wrong}`);
   const changes: Change[] = [];
   for (let n = u32(); n > 0; n--) {
     const path = take(u32());
@@ -187,6 +188,13 @@ export function restOk(rest: Uint8Array): boolean {
 /// side): an author line, then a committer line, each `name <email> date zone` as `fsck_ident`
 /// checks them; neither again; and the header ended (second pass of the thirteenth round).
 export function headerAsGitTakes(rest: Uint8Array): boolean {
+  return headerRefusal(rest) === null;
+}
+
+/// What is wrong with a commit's header and message as Git takes them, or null where nothing is
+/// (`commit::header_refusal` on the other side). Said for the one thing wrong, so that a refusal
+/// tells which commit to rewrite and how (hundred and first round: one sentence for all of them).
+export function headerRefusal(rest: Uint8Array): string | null {
   let end = -1;
   for (let i = 0; i + 1 < rest.length; i++) {
     if (rest[i] === 10 && rest[i + 1] === 10) {
@@ -196,9 +204,11 @@ export function headerAsGitTakes(rest: Uint8Array): boolean {
   }
   // Nor a NUL anywhere, the message included: Git's commit refuses one and its `fsck --strict`
   // calls it `nulInCommit` (sixty-third round: one was taken, and the history failed fsck).
-  if ((end < 0 && rest[rest.length - 1] !== 10) || !restOk(rest) || rest.includes(0)) return false;
+  if (rest.includes(0)) return "it holds a NUL, which Git's commit will not write and its `fsck --strict` calls `nulInCommit`";
+  if (end < 0 && rest[rest.length - 1] !== 10) return "its header is not ended by a new line";
   const header = new TextDecoder("latin1").decode(rest.subarray(0, end < 0 ? rest.length : end));
   const lines = header.replace(/\n$/, "").split("\n");
+  if (lines.some((line) => line.startsWith("tree ") || line.startsWith("parent "))) return "its header has a `tree` or `parent` line of its own";
   // The date as Git's fsck reads it: spaces and tabs before it (the thirteenth round's third
   // pass: two spaces were refused, where Git takes them), then digits, with no zero first unless
   // it is the whole number, at most what a 64-bit time_t holds. No sign and no other white space
@@ -209,7 +219,11 @@ export function headerAsGitTakes(rest: Uint8Array): boolean {
     if (m === null || line.slice(field.length).startsWith("<")) return false;
     return BigInt(m[1]!) <= 9223372036854775807n;
   };
-  return ident(lines[0], "author ") && ident(lines[1], "committer ") && !lines.slice(2).some((l) => l.startsWith("author ") || l.startsWith("committer "));
+  const as = (field: string) => `its ${field} line is not \`${field} name <email> date zone\` as Git's \`fsck\` reads one (a name before the email, a date of digits at most 2^63-1, a zone of a sign and four digits)`;
+  if (!ident(lines[0], "author ")) return lines[0]!.startsWith("author ") ? as("author") : "its header does not begin with an author line";
+  if (!ident(lines[1], "committer ")) return as("committer");
+  if (lines.slice(2).some((l) => l.startsWith("author ") || l.startsWith("committer "))) return "it says who made it twice: a second `author` or `committer` line";
+  return null;
 }
 
 /// A commit's header and message without its signatures (`gpgsig`, `gpgsig-sha256`, each with the

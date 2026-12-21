@@ -57,6 +57,9 @@ const header = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 /// A file's header read, and held to what a file of its kind, where it is, may say: the reason in
 /// words where it may not. Refs a pull request names are asked of `isRef` by the caller after. A
 /// `merge` is read as the server's own (`server`), and is refused in anything a client sent.
+/// The kinds of file this server writes and takes.
+const KNOWN_KINDS: ReadonlySet<string> = new Set(["open", "comment", "edit", "hide", "close", "reopen", "label", "unlabel", "assign", "unassign", "review", "merge"]);
+
 export function commFile(path: string, bytes: Uint8Array, server = false): CommFile | string {
   const where = commPath(path);
   if (!where) return `\`${path.slice(0, 256)}\` is not a file of an issue or a pull request: ${COMM_PATHS}`;
@@ -95,6 +98,11 @@ export function commFile(path: string, bytes: Uint8Array, server = false): CommF
   const opens = where.name === "open";
   if (opens && kind !== "open") return `\`${path}\`: an \`open.md\` is of kind \`open\`, and this one is \`${kind}\``;
   if (!opens && kind === "open") return `\`${path}\`: a file of kind \`open\` is only an \`open.md\``;
+  // Only a kind this server gives a meaning to, as it comes: one kept unknown would take the
+  // meaning a later version gave it (hundred and first round). What is read from `comm` (`server`)
+  // is taken as it is, and a reader passes over a kind it does not know: one kept by an earlier
+  // server, or written by a later one (a review of mizchi/newvcs#110: the whole item was unread).
+  if (!server && !KNOWN_KINDS.has(kind)) return `\`${path}\`: \`${kind}\` is not a kind this server knows: ${[...KNOWN_KINDS].map((k) => `\`${k}\``).join(", ")}`;
   const needs = (...keys: string[]) => keys.find((k) => !headers[k]);
   const missing = (k: string) => `\`${path}\`: a file of kind \`${kind}\` says \`${k}\``;
   switch (kind) {

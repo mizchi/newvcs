@@ -1636,6 +1636,18 @@ fn push_on(
       "{n} commits are not pushed, and a push carries {PUSH_COMMITS_MAX} at most. Nothing was sent.\nMake the newest of them fewer: `nv git reset --soft HEAD~{newest}` makes the {newest} newest one change to commit, `nv git commit` commits it, and the push then carries {PUSH_COMMITS_MAX}."
     ));
   }
+  // What a server refuses for what a commit says (Git's `fsck` would refuse it too) is refused
+  // here, by Git's id, before anything is sent (hundred and first round: a history imported with a
+  // NUL in one message was refused by the server in a sentence that named no commit).
+  for commit in chain.iter().rev() {
+    if let Some(why) = crate::commit::header_refusal(&commit.rest) {
+      let id = object_id(Kind::Commit, &commit.encode());
+      let named = crate::git::git_id_of(store, &id).map(|oid| hex(&oid)).unwrap_or_else(|_| format!("{} (nv's id)", hex(&id)));
+      return Err(format!(
+        "commit {named} is not pushed: {why}. A server takes what Git's `fsck` takes, and nothing was sent.\nMake it again without that (`git commit --amend` for the newest, `git rebase` for one before it) and push again."
+      ));
+    }
+  }
   // A file holding both versions between a sync's markers is not published, however it was
   // committed (with `nv git commit` after a restore, the sync's own note is gone).
   // Of the workspace's own commits: the history it stands on was made elsewhere, as it is.

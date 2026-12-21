@@ -111,7 +111,9 @@ Looks good, but the test does not cover the empty case.
 | `merge` | `candidate`, `commit` (where `base` was taken to), `base` | Written by the server alone, under the label `server`, as `base` takes `head` ([Merging](#merging)). A push that carries one is refused. |
 
 A kind a reader does not know is kept and passed over, so that later kinds
-do not break older readers. An `edit` never rewrites the file it edits:
+do not break older readers. The server takes no kind it does not know
+itself: a kind kept unread would take on whatever meaning a later version
+gave it, so a kind is written only once a server gives it one. An `edit` never rewrites the file it edits:
 the edit is a new file, and the last edit to land is what is shown. Two
 edits that land at once both land, and the later one wins. This is the
 one place on `comm` where a writer's work can be put aside by another's
@@ -141,11 +143,14 @@ is kept, unless:
   says nothing of how large what it names is;
 - a `pull` names a `head` and a `base` that are refs of this repository;
 - `edit` and `hide` name what they are `of` (`open.md` or `<event>.md`),
+  and an `edit` is of a file that landed before it or in its push;
   `label` and `unlabel` a `name`, `assign` and `unassign` a `who`, and a
   `review` is of a pull request, with a `verdict` and a `commit` of 64
-  hex digits; a kind is a word of lowercase letters and `-`, and no
-  header line comes twice;
-- no file is there already, nor twice in the push.
+  hex digits that is the tip of the pull request's head or landed on it;
+  a kind is one of the table above, and no header line comes twice;
+- no file is there already, nor twice in the push;
+- an `edit` of what another key wrote is pushed with a key that may
+  write (403 otherwise, see below).
 
 A key that may push to the ref may withdraw what it sent there: a
 commenter's key too, decided with the rule as it is when the withdrawal
@@ -175,8 +180,13 @@ show is the server's.
 A `commenter` key (`nv grant <url> <label> commenter`) reads the
 repository and pushes to a ref under the rule `comm`, and nothing else: a
 push of code with it is refused (403) before its body is read. A key that
-writes may comment too. Any key that may comment may close, reopen, label
-or edit any issue or pull request: who opened one is not who owns it.
+writes may comment too. Any key that may comment may close, reopen,
+label, assign and hide on any issue or pull request: who opened one is not
+who owns it. It edits only what it wrote itself, as GitHub's triage role
+does: an edit is shown in place of the text, under the name of the key
+that wrote the text, so an edit of another's would put words in their
+name. A key that may write edits anyone's. `viewerCanUpdate` and
+`viewerCanMinimize` say the same of the asking key.
 
 ## A pull request and the code
 
@@ -271,7 +281,9 @@ It reads and writes through `https://<server>/api/v3/` (REST) and
 operation of a repository: a repository whose owner is `api` is reached
 as it was. The key goes as `Authorization: token <key>`, as `gh`
 sends it; a request with none is 401, and so is one with a key that opens
-no repository. Issues and pull requests are those of the ref `comm`
+no repository. A repository that is not there and one the key opens
+nothing in are answered alike, so that a key learns nothing of what it
+may not read. Issues and pull requests are those of the ref `comm`
 under the rule `comm`: a repository whose `comm` is not under it answers
 that it keeps no issues.
 
@@ -282,11 +294,35 @@ variable to a schema of the part it answers (`server/src/gh.ts`), and
 refuses the whole query, as GitHub does and in its words (`Field 'x'
 doesn't exist on type 'T'`), before anything is read. Every operation of
 a document is checked, not only the one that runs, and two fields asked
-under one name must be the same field with the same arguments. A query
+under one name must be the same field with the same arguments. A
+fragment on a type the schema does not have is never met: it is not
+opened, when the query is checked or when its nodes are counted. A query
 of more than 1 MiB, 100,000 tokens, 24 levels, 50,000 fields once its
 fragments are spread (counted as it is checked: fragments that spread
 one another twice over are a billion fields from a few lines) or 100,000
-values answered is refused, and so is a directive or a subscription. A field it has but
+values answered is refused, and so is a directive or a subscription. So
+is one that could come to more than 500,000 nodes, counted before
+anything runs as GitHub counts them (each connection's `first` or `last`,
+times those above it; 100 where a connection's nodes are asked with
+neither, and that is the page it gives, issues, pull requests and a
+search included; none where only its `totalCount` is; a field asked twice under one name counted once, as it is run), in
+GitHub's words; a query that reaches 100,000 values as it runs is stopped
+there whole, with one error and no data. A mutation stopped there keeps
+what it did: the fields before the one stopped are answered, that one is
+an error at its path, and those after it are not done, each an error
+that says so. What the specification refuses is refused: a fragment or a
+variable never used, a fragment on a type that cannot be there, a
+variable whose value or default is not of its type (an `Int` is 32 bits,
+from -2,147,483,648), and `first` with `last` on one connection. A page says where it is as GitHub says
+it: `startCursor`, and with `last` what comes before it, not after.
+REST's `page` and `per_page` are whole numbers (422 otherwise), and a page
+past the end is empty. Within one request, a pull request's diff and its
+commits, and the labels a repository has used, are worked out once,
+however often they are asked for, and the
+pull requests it asks of go over 10,000 commits between them at most,
+their patches and the counting of their commits included: each is given what is left of them before it
+starts, and past that each is an error at its field, in words. A listing
+asked again after a write in the same request is listed again. A field it has but
 does not answer (who may be assigned, or the commits of a head that has
 more than 10,000 its base has not) is an error at that field, in words,
 with the rest answered. `/api/v3/meta` says the server is GitHub
@@ -393,16 +429,45 @@ the 1,000 files took 224 ms in node's stand-in (a median of 7, one run),
 and `cf dev` has not been measured again. It is worked out once for a
 request, whatever fields ask for it, and is not kept.
 
+A file moved is shown moved, as Git, which looks for renames by default,
+shows it: `rename from` and `rename to` with how alike the two are, the
+REST file `renamed` with its `previous_filename`, and GraphQL's
+`changeType` `RENAMED`. The pairs are the ones nv's own `nv git diff`
+makes (`src/renames.rs`, compiled into `server/merger`): Git's order, the
+same bytes first, then the same name, then the most alike, at most a
+thousand files on each side scored. And a file is read by the rules of
+`.gitattributes` at the commit of the head its changes were read at
+(though the head moved on in between), each directory's on the way to
+it and no other, as Git reads a diff by the rules of what is checked out: one marked
+`-diff`, or `binary`, is shown as binary files that differ and counted as
+no lines. As in Git, the rules are of a regular file's contents: a link
+there is shown as its target and a submodule as its commit, and a file
+become a link is the file removed, as binary, and the link added. The test moves files with an edit, with a change of mode, to a
+name the same bytes have twice, as a link, with a space, a level deeper,
+and removes one and adds one that are not alike; and marks files in the
+top `.gitattributes` and one below it; and compares as above, the patches
+too. A pull request moving 1,000 files of 200 lines, each with a line
+changed (a million pairs to score), took 381 ms in node's stand-in (a
+median of 7, a 4-core Linux VM); the 1,000 files edited in place took the
+same with and without the pairing and the rules (283 and 299 ms before
+them, 291 and 254 ms after, two runs each).
+
+REST's pull request also says how many commits it has (`commits`), as
+Git's `base..head` counts them, up to 10,000 (none past that): those its
+diff went over, and counted apart only where the diff was refused.
+
 It is refused in words where it is not worked out, and then `additions`,
 `deletions` and `changedFiles` are null (which `gh` shows as 0): where
 `head` and `base` share no commit, where `head` has more than 10,000
 commits `base` has not, where those change more than 20,000 paths
 (directories on the way counted), 3,000 files, or files in 4,096
-directories, where the contents to compare are more than 16 MiB, and
-where what a path was is not in the server's index of a ref. Not done yet: a file moved is a removal and an
-addition, where Git, which looks for renames by default, shows a rename;
-`.gitattributes` is not read, so a file marked `-diff` or `binary` is
-compared as text unless it holds a NUL in its first 8,000 bytes; and a
+directories (each directory counted where it is, so a tree that holds one
+directory twice over is not walked twice) or in directories of more than
+16 MiB in all (the trees read to find what changed below a directory set
+whole, and the rules of attributes in one), where the contents to compare
+are more than 16 MiB, or more than 32 MiB counted once for each file that
+has them and once for each file a `.gitattributes` is read for, and
+where what a path was is not in the server's index of a ref. Not done yet: a
 merged pull request is compared as it is now, its head against a base
 that has its commits, which is no change at all, where GitHub keeps the
 diff it had. A REST listing of pull requests says nothing of their
@@ -423,8 +488,8 @@ an account (`user` and REST's `author` are null). REST's commit has its
 parents and no tree.
 
 `gh pr diff --patch`, and REST's `pulls/<n>` with `Accept: ...patch`,
-are the commits as `git -c diff.renames=false format-patch --stdout
---no-signature base..head` writes them, byte for byte: each a mail with
+are the commits as `git format-patch --stdout --no-signature base..head`
+writes them, byte for byte: each a mail with
 Git's id of the commit in its `From` line, its author as Git quotes and
 encodes a name, the date in the author's own zone, the subject as
 `[PATCH n/m]` with Git's wrapping and its RFC 2047 encoding where the
@@ -441,13 +506,23 @@ at two digits) and compares both answers with `git format-patch`'s,
 and the commits with `git log`'s.
 
 Refused in words, where Git would write something nv does not make: a
-file that is binary on either side and changed (Git writes a `GIT binary
-patch`, whose compressed bytes are its own; `gh pr diff` without
+file that is binary on either side and changed, or become a link or a
+file of the same bytes (Git writes a `GIT binary patch`, whose compressed bytes are its own; `gh pr diff` without
 `--patch` shows it), a commit that holds a NUL, or one that says it is
-in an encoding other than UTF-8. The limits are the diff's, counted over
+in an encoding other than UTF-8. Refused too where Git's `format-patch`
+dies or would write what is not worked out here: an author's date before
+1970 where it was made (`59 -2359`, which Git calls a timestamp before
+the Unix epoch), and one past the year 275,760 where it was made, beyond
+JavaScript's dates (Git writes it; its author is still listed, with no date). A date
+past the year 9999 is given to gh as none, since GitHub's form of a date
+has four digits of year and gh cannot read `+010000-…`; its patch is
+Git's. A file's mode is read as Git reads it from a tree (`canon_mode`):
+100664 is 100644, and a submodule at the all-zero id has no `index`
+line. The limits are the diff's, counted over
 all the commits together: 10,000 commits, 20,000 paths, 3,000 files,
-4,096 directories, 16 MiB of contents. A file changed by two commits is
-two files of the count, and its contents are read once. What it costs is
+4,096 directories and 16 MiB of them, 16 MiB of contents, and 32 MiB counted once for each
+file of each commit. A file changed by two commits is two files of the
+count, and its contents are read once. What it costs is
 the commits and the paths each changed: in node's stand-in, 100 commits
 each changing 10 of 2,000 files of 200 lines took 428 and 485 ms (medians
 of 6, a 4-core Linux VM) and 725 ms the first time, when Git's ids of the
@@ -592,8 +667,8 @@ server gives as something else is refused before the review is written.
 - `git push` (`git-receive-pack`).
 - Through `gh`: what [Through `gh`](#through-gh) lists as refused, and
   `gh issue status` and `gh pr status`. In a pull request's diff and its
-  patches, renames, `.gitattributes`, and the diff a merged pull request
-  had; in its patches, binary files, a message with a NUL, and an
+  patches, the diff a merged pull request had, and a `diff` driver of
+  `.gitattributes` (its `textconv` or its `funcname`); in its patches, binary files, a message with a NUL, and an
   encoding other than UTF-8.
 - The first fetch of a long history works every commit's Git id out in
   that one request, and a Worker's limit on time can cut it short: what
@@ -603,6 +678,15 @@ server gives as something else is refused before the review is written.
   and a fetch that needs it fails.
 - A pack holds no deltas: a clone is the contents compressed one by one,
   about four times what Git's own pack of the same history is.
+- In REST's files of a pull request, `raw_url`, `blob_url` and
+  `contents_url` name pages the server does not answer (404). `gh` does
+  not read them.
+- Every URL the server writes takes the scheme and host the request came
+  with: behind a front that takes https and asks the server over http,
+  they are http.
+- `reviewDecision` counts the reviews of every key that may comment, as
+  long as each is of a commit of the head, where GitHub counts only those
+  of people who may write.
 
 ## Given up, and open
 

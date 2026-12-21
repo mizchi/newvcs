@@ -9071,3 +9071,151 @@ they are given the next round's build.
   whatever it says
   (`a_cut_before_sync_over_a_commit_that_says_what_an_earlier_one_said_does_not_publish_its_revert`,
   which fixes the time and fails every run without the fix).
+
+## The hundred and first round
+
+Two reviewers on `comm` and `gh` (61b2672 with this round's renames and attributes), on the
+Worker under `wrangler dev`. One was given the server's address and nothing else, and told to
+send it what the client never would; the other wrote a random tester with real Git and `gh` as
+its oracle.
+
+**The server adversary.**
+
+- **A pull request's diff could hold the runtime for good.** A head of 20 trees, each holding the
+  next twice under two names, is a million paths from 21 objects. The bound on directories
+  counted each directory once per id, not once per place it was met, so the walk went on until
+  the runtime was out of memory and every request to the repository failed with it. Each
+  directory is now counted where it is (`what a pull request's diff and patches cost is bounded
+  by what they would show, not by what was sent`).
+- **A pull request's patches cost a hundred times what was sent.** 100 commits that each flip a
+  400 kB file between two contents are 800 kB sent and 80 MB compared. What is compared is now
+  bounded too, 32 MiB counted once for each file that has it, for the diff and for the patches.
+- **A query nested three deep held the server 26 s, four deep 85 s.** `issues(first: 100)` inside
+  `issues(first: 100)` inside another is a million nodes. A query that could come to more than
+  500,000 is refused before anything runs, counted and worded as GitHub counts and words it, and
+  one that reaches 100,000 values as it runs is stopped whole, with no data.
+- **Every pull request of a query was worked out each time it was asked for,** with no bound on
+  how many: 100 aliases of the same listing each read it again. A listing, a diff and a commit
+  list are now worked out once per request, and the pull requests one request asks of go over
+  10,000 commits between them at most (`what one GraphQL request asks of issues and pull
+  requests is worked out once, and as far as one request may`).
+- **A commenter's key retitled another's issue and rewrote another's comment,** and the listing
+  went on showing both under the key that wrote them first; `viewerCanUpdate` and
+  `viewerCanMinimize` were true for a key that may only read. A key that may not write edits only
+  what it wrote (403), may still hide anyone's, and the flags say what the key may do (`a
+  commenter's key edits what it wrote and not what another key wrote; a writer's edits either`,
+  `what the viewer may do to an issue and a comment is what the server lets its key do`).
+- **A key learnt which repositories were there:** "this key opens nothing in o/x" of one that
+  was, "Could not resolve" of one that was not. Both are answered alike.
+- **`per_page=1.5` and `page=1e300` were a 500 from the database.** Both are 422 now, and a page
+  far past the end is empty.
+- **`pageInfo` was wrong** (`last` pages said there was a next page and no previous one,
+  `startCursor` was never said), `first` with `last` answered as if `last` were not there, and
+  an unused fragment or variable, a fragment on a type that cannot be there and a default of the
+  wrong type were all answered. Each is now as GitHub and the specification have it.
+- **A commenter could write `kind: merged`, `kind: zzz`,** kept for good for a later version to
+  give a meaning to. The server now takes only the kinds it knows; a reader still passes over
+  one it does not. **A review could name any commit,** and counted towards `reviewDecision`; it
+  is now of the head's tip or a commit that landed on it.
+- **A key asked of a kind there is not** was told the kinds without the value it sent.
+- Not fixed, and written down (docs/comm.md, docs/limitations.md): `raw_url`, `blob_url` and
+  `contents_url` of a pull request's files are not answered; URLs take the scheme the request
+  came with, so behind a front that asks over http they are http; a GraphQL body over the bound
+  was answered "Problems parsing JSON" on workerd, which node's stand-in answers 413 with the
+  bound and which was not reproduced; a clone's pack has no deltas.
+- Running the whole suite after these changes found the node count too strict for `gh` itself:
+  `gh pr list --json` asks `reactionGroups { users { totalCount } }` of every pull request with
+  neither `first` nor `last`. A connection asked only for its count is not a page, as on GitHub.
+
+**The tester with Git and gh as its oracle.** It built random histories in nv and in a twin Git
+repository, 630 seeds, about 25,400 commits and 5,441 pushes, and compared 1,754 pull requests:
+1,661 diffs byte for byte with `git diff`, 1,292 patch series with `git format-patch`, and 409
+refusals with the documented ones. Clones, fetches and `ls-remote` never served a wrong ref, id,
+tree or file, and ordinary histories matched byte for byte. What differed came of headers and
+tree entries Git's own commands do not write, which imported histories have:
+
+- **Mode 100664 was shown as 100664,** and a change of 100644 to it alone as a change of mode,
+  where Git reads every regular file's mode as 100644 or 100755 and shows nothing. The diff,
+  the patches, the files and their counts now read modes as Git does (`a file's mode is shown as
+  Git shows it, and a submodule at the all-zero id has no index line`).
+- **A submodule at the all-zero id had `index 0000000..0000000`,** which Git writes only where
+  the two ids differ. It is no longer written.
+- **A commit with a NUL in its message, or an author line with no name or no date,** was
+  refused by the server in one sentence, "not a commit's header and message as Git takes
+  them", naming neither the commit nor what was wrong; and `docs/limitations.md` still said a
+  NUL was taken. The refusal now says what is wrong and names the commit (its nv id and its
+  place in the push), and the client refuses it before sending anything, by its Git id (`a
+  commit refused for what it says is named, and so is what is wrong with it`, `a header Git
+  would not take is refused for what is wrong with it`, and
+  `a_commit_git_would_not_take_is_refused_before_anything_is_sent_and_named_by_its_git_id`
+  against a server).
+- **An author's date before 1970 where it was made** (`59 -2359`) got a patch, where Git's
+  `format-patch` dies. It is refused in words.
+- **An author's date past the year 275,760** was refused as "no author Git can read", which was
+  untrue (Git writes it), and the author was lost from REST and GraphQL. The refusal now says
+  why, and the author is listed with no date.
+- **An author's date in the year 10,000** was `+010000-01-01T00:00:00Z`, which gh cannot read,
+  and one such commit made `gh pr view --json commits` fail for the whole pull request. Such a
+  date is now none, which gh reads as no date (`an author's date Git will not write a patch for
+  is refused in words, and one gh cannot read is null`).
+- **REST's pull request had no `commits`,** the count GitHub gives. It is now `base..head`'s.
+- Checked and not the server's: gh asks for at most 100 commits of a pull request (`commits(first:
+  100)`), and the server pages all of them; gh shows control characters in caret notation; Git's
+  own `rev-list main..topic` listed the merge base itself when committer dates went backwards,
+  where the server was right.
+
+The review of mizchi/newvcs#110 (CodeRabbit, on the round's changes) found eight more, each
+fixed with a test that failed first:
+
+- **A file of a kind the server does not know made its issue unreadable,** as it was read back
+  from `comm`, where an earlier or a later server may have kept it. It is refused as it comes
+  and passed over as it is read.
+- **A listing asked again after a write in the same request was the one before it.**
+- **Each pull request was given the whole of a request's 10,000 commits,** so that one request
+  went over 12,000; and patches were not counted. Each is now given what is left.
+- **A fragment on a type the schema does not have was opened when nodes were counted,** though
+  it was passed over when the query was checked: one that spread itself never ended, and thirty
+  that each spread the one before twice were a billion fields.
+- **A field asked twice under one name was counted twice** towards 500,000 nodes, and a query
+  GitHub answers was refused.
+- **`-diff` made a link's target and a submodule's commit binary,** where Git reads attributes
+  for a regular file's contents only.
+- **Each directory's `.gitattributes` on the way to a deep file looked up every directory above
+  it again:** 161,202 lookups for a file 400 levels down, now 1,602 (four for each directory).
+- **The tests that compare with Git took the developer's Git configuration:** `diff.renames=false`
+  failed them. The defaults they compare with are set in the twin repositories.
+
+Its second pass, on those fixes, found eight more, each fixed with a test that failed first:
+
+- **Counting a pull request's commits, where their list was not worked out, was outside the
+  request's 10,000:** two aliases of `commits(last: 1)` over ten pull requests went over 34,001.
+  The count is given what is left, as a diff is.
+- **A connection asked for its nodes with neither `first` nor `last` gave all of them,** though
+  it was counted as 100. It gives a page of 100.
+- **A file become a link of the same bytes was taken for a file unchanged** where its patch was
+  made, and given as text where Git writes a binary patch. It is refused, as a binary file is.
+- **-2,147,483,648 was refused as an `Int`,** the least of 32 bits.
+- **The rules of attributes were read at the head's newest commit,** not the one its changes
+  were read at: a push between the two showed a diff by rules it never had.
+- **Every directory's `.gitattributes` was handed over for every file, and not counted:** a
+  megabyte of them at the top over thousands of files was read thousands of times. A file is
+  read by its own directories' alone, and those are counted with the 32 MiB as often as read.
+- **A mutation stopped at 100,000 values gave no answer at all,** writes that had landed with
+  it included. What it did is answered, and what it did not do is an error that says so.
+- **A repository's labels were read whole for each time they were asked for:** a hundred
+  aliases of `labels` read the list a hundred times before each was cut to a page. They are
+  read once for the request.
+
+Its third pass, on those, found four more, each fixed with a test that failed first, and asked
+whether a review could be of a commit a pull request's head took from the ref it started on (it
+can: the start is on the head's line, and a test now says so):
+
+- **REST's pull request counted its commits again after its diff had gone over them:** 6,000
+  commits gone over for a head 3,000 ahead. The diff's count is its answer.
+- **Issues, pull requests and a search asked for their nodes with neither `first` nor `last` gave
+  none,** though counted as 100. They give a page of 100, as other connections do.
+- **The last second JavaScript has, in a zone east of Greenwich, was written as `undefined, NaN`**
+  in a patch's `Date`. A date is held to that limit where it was made.
+- **The directories read for a diff were bounded in number and not in size:** three directories
+  set whole of 6 MB each, a file changed below each, were 18 MB of trees for one answer, and 4,096
+  could be 31 MiB each. They are 16 MiB in all for one answer.

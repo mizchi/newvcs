@@ -6,10 +6,11 @@
 // are followed here line for line, on the commit's bytes, as Git takes them: one character to a
 // byte. Each patch's diff is `pulldiff.ts`'s, which is `git diff`'s.
 
-import { Refused, type Differ, type FileDiff, patchOf, quoted } from "./pulldiff.ts";
+import { Refused, type Differ, type FileDiff, patchOf, quoted, renameName, SAME } from "./pulldiff.ts";
 
 /// Who made a commit and when, as Git splits an ident line (`split_ident_line`).
-export type Ident = { name: Uint8Array; mail: Uint8Array; time: number; tz: number };
+/// `time` is exact only where `far` is false: past JavaScript's dates it is said as far.
+export type Ident = { name: Uint8Array; mail: Uint8Array; time: number; tz: number; far: boolean; said: string };
 /// A commit's headers and message, from what follows its tree and parents.
 export type Said = { author: Ident | null; committer: Ident | null; encoding: string | null; message: Uint8Array };
 
@@ -56,8 +57,11 @@ function splitIdent(line: Uint8Array): Ident | null {
   if (tzEnd === tzAt + 1) return null;
   const time = Number(latin(line.subarray(at, dateEnd)));
   const tz = Number(latin(line.subarray(tzAt + 1, tzEnd))) * (line[tzAt] === 0x2d ? -1 : 1);
-  if (!Number.isSafeInteger(time) || time > LATEST || !Number.isSafeInteger(tz) || Math.abs(tz) >= 2 ** 31) return null;
-  return { name: line.subarray(0, nameEnd), mail: line.subarray(lt + 1, gt), time, tz };
+  if (!Number.isSafeInteger(tz) || Math.abs(tz) >= 2 ** 31) return null;
+  // A date past what JavaScript's dates go to is still the author's (hundred and first round: it
+  // was taken for no author at all); it is not worked out into a day.
+  const far = !Number.isSafeInteger(time) || time > LATEST;
+  return { name: line.subarray(0, nameEnd), mail: line.subarray(lt + 1, gt), time, tz, far, said: latin(line.subarray(at, tzEnd)) };
 }
 
 /// What a commit says: its headers up to the first empty line, and the message after it.
@@ -80,8 +84,13 @@ export function said(rest: Uint8Array): Said {
   return out;
 }
 
-/// When, as GitHub says it: in UTC, to the second.
-export const isoOf = (ident: Ident | null) => (ident ? new Date(ident.time * 1000).toISOString().replace(/\.\d{3}Z$/, "Z") : null);
+/// The last second GitHub's way of saying a date has four digits of year for.
+const LAST_ISO = 253_402_300_799;
+/// When, as GitHub says it: in UTC, to the second. None past the year 9999, which that form has
+/// no year for (hundred and first round: `+010000-…`, which gh cannot read, and no commit of the
+/// pull request was shown).
+export const isoOf = (ident: Ident | null) =>
+  ident && !ident.far && ident.time <= LAST_ISO ? new Date(ident.time * 1000).toISOString().replace(/\.\d{3}Z$/, "Z") : null;
 
 /// Git's `%s`, the first paragraph's lines joined by a space, and `%b`, what follows it.
 export function headline(message: Uint8Array): { subject: string; body: string } {
@@ -265,6 +274,17 @@ function mail(rest: Uint8Array, nr: number, total: number): string {
   const commit = said(rest);
   if (commit.encoding !== null && !/^utf-?8$/i.test(commit.encoding)) throw new Refused(`a commit of the pull request is in the encoding \`${commit.encoding.slice(0, 64)}\`: its patch is not made here`);
   if (!commit.author) throw new Refused("a commit of the pull request has no author Git can read: its patch is not made here");
+  // Git dies where the date is before 1970 in the zone it was made in (`gm_time_t`), and writes
+  // what it gives a date past the year 275,760, which is not worked out here.
+  // Both are of the time where it was made: the last second there is, east of Greenwich, is past
+  // it there (a review of mizchi/newvcs#110: its date was `undefined, NaN …`).
+  const { time, tz, far } = commit.author;
+  const minutes = Math.abs(tz);
+  const there = time + (Math.trunc(minutes / 100) * 60 + (minutes % 100)) * (tz < 0 ? -60 : 60);
+  if (!far && there < 0) {
+    throw new Refused(`a commit of the pull request has an author date before 1970 where it was made (\`${commit.author.said}\`): Git's format-patch will not write it, and its patch is not made here`);
+  }
+  if (far || there > LATEST) throw new Refused(`a commit of the pull request has an author date past the year 275,760 (\`${commit.author.said.slice(0, 64)}\`), which is not worked out here: its patch is not made here`);
   const message = latin(commit.message);
   const name = latin(commit.author.name);
   const address = latin(commit.author.mail);
@@ -321,7 +341,7 @@ function stat(files: FileDiff[]): string {
     if ((f.old && f.new && f.old.sha === f.new.sha) || (old === 0 && now === 0)) return null;
     return [old, now];
   };
-  const rows = files.map((f) => ({ f, name: quoted(f.path), lines: f.binary ? null : f.additions + f.deletions }));
+  const rows = files.map((f) => ({ f, name: f.from === null ? quoted(f.path) : renameName(f.from, f.path), lines: f.binary ? null : f.additions + f.deletions }));
   const most = Math.max(0, ...rows.map((r) => r.lines ?? 0));
   const digits = Math.max(String(most).length, rows.some((r) => r.lines === null) ? 3 : 1);
   const width = Math.max(WIDTH, 16 + 6 + digits);
@@ -388,7 +408,10 @@ function stat(files: FileDiff[]): string {
   for (const f of files) {
     if (!f.old && f.new) out += ` create mode ${octal(f.new.mode)} ${quoted(f.path)}\n`;
     else if (f.old && !f.new) out += ` delete mode ${octal(f.old.mode)} ${quoted(f.path)}\n`;
-    else if (f.old && f.new && f.old.mode !== f.new.mode) out += ` mode change ${octal(f.old.mode)} => ${octal(f.new.mode)} ${quoted(f.path)}\n`;
+    else if (f.old && f.new && f.from !== null) {
+      out += ` rename ${renameName(f.from, f.path)} (${Math.trunc((f.score * 100) / SAME)}%)\n`;
+      if (f.old.mode !== f.new.mode) out += ` mode change ${octal(f.old.mode)} => ${octal(f.new.mode)}\n`;
+    } else if (f.old && f.new && f.old.mode !== f.new.mode) out += ` mode change ${octal(f.old.mode)} => ${octal(f.new.mode)} ${quoted(f.path)}\n`;
   }
   return out;
 }
@@ -400,7 +423,11 @@ export function patches(differ: Differ, commits: { sha: string; rest: Uint8Array
   const total = commits.length > 1 ? commits.length : 0;
   commits.forEach((c, i) => {
     for (const f of c.files) {
-      if (f.binary && !(f.old && f.new && f.old.sha === f.new.sha)) {
+      // Contents as they were, as a file still (a move, a change of mode), are no patch; a file
+      // become a link of the same bytes is the file removed and the link added (a review of
+      // mizchi/newvcs#110).
+      const kept = f.old && f.new && f.old.sha === f.new.sha && (f.old.mode & 0o170000) === (f.new.mode & 0o170000);
+      if (f.binary && !kept) {
         throw new Refused(`\`${f.path}\` is binary: Git gives it as a binary patch, which is not made here (its diff is: \`gh pr diff\` without \`--patch\`)`);
       }
     }

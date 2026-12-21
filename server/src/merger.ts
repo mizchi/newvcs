@@ -11,7 +11,13 @@ type Compiled = {
   merge_union(base: number, baseLength: number, ours: number, oursLength: number, theirs: number, theirsLength: number): number;
   is_union(path: number, pathLength: number, files: number, filesLength: number): number;
   diff_hunks(a: number, aLength: number, b: number, bLength: number): number;
+  diff_unset(path: number, pathLength: number, files: number, filesLength: number): number;
+  rename_pairs(input: number, inputLength: number): number;
 };
+
+/// One side of what may be a file that moved: its path, mode, what names its content, whether its
+/// attributes say it is not diffed, and its bytes.
+export type Moved = { path: string; mode: number; content: string; binary: boolean; bytes: Uint8Array };
 
 export type Merger = {
   /// Both sides' lines where they changed the same ones, ours first.
@@ -21,6 +27,12 @@ export type Merger = {
   isUnion(path: string, files: Map<string, Uint8Array>): boolean;
   /// The hunks of a unified diff from `a` to `b`, as `git diff` writes them after `+++`.
   hunks(a: Uint8Array, b: Uint8Array): Uint8Array;
+  /// Whether `.gitattributes` says `path`'s changes are not shown as lines (`-diff`, `binary`),
+  /// by the same files as `isUnion`.
+  diffUnset(path: string, files: Map<string, Uint8Array>): boolean;
+  /// Which files removed and which added are one file moved, as Git pairs them: each pair the
+  /// index of the removed one, of the added one, and how alike they are, of 60,000.
+  renamePairs(removed: Moved[], added: Moved[]): [number, number, number][];
 };
 
 const encoder = new TextEncoder();
@@ -56,6 +68,18 @@ export function mergeBytes(paths: Planned[], size: Map<string, number>): number 
   return paths.reduce((n, p) => n + merges(p) * Math.max(...[p.base, p.theirs, ...p.chain].map(bytes)), 0);
 }
 
+/// Frames: each a little-endian u32 length and then its bytes.
+function framed(frames: Uint8Array[]): Uint8Array {
+  const out = new Uint8Array(frames.reduce((n, f) => n + 4 + f.length, 0));
+  let at = 0;
+  for (const frame of frames) {
+    new DataView(out.buffer).setUint32(at, frame.length, true);
+    out.set(frame, at + 4);
+    at += 4 + frame.length;
+  }
+  return out;
+}
+
 export function merging(module: WebAssembly.Module): Merger {
   const wasm = new WebAssembly.Instance(module).exports as unknown as Compiled;
   // Memory grows as the merge allocates: a view is taken afresh each time it is used.
@@ -65,17 +89,25 @@ export function merging(module: WebAssembly.Module): Merger {
     return [at, bytes.length];
   };
   const answer = () => new Uint8Array(wasm.memory.buffer, wasm.answer(), wasm.answer_len()).slice();
+  // A call of two inputs: what it returns.
   const two = (a: Uint8Array, b: Uint8Array, run: (a: number, aLength: number, b: number, bLength: number) => number) => {
     const args = [into(a), into(b)];
     try {
-      run(...(args.flat() as [number, number, number, number]));
-      return answer();
+      return run(...(args.flat() as [number, number, number, number]));
     } finally {
       for (const [at, length] of args) wasm.dealloc(at, length);
     }
   };
+  // A question of a path's attributes: each directory's file framed, the directory and then it.
+  const asked = (run: (p: number, pLength: number, f: number, fLength: number) => number, path: string, files: Map<string, Uint8Array>) => {
+    const frames: Uint8Array[] = [];
+    for (const [dir, bytes] of files) frames.push(encoder.encode(dir), bytes);
+    const said = two(encoder.encode(path), framed(frames), run);
+    if (said === 2) throw new Error("the attribute files were not framed");
+    return said === 1;
+  };
   return {
-    hunks: (a, b) => two(a, b, wasm.diff_hunks),
+    hunks: (a, b) => (two(a, b, wasm.diff_hunks), answer()),
     mergeUnion(base, ours, theirs) {
       const args = [into(base), into(ours), into(theirs)];
       try {
@@ -85,24 +117,27 @@ export function merging(module: WebAssembly.Module): Merger {
         for (const [at, length] of args) wasm.dealloc(at, length);
       }
     },
-    isUnion(path, files) {
-      const frames: Uint8Array[] = [];
-      for (const [dir, bytes] of files) frames.push(encoder.encode(dir), bytes);
-      const length = frames.reduce((n, f) => n + 4 + f.length, 0);
-      const framed = new Uint8Array(length);
-      let at = 0;
-      for (const frame of frames) {
-        new DataView(framed.buffer).setUint32(at, frame.length, true);
-        framed.set(frame, at + 4);
-        at += 4 + frame.length;
+    isUnion: (path, files) => asked(wasm.is_union, path, files),
+    diffUnset: (path, files) => asked(wasm.diff_unset, path, files),
+    renamePairs(removed, added) {
+      const count = new Uint8Array(8);
+      new DataView(count.buffer).setUint32(0, removed.length, true);
+      new DataView(count.buffer).setUint32(4, added.length, true);
+      const frames: Uint8Array[] = [count];
+      for (const m of [...removed, ...added]) {
+        const mode = new Uint8Array(4);
+        new DataView(mode.buffer).setUint32(0, m.mode, true);
+        frames.push(encoder.encode(m.path), mode, encoder.encode(m.content), Uint8Array.of(m.binary ? 1 : 0), m.bytes);
       }
-      const args = [into(encoder.encode(path)), into(framed)];
+      const [at, length] = into(framed(frames));
       try {
-        const said = wasm.is_union(...(args.flat() as [number, number, number, number]));
-        if (said === 2) throw new Error("the attribute files were not framed");
-        return said === 1;
+        const n = wasm.rename_pairs(at, length) >>> 0;
+        if (n === 0xffffffff) throw new Error("the files to pair were not framed");
+        const out = answer();
+        const view = new DataView(out.buffer);
+        return Array.from({ length: n }, (_, i) => [view.getUint32(i * 12, true), view.getUint32(i * 12 + 4, true), view.getUint32(i * 12 + 8, true)] as [number, number, number]);
       } finally {
-        for (const [at2, length2] of args) wasm.dealloc(at2, length2);
+        wasm.dealloc(at, length);
       }
     },
   };

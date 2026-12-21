@@ -70,6 +70,8 @@ const refusal = (status: number, error: string): Answer => ({ status, body: { er
 /// Said at the end of what a ref under the rule `comm` refuses, so that the Worker answers it as the
 /// rule's refusal.
 export const COMM_REFUSED = " (the rule `comm`)";
+/// The same, refused for what the key that pushed may do: answered 403, not 400.
+export const COMM_FORBIDDEN = " (the rule `comm`, for this key)";
 /// How many issues and pull requests a listing holds at most.
 export const COMM_PAGE = 1000;
 /// The rule of a ref that only promotion moves.
@@ -217,6 +219,8 @@ export type Stated = { mode: number; id: string };
 /// whole has `within`, the tree whose entry says its mode.
 export type PullSide = { mode: number; id: string; within: string | null } | null;
 export type PullChange = { path: string; old: PullSide; new: PullSide };
+/// Where the head of a pull request was when what it changes was read: its ref and how far.
+export type PullAt = { ref: string; hi: number };
 /// What a pusher says of the paths it changes that `.gitattributes` merges by union: each one's
 /// entry at the push's base, and the `.gitattributes` files above it there (`null`: none).
 export type Attested = { union: { path: string; base: Stated | null }[]; attributes: { path: string; entry: Stated | null }[] };
@@ -948,7 +952,7 @@ export class Repo extends DurableObject<Env> {
 
       // Under the rule `comm`, nothing but new files of issues and pull requests, each beside what
       // opened it: asked here, against the ref as it is, in the step that lands the push.
-      if (rule === COMM) this.commChecks(ref, at !== undefined, first.parents.length > 0, changesOf.slice(from), comm!);
+      if (rule === COMM) this.commChecks(ref, at !== undefined, first.parents.length > 0, changesOf.slice(from), comm!, asker);
 
       const parent = first.parents[0] ?? null;
       const accept = (onto: Uint8Array | null, status: "updated" | "rebased", behind: number): PushResult =>
@@ -1373,6 +1377,18 @@ export class Repo extends DurableObject<Env> {
   /// asked once it is needed. Held for the length of one reading of many paths (`sides`), which
   /// writes nothing.
   private held: Map<string, RefFacts> | null = null;
+  /// The last change at or before a position to a path, and a tree's entry of a name, as
+  /// `entryOf` finds them, for the same length: the paths read share the directories above them
+  /// (a review of mizchi/newvcs#110: each directory's `.gitattributes` on the way to a file 400
+  /// levels down looked up every directory above it again).
+  private heldLast: Map<string, unknown> | null = null;
+  private heldOr<T>(key: string, find: () => T): T {
+    if (!this.heldLast) return find();
+    if (this.heldLast.has(key)) return this.heldLast.get(key) as T;
+    const found = find();
+    this.heldLast.set(key, found);
+    return found;
+  }
   private factsOf(ref: string): RefFacts {
     const known = this.held?.get(ref);
     if (known) return known;
@@ -1398,15 +1414,17 @@ export class Repo extends DurableObject<Env> {
     if (!facts.indexed) return undefined;
     const parts = path.split("/");
     let best: { n: number; seq: number; mode: number | null; id: ArrayBuffer | null } | null = null;
-    for (let n = 1; n <= parts.length; n++) {
-      const [row] = sql
-        .exec<{ seq: number; mode: number | null; id: ArrayBuffer | null }>(
-          "SELECT seq, mode, id FROM path_index WHERE ref = ? AND path = ? AND seq <= ? ORDER BY seq DESC LIMIT 1",
-          ref,
-          parts.slice(0, n).join("/"),
-          seq,
-        )
-        .toArray();
+    for (let n = 1, prefix = parts[0]!; n <= parts.length; prefix += `/${parts[n]}`, n++) {
+      const row = this.heldOr(`p\0${ref}\0${seq}\0${prefix}`, () =>
+        sql
+          .exec<{ seq: number; mode: number | null; id: ArrayBuffer | null }>(
+            "SELECT seq, mode, id FROM path_index WHERE ref = ? AND path = ? AND seq <= ? ORDER BY seq DESC LIMIT 1",
+            ref,
+            prefix,
+            seq,
+          )
+          .toArray()[0],
+      );
       // Of a change to a directory and one below it in the same commit, the one below came after.
       if (row && (!best || row.seq >= best.seq)) best = { n, ...row };
     }
@@ -1429,7 +1447,8 @@ export class Repo extends DurableObject<Env> {
     let entry: { mode: number; id: Uint8Array; set: boolean; within?: Uint8Array } = { mode: best.mode, id: new Uint8Array(best.id), set: best.n === parts.length && best.mode === MODE_DIR };
     for (let n = best.n; n < parts.length; n++) {
       if (entry.mode !== MODE_DIR) return null;
-      const [row] = sql.exec<{ child: ArrayBuffer; dir: number }>("SELECT child, dir FROM tree_entries WHERE tree = ? AND name = ?", entry.id, parts[n]!).toArray();
+      const [tree, name] = [entry.id, parts[n]!];
+      const row = this.heldOr(`t\0${hex(tree)}\0${name}`, () => sql.exec<{ child: ArrayBuffer; dir: number }>("SELECT child, dir FROM tree_entries WHERE tree = ? AND name = ?", tree, name).toArray()[0]);
       if (!row) return null;
       // A file's mode is not kept in the table: `within` names the tree that has it.
       entry = { mode: row.dir === 1 ? MODE_DIR : row.dir === 2 ? MODE_GITLINK : 0o100644, id: new Uint8Array(row.child), set: false, ...(row.dir === 0 ? { within: entry.id } : {}) };
@@ -2200,11 +2219,18 @@ export class Repo extends DurableObject<Env> {
   /// What a push to a ref under the rule `comm` may change, against the ref as it is: each path a
   /// plain file of an issue or a pull request that the ref never had, once, with what the Worker
   /// read of it; and each but an `open.md` beside one the ref has or the push adds.
-  private commChecks(ref: string, started: boolean, parented: boolean, commits: Commit["changes"][], comm: CommFiles): void {
+  ///
+  /// An edit is of a file beside it, and a key that may not write edits only what it wrote itself:
+  /// it may hide another's, as GitHub's triage does, and never rewrite it (hundred and first round:
+  /// a commenter's key retitled another's issue, which went on showing under that other's name).
+  private commChecks(ref: string, started: boolean, parented: boolean, commits: Commit["changes"][], comm: CommFiles, asker: string | null): void {
     const sql = this.ctx.storage.sql;
     const refuse = (why: string) => {
       throw new Error(`${why}${COMM_REFUSED}`);
     };
+    const writes = asker === null || enough(this.may(asker), "write");
+    let label: string | undefined;
+    const whose = (path: string) => sql.exec<{ by: string }>("SELECT by FROM comm_files WHERE ref = ? AND path = ?", ref, path).toArray()[0]?.by ?? null;
     if (!started && parented) refuse("a ref under the rule `comm` starts from nothing: its first commit has no parent");
     const had = (path: string) => sql.exec("SELECT 1 FROM path_index WHERE ref = ? AND path = ? LIMIT 1", ref, path).toArray().length > 0;
     // An event is beside an `open.md` that landed before it, in an earlier commit or in its own,
@@ -2227,8 +2253,34 @@ export class Repo extends DurableObject<Env> {
         if (where.name === "open") continue;
         const open = `${where.area}/${where.id}/open.md`;
         if (!added.has(open) && !had(open)) refuse(`\`${path}\` is beside no \`${open}\` that landed before it or in the same commit`);
+        const file = comm[path]!;
+        if (file.kind === "review") {
+          // Of a commit the pull request's head has, as it stands: not of one it never had.
+          const opened = comm[open];
+          const head = added.has(open) && opened ? (opened.headers.head ?? null) : this.commHeadOf(ref, `${where.area}/${where.id}`);
+          // Its tip, or a commit that landed on it: a head started on another ref's tip has that tip
+          // and none landed yet.
+          const known = head !== null && (this.head(head)?.tip === file.headers.commit || sql.exec("SELECT 1 FROM history WHERE ref = ? AND id = ? LIMIT 1", head, unhexId(file.headers.commit!)).toArray().length > 0);
+          if (!known) refuse(`\`${path}\`: \`${file.headers.commit}\` is not a commit of \`${head ?? "its head"}\`, the pull request's head`);
+          continue;
+        }
+        if (file.kind !== "edit") continue;
+        const of = `${where.area}/${where.id}/${file.headers.of!}`;
+        // Of this push (before it, or in its own commit, as an event beside an open is): this key's.
+        if (added.has(of) && of !== path) continue;
+        const by = whose(of);
+        if (by === null) refuse(`\`${path}\`: \`of\` names no file beside it that landed before it`);
+        if (writes) continue;
+        label ??= this.labelOf(asker);
+        if (by !== label) throw new Error(`\`${path}\`: \`${label}\` may edit only what it wrote, and \`${of}\` is \`${by}\`'s: a key that may write edits anyone's${COMM_FORBIDDEN}`);
       }
     }
+  }
+
+  /// The head a pull request was opened with, by its directory.
+  private commHeadOf(ref: string, dir: string): string | null {
+    const [row] = this.ctx.storage.sql.exec<{ item: string }>("SELECT item FROM comm_items WHERE ref = ? AND dir = ?", ref, dir).toArray();
+    return row ? ((JSON.parse(row.item) as CommItem).head ?? null) : null;
   }
 
   /// The files of a push that landed on a ref under the rule `comm`, folded into the items they
@@ -2422,19 +2474,45 @@ export class Repo extends DurableObject<Env> {
   /// open; a file found in one has `within`, the tree whose entry has its mode. Refused, in
   /// words, where the two share no commit, where `head` has more than `maxCommits` commits or
   /// its commits change more than `maxPaths` paths, and where what a path was is not known.
-  pullChanges(head: string, base: string, maxCommits: number, maxPaths: number): { changes: PullChange[] } | { why: string } {
+  /// Each answer says how many commits it went over (`walked`), for the asker to count.
+  pullChanges(head: string, base: string, maxCommits: number, maxPaths: number): ({ changes: PullChange[]; at: PullAt } | { why: string }) & { walked: number } {
     this.schema();
     const found = this.aheadOf(head, base, maxCommits);
     if ("why" in found) return found;
     const { ahead, left, tip } = found;
-    if (!left) return { why: `\`${head}\` and \`${base}\` have no commit in common: there is nothing to compare its changes with` };
+    const walked = ahead.length;
+    if (!left) return { why: `\`${head}\` and \`${base}\` have no commit in common: there is nothing to compare its changes with`, walked };
     const paths = new Set<string>();
     for (const c of ahead) {
       const bytes = this.commit(new Uint8Array(c.id));
-      if (!bytes) return { why: "a commit of the pull request's head is not in the repository" };
-      if (!this.pathsOf(bytes, paths, maxPaths)) return { why: `the commits of \`${head}\` change more than ${maxPaths.toLocaleString("en-US")} paths: what they change is not worked out here` };
+      if (!bytes) return { why: "a commit of the pull request's head is not in the repository", walked };
+      if (!this.pathsOf(bytes, paths, maxPaths)) return { why: `the commits of \`${head}\` change more than ${maxPaths.toLocaleString("en-US")} paths: what they change is not worked out here`, walked };
     }
-    return this.sides(paths, left, tip);
+    const said = this.sides(paths, left, tip);
+    return "why" in said ? { ...said, walked } : { ...said, at: tip, walked };
+  }
+
+  /// What `.gitattributes` is in each of `dirs` (`""` for the top) where the head of a pull
+  /// request was when its changes were read (`at`, as `pullChanges` and `pullCommits` say it),
+  /// as `pullChanges` says a side, where there is one: the rules a diff of a pull request is read
+  /// by, as Git reads those of the files checked out. Refused, in words, where it is not known.
+  pullAttributes(at: PullAt, dirs: string[]): { files: { dir: string; side: PullSide }[] } | { why: string } {
+    this.schema();
+    const files: { dir: string; side: PullSide }[] = [];
+    this.held = new Map();
+    this.heldLast = new Map();
+    try {
+      for (const dir of new Set(dirs)) {
+        const path = dir === "" ? ".gitattributes" : `${dir}/.gitattributes`;
+        const e = this.entryOf(at.ref, path, at.hi);
+        if (e === undefined) return { why: `what \`${path}\` is is not known to this server: the history of \`${at.ref}\` before it was first pushed here is not in its index` };
+        if (e && e.mode !== MODE_DIR) files.push({ dir, side: { mode: e.mode, id: hex(e.id), within: e.within ? hex(e.within) : null } });
+      }
+    } finally {
+      this.held = null;
+      this.heldLast = null;
+    }
+    return { files };
   }
 
   /// The commits of a pull request of `head` into `base`, as Git's `base..head` has them: those of
@@ -2447,21 +2525,22 @@ export class Repo extends DurableObject<Env> {
     base: string,
     maxCommits: number,
     maxPaths: number | null,
-  ): { commits: { id: string; parent: string | null; rest: Uint8Array; changes: PullChange[] | null }[] } | { why: string } {
+  ): ({ commits: { id: string; parent: string | null; rest: Uint8Array; changes: PullChange[] | null }[]; at: PullAt } | { why: string }) & { walked: number } {
     this.schema();
     const found = this.aheadOf(head, base, maxCommits);
     if ("why" in found) return found;
+    const walked = found.ahead.length;
     const sql = this.ctx.storage.sql;
     const commits: { id: string; parent: string | null; rest: Uint8Array; changes: PullChange[] | null }[] = [];
     let counted = 0;
     for (const c of [...found.ahead].reverse()) {
       const bytes = this.commit(new Uint8Array(c.id));
-      if (!bytes) return { why: "a commit of the pull request's head is not in the repository" };
+      if (!bytes) return { why: "a commit of the pull request's head is not in the repository", walked };
       const parent = parentOf(bytes);
       let changes: PullChange[] | null = null;
       if (maxPaths !== null) {
         const paths = new Set<string>();
-        if (!this.pathsOf(bytes, paths, maxPaths - counted)) return { why: `the commits of \`${head}\` change more than ${maxPaths.toLocaleString("en-US")} paths: what they change is not worked out here` };
+        if (!this.pathsOf(bytes, paths, maxPaths - counted)) return { why: `the commits of \`${head}\` change more than ${maxPaths.toLocaleString("en-US")} paths: what they change is not worked out here`, walked };
         counted += paths.size;
         // Where its parent is: the commit before it on its ref, or where the ref was started.
         let before: { ref: string; seq: number } | null = null;
@@ -2473,12 +2552,12 @@ export class Repo extends DurableObject<Env> {
           }
         }
         const said = this.sides(paths, before, { ref: c.ref, hi: c.seq });
-        if ("why" in said) return said;
+        if ("why" in said) return { ...said, walked };
         changes = said.changes;
       }
       commits.push({ id: hex(new Uint8Array(c.id)), parent: parent ? hex(parent) : null, rest: restOf(bytes).slice(), changes });
     }
-    return { commits };
+    return { commits, at: found.tip, walked };
   }
 
   /// The commits of `head`'s line that `base`'s does not have, newest first, where they are, and
@@ -2487,12 +2566,12 @@ export class Repo extends DurableObject<Env> {
     head: string,
     base: string,
     maxCommits: number,
-  ): { ahead: { ref: string; seq: number; id: ArrayBuffer }[]; left: { ref: string; seq: number } | null; tip: { ref: string; hi: number } } | { why: string } {
+  ): { ahead: { ref: string; seq: number; id: ArrayBuffer }[]; left: { ref: string; seq: number } | null; tip: { ref: string; hi: number } } | { why: string; walked: number } {
     const sql = this.ctx.storage.sql;
     const heads = this.lineOf(head);
     const bases = this.lineOf(base);
-    if (!heads) return { why: `there is no ref \`${head}\`` };
-    if (!bases) return { why: `there is no ref \`${base}\`` };
+    if (!heads) return { why: `there is no ref \`${head}\``, walked: 0 };
+    if (!bases) return { why: `there is no ref \`${base}\``, walked: 0 };
     const onBase = (id: ArrayBuffer) => bases.some((s) => sql.exec("SELECT 1 FROM history WHERE ref = ? AND id = ? AND seq BETWEEN ? AND ? LIMIT 1", s.ref, id, s.lo, s.hi).toArray().length > 0);
     const ahead: { ref: string; seq: number; id: ArrayBuffer }[] = [];
     let left: { ref: string; seq: number } | null = null;
@@ -2503,7 +2582,7 @@ export class Repo extends DurableObject<Env> {
           break found;
         }
         ahead.push({ ref: s.ref, seq: row.seq, id: row.id });
-        if (ahead.length > maxCommits) return { why: `\`${head}\` has more than ${maxCommits.toLocaleString("en-US")} commits \`${base}\` does not: what they change is not worked out here` };
+        if (ahead.length > maxCommits) return { why: `\`${head}\` has more than ${maxCommits.toLocaleString("en-US")} commits \`${base}\` does not: what they change is not worked out here`, walked: ahead.length };
       }
     }
     return { ahead, left, tip: heads[0]! };
@@ -2525,6 +2604,7 @@ export class Repo extends DurableObject<Env> {
     const side = (e: { mode: number; id: Uint8Array; within?: Uint8Array } | null): PullSide => (e ? { mode: e.mode, id: hex(e.id), within: e.within ? hex(e.within) : null } : null);
     const changes: PullChange[] = [];
     this.held = new Map();
+    this.heldLast = new Map();
     try {
       for (const path of paths) {
         const before = was ? this.entryOf(was.ref, path, was.seq) : null;
@@ -2534,6 +2614,7 @@ export class Repo extends DurableObject<Env> {
       }
     } finally {
       this.held = null;
+      this.heldLast = null;
     }
     return { changes };
   }

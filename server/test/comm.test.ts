@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { blobIdOf, encode, hex, idOf, type Commit } from "../src/commit.ts";
 import { bucket, registerWorkerd, storage, stub } from "./durable.ts";
+import { commFile } from "../src/comm.ts";
 
 registerWorkerd();
 const { Repo } = await import("../src/repo.ts");
@@ -334,4 +335,79 @@ test("a commenter's key withdraws what it sent to comm", async () => {
   assert.deepEqual(await body(r), { withdrawn: true });
   // A reader's key withdraws nothing.
   await refused(await t.ask(`/o/r/withdraw/comm?sent=${hex(idOf(c))}&sending=${"ce".repeat(16)}`, { method: "POST", key: t.reader }), 403, /may read/);
+});
+
+test("a commenter's key edits what it wrote and not what another key wrote; a writer's edits either", async () => {
+  // Hundred and first round: a commenter's key retitled another's issue and rewrote another's
+  // comment, and the listing went on showing them under the key that wrote them first.
+  const t = await repository();
+  const made = await t.ask(`/o/r/keys/dave?may=commenter`, { method: "POST" });
+  assert.equal(made.status, 200, await made.clone().text());
+  const other = (await body(made)).key as string;
+  const [i, c] = [ulid(), ulid()];
+  assert.equal((await t.push([[`issues/${i}/open.md`, t.issue("bob's")]], t.commenter)).status, 200);
+  assert.equal((await t.push([[`issues/${i}/${c}.md`, file({ kind: "comment" }, "bob says")]], t.commenter)).status, 200);
+  const on = t.at();
+  for (const target of ["open.md", `${c}.md`]) {
+    const edit = file({ kind: "edit", of: target, title: "dave's now" }, "rewritten");
+    await refused(await t.push([[`issues/${i}/${ulid()}.md`, edit]], other, on), 403, /`dave`.*may edit only what it wrote|wrote/);
+  }
+  // An edit of a file that is nowhere names nothing to edit.
+  await refused(await t.push([[`issues/${i}/${ulid()}.md`, file({ kind: "edit", of: `${ulid()}.md` }, "x")]], t.writer, on), 400, /names no file/);
+  // Its own comment, and one it adds in the same push, a commenter's key edits.
+  const mine = ulid();
+  const own = await t.push([
+    [`issues/${i}/${mine}.md`, file({ kind: "comment" }, "dave says")],
+    [`issues/${i}/${ulid()}.md`, file({ kind: "edit", of: `${mine}.md` }, "dave said")],
+  ], other, on);
+  assert.equal(own.status, 200, await own.clone().text());
+  // Hiding another's comment is a commenter's (as GitHub's triage hides it).
+  assert.equal((await t.push([[`issues/${i}/${ulid()}.md`, file({ kind: "hide", of: `${c}.md` })]], other)).status, 200);
+  // The writer's key edits anyone's.
+  assert.equal((await t.push([[`issues/${i}/${ulid()}.md`, file({ kind: "edit", of: "open.md", title: "alice's title" })]], t.writer)).status, 200);
+  const one = await body(await t.ask("/o/r/comm/comm?number=1"));
+  assert.equal(one.title, "alice's title");
+});
+
+test("a kind the server does not know is refused, and a review is of a commit on the pull request's head", async () => {
+  // Hundred and first round: `kind: merged`, `kind: zzz` and the like were kept for good, for a
+  // later version to give them a meaning; and a review of any commit counted as one of the pull's.
+  const t = await repository();
+  const [i, p] = [ulid(), ulid()];
+  assert.equal((await t.push([[`issues/${i}/open.md`, t.issue("x")], [`pulls/${p}/open.md`, file({ kind: "open", title: "p", head: "main", base: "main" })]])).status, 200);
+  const on = t.at();
+  for (const kind of ["merged", "promoted", "pin", "delete", "transfer", "zzz"]) {
+    await refused(await t.push([[`issues/${i}/${ulid()}.md`, file({ kind })]], t.writer, on), 400, new RegExp(`\`${kind}\` is not a kind this server knows`));
+  }
+  const nowhere = "ab".repeat(32);
+  await refused(await t.push([[`pulls/${p}/${ulid()}.md`, file({ kind: "review", verdict: "approve", commit: nowhere })]], t.commenter, on), 400, /not a commit of `main`/);
+  const head = hex(idOf(t.base));
+  const r = await t.push([[`pulls/${p}/${ulid()}.md`, file({ kind: "review", verdict: "approve", commit: head })]], t.commenter, on);
+  assert.equal(r.status, 200, await r.clone().text());
+
+  // A head started on another ref's tip has that commit on its line still once it moves on (a
+  // review of mizchi/newvcs#110: only the head ref's own commits and its tip were taken).
+  const b = text("b\n");
+  const moved = commit(idOf(t.base), [["b", b]], "on topic");
+  assert.equal((await t.ask("/o/r/push/topic?after=0", { method: "POST", body: frame(moved, b), key: t.writer })).status, 200);
+  const q = ulid();
+  assert.equal((await t.push([[`pulls/${q}/open.md`, file({ kind: "open", title: "q", head: "topic", base: "main" })]])).status, 200);
+  const inherited = await t.push([[`pulls/${q}/${ulid()}.md`, file({ kind: "review", verdict: "approve", commit: head })]]);
+  assert.equal(inherited.status, 200, await inherited.clone().text());
+  const own = await t.push([[`pulls/${q}/${ulid()}.md`, file({ kind: "review", verdict: "approve", commit: hex(idOf(moved)) })]]);
+  assert.equal(own.status, 200, await own.clone().text());
+  // And a commit of another ref that the head never had is not one of its.
+  const c = text("c\n");
+  const elsewhere = commit(idOf(t.base), [["c", c]], "elsewhere");
+  assert.equal((await t.ask("/o/r/push/other?after=0", { method: "POST", body: frame(elsewhere, c), key: t.writer })).status, 200);
+  await refused(await t.push([[`pulls/${q}/${ulid()}.md`, file({ kind: "review", verdict: "approve", commit: hex(idOf(elsewhere)) })]]), 400, /not a commit of `topic`/);
+});
+
+test("a file of a kind this server does not know is refused as it comes, and passed over as it is read", () => {
+  // A review of mizchi/newvcs#110: the allowlist was applied to what is read from `comm` as well,
+  // and one such file kept by a server before it made the whole issue unreadable.
+  const path = `issues/${ulid()}/${ulid()}.md`;
+  const bytes = new TextEncoder().encode("kind: zzz\n\nbody\n");
+  assert.match(String(commFile(path, bytes)), /`zzz` is not a kind this server knows/);
+  assert.deepEqual(commFile(path, bytes, true), { kind: "zzz", headers: {} });
 });

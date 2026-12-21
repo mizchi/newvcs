@@ -23,8 +23,12 @@ export type FieldDef = {
   args?: readonly string[];
   /// What it gives, from the object it is on. Without one, the object's property of its name,
   /// called with the arguments where it is a function.
-  resolve?: (parent: any, args: Record<string, unknown>, ctx: any) => unknown;
+  resolve?: (parent: any, args: Record<string, unknown>, ctx: any, info: Info) => unknown;
 };
+
+/// What a resolver is told of how it is asked: of a connection, whether its nodes (or edges) are
+/// asked for, or only how many there are.
+export type Info = { nodes: boolean };
 
 export type TypeDef = {
   fields: Record<string, FieldDef>;
@@ -51,6 +55,18 @@ const TOKENS_MAX = 100_000;
 /// fragment spread twice in one that is spread twice is four times its fields, and thirty such
 /// are a billion from a few lines.
 export const EXPANDED_MAX = 50_000;
+/// How many nodes a query may come to, as GitHub counts them: each connection's `first` or `last`
+/// (100 where neither is given) times those of the connections it is inside.
+export const NODES_MAX = 500_000;
+
+/// The end of a query as a whole: nothing more of it runs, and it answers nothing but why.
+class Stop extends Error {
+  readonly type: string;
+  constructor(message: string, type: string) {
+    super(message);
+    this.type = type;
+  }
+}
 
 const PUNCT = new Set(["!", "$", "(", ")", ":", "=", "@", "[", "]", "{", "|", "}", "&"]);
 
@@ -355,6 +371,11 @@ function validate(schema: Schema, doc: Document, operationName: string | null): 
     if (++expanded > EXPANDED_MAX) throw new GraphQLError(`A document comes to at most ${EXPANDED_MAX.toLocaleString("en-US")} fields with its fragments spread`, "MAX_NODE_LIMIT_EXCEEDED");
   };
   const inFlight = new Set<string>();
+  const used = new Set<string>();
+  // Whether something of type `on` can be something of type `inside`: one is the other, one of
+  // the types the other is, or a type both are. A type this schema does not have is never met.
+  const kinds = (name: string) => schema.types[name]?.possible ?? [name];
+  const possible = (on: string, inside: string) => !schema.types[on] || !schema.types[inside] || kinds(on).some((t) => kinds(inside).includes(t));
   const check = (o: Operation) => {
     const root = o.kind === "query" ? schema.query : schema.mutation;
     if (!root) throw new GraphQLError("Mutations are not answered here");
@@ -378,6 +399,11 @@ function validate(schema: Schema, doc: Document, operationName: string | null): 
             errors.push(new GraphQLError(`Fragment ${s.name} contains an infinite loop`));
             continue;
           }
+          used.add(s.name);
+          if (!possible(f.on, typeName)) {
+            errors.push(new GraphQLError(`Fragment ${s.name} on ${f.on} can't be spread inside ${typeName}`));
+            continue;
+          }
           inFlight.add(s.name);
           if (schema.types[f.on]) walk(f.on, f.selections);
           inFlight.delete(s.name);
@@ -386,6 +412,10 @@ function validate(schema: Schema, doc: Document, operationName: string | null): 
         if (s.kind === "inline") {
           // A condition on a type this schema does not have is never met: there is nothing of it.
           const on = s.on ?? typeName;
+          if (!possible(on, typeName)) {
+            errors.push(new GraphQLError(`Fragment on ${on} can't be spread inside ${typeName}`));
+            continue;
+          }
           if (schema.types[on]) walk(on, s.selections);
           continue;
         }
@@ -411,6 +441,10 @@ function validate(schema: Schema, doc: Document, operationName: string | null): 
     };
     walk(root, o.selections);
     for (const name of usedVars) if (!o.vars.some((v) => v.name === name)) errors.push(new GraphQLError(`Variable $${name} is used by ${o.name ?? "anonymous query"} but not declared`));
+    for (const v of o.vars) {
+      if (!usedVars.has(v.name)) errors.push(new GraphQLError(`Variable $${v.name} is declared by ${o.name ?? "anonymous query"} but not used`));
+      if (v.default !== null && !fits(v.type, constant(v.default))) errors.push(new GraphQLError(`Default value for $${v.name} doesn't match type ${v.type}`));
+    }
     if (errors.length === 0) merges(root, o.selections);
   };
   // Fields asked under one name in one place are answered as one: the same field with the same
@@ -448,6 +482,7 @@ function validate(schema: Schema, doc: Document, operationName: string | null): 
     }
   };
   for (const o of ops) check(o);
+  for (const name of doc.fragments.keys()) if (!used.has(name)) errors.push(new GraphQLError(`Fragment ${name} was defined, but not used`));
   if (errors.length > 0) throw new Aggregate(errors);
   return op;
 }
@@ -481,7 +516,7 @@ export async function execute(schema: Schema, source: string, variables: unknown
   const errors: NonNullable<Answer["errors"]> = [];
   for (const v of op.vars) {
     const value = v.name in given ? given[v.name] : v.default ? constant(v.default) : null;
-    if (v.type.endsWith("!") && (value === null || value === undefined)) {
+    if (!fits(v.type, value)) {
       errors.push({ message: `Variable $${v.name} of type ${v.type} was provided invalid value` });
       continue;
     }
@@ -494,7 +529,53 @@ export async function execute(schema: Schema, source: string, variables: unknown
     if ("object" in v) return Object.fromEntries(Object.entries(v.object).map(([k, x]) => [k, resolve(x)]));
     return v.literal;
   };
+  // How many nodes it could come to, before anything runs (hundred and first round: three levels
+  // of `issues(first: 100)` held the server 26 s).
+  // Each field with the type it is asked of: an inline fragment or a fragment says its own. One
+  // on a type this schema does not have is never met, and is not opened: it was not checked (a
+  // review of mizchi/newvcs#110: one that spread itself was followed without end).
+  const fieldsOf = (on: string, sels: Selection[]): [string, Field][] =>
+    sels.flatMap((x): [string, Field][] => {
+      if (x.kind === "field") return [[on, x]];
+      const [at, inside] = x.kind === "inline" ? [x.on ?? on, x.selections] : [doc.fragments.get(x.name)!.on, doc.fragments.get(x.name)!.selections];
+      return schema.types[at] ? fieldsOf(at, inside) : [];
+    });
+  const typeOf = (on: string, name: string) => {
+    const t = schema.types[on];
+    const def = t?.fields[name] ?? t?.possible?.map((p) => schema.types[p]?.fields[name]).find((d) => d !== undefined);
+    return def ? unwrap(def.type).inner : null;
+  };
+  let nodes = 0;
+  const count = (on: string, sels: Selection[], times: number) => {
+    // Fields of one name asked of one type are one field, with all of their selections, as they
+    // are run (a review of mizchi/newvcs#110: each was counted).
+    const named = new Map<string, [string, Field, Selection[]]>();
+    for (const [at, f] of fieldsOf(on, sels)) {
+      const key = `${at}\0${f.alias ?? f.name}`;
+      const found = named.get(key);
+      if (found) found[2].push(...(f.selections ?? []));
+      else named.set(key, [at, f, [...(f.selections ?? [])]]);
+    }
+    for (const [at, f, selections] of named.values()) {
+      const type = typeOf(at, f.name);
+      if (type === null) continue;
+      let inner = times;
+      if (type.endsWith("Connection")) {
+        const asked = [f.args.first, f.args.last].map((v) => (v ? resolve(v) : null)).find((v) => typeof v === "number");
+        // Asked with neither, a page of 100 where its nodes are asked for, and none where only how
+        // many there are is (as GitHub counts it).
+        const nodesAsked = fieldsOf(type, selections).some(([, x]) => x.name === "nodes" || x.name === "edges");
+        inner = times * (typeof asked === "number" && asked >= 0 ? asked : nodesAsked ? 100 : 0);
+        nodes += inner;
+        if (nodes > NODES_MAX) {
+          throw new Stop(`By the time this query traverses to the ${f.name} connection, it is requesting up to ${nodes.toLocaleString("en-US")} possible nodes which exceeds the maximum limit of ${NODES_MAX.toLocaleString("en-US")}.`, "MAX_NODE_LIMIT_EXCEEDED");
+        }
+      }
+      if (selections.length > 0) count(type, selections, inner);
+    }
+  };
   let resolved = 0;
+  let stopped: Stop | null = null;
   const matches = (runtime: string, on: string | null) => on === null || on === runtime || (schema.types[on]?.possible?.includes(runtime) ?? false);
   const collect = (runtime: string, sels: Selection[], into: Map<string, Field[]>) => {
     for (const s of sels) {
@@ -516,15 +597,21 @@ export async function execute(schema: Schema, source: string, variables: unknown
     const out: Record<string, unknown> = {};
     const one = async (key: string, nodes: Field[]) => {
       const node = nodes[0]!;
-      if (++resolved > RESOLVED_MAX) throw new GraphQLError(`A query resolves at most ${RESOLVED_MAX.toLocaleString("en-US")} fields`, "MAX_NODE_LIMIT_EXCEEDED");
+      if (stopped) throw stopped;
+      if (++resolved > RESOLVED_MAX) throw (stopped = new Stop(`A query resolves at most ${RESOLVED_MAX.toLocaleString("en-US")} fields`, "MAX_NODE_LIMIT_EXCEEDED"));
       if (node.name === "__typename") return void (out[key] = runtime);
       const def = schema.types[runtime]?.fields[node.name] ?? schema.types[declared]!.fields[node.name]!;
       const args = Object.fromEntries(Object.entries(node.args).map(([k, v]) => [k, resolve(v)]));
       const sub = nodes.flatMap((n) => n.selections ?? []);
       try {
+        if (unwrap(def.type).inner.endsWith("Connection") && args.first != null && args.last != null) {
+          throw new GraphQLError(`Passing both \`first\` and \`last\` to paginate the \`${node.name}\` connection is not supported.`);
+        }
         // A property that is a function is called for the value, with the field's arguments.
-        const own = def.resolve ? def.resolve(value, args, ctx) : value?.[node.name];
-        const got = await (typeof own === "function" ? own.call(value, args, ctx) : own);
+        const inner = unwrap(def.type).inner;
+        const info: Info = { nodes: inner.endsWith("Connection") && fieldsOf(inner, sub).some(([, x]) => x.name === "nodes" || x.name === "edges") };
+        const own = def.resolve ? def.resolve(value, args, ctx, info) : value?.[node.name];
+        const got = await (typeof own === "function" ? own.call(value, args, ctx, info) : own);
         out[key] = await complete(def.type, got, sub, [...path, key]);
       } catch (error) {
         if (!(error instanceof GraphQLError)) throw error;
@@ -532,8 +619,24 @@ export async function execute(schema: Schema, source: string, variables: unknown
         errors.push({ message: error.message, ...(error.type ? { type: error.type } : {}), path: [...path, key] });
       }
     };
-    if (serial) for (const [key, nodes] of fields) await one(key, nodes);
-    else await Promise.all([...fields].map(([key, nodes]) => one(key, nodes)));
+    if (serial) {
+      // A mutation's fields each change something: one stopped at the limit is that field's
+      // error, what those before it did stands in the answer, and those after it are not done.
+      for (const [key, nodes] of fields) {
+        if (stopped) {
+          out[key] = null;
+          errors.push({ message: "not done: the request was stopped before it", path: [...path, key] });
+          continue;
+        }
+        try {
+          await one(key, nodes);
+        } catch (error) {
+          if (!(error instanceof Stop)) throw error;
+          out[key] = null;
+          errors.push({ message: error.message, type: error.type, path: [...path, key] });
+        }
+      }
+    } else await Promise.all([...fields].map(([key, nodes]) => one(key, nodes)));
     return out;
   };
   const complete = async (type: string, value: unknown, sels: Selection[], path: (string | number)[]): Promise<unknown> => {
@@ -547,8 +650,37 @@ export async function execute(schema: Schema, source: string, variables: unknown
     return value;
   };
   const root = op.kind === "query" ? schema.query : schema.mutation!;
-  const data = await object(root, {}, op.selections, [], op.kind === "mutation");
-  return errors.length > 0 ? { data, errors } : { data };
+  try {
+    count(root, op.selections, 1);
+    const data = await object(root, {}, op.selections, [], op.kind === "mutation");
+    if (stopped && op.kind !== "mutation") throw stopped;
+    return errors.length > 0 ? { data, errors } : { data };
+  } catch (error) {
+    if (error instanceof Stop) return { errors: [{ message: error.message, type: error.type }] };
+    throw error;
+  }
+}
+
+/// Whether a value is one of a variable's type, as far as the type is one GraphQL defines: a
+/// type of the schema's own is the resolver's to check. A single value is a list of one.
+function fits(type: string, value: unknown): boolean {
+  if (type.endsWith("!")) return value !== null && value !== undefined && fits(type.slice(0, -1), value);
+  if (value === null || value === undefined) return true;
+  if (type.startsWith("[")) return Array.isArray(value) ? value.every((x) => fits(type.slice(1, -1), x)) : fits(type.slice(1, -1), value);
+  switch (type) {
+    case "Int":
+      return Number.isInteger(value) && (value as number) >= -(2 ** 31) && (value as number) <= 2 ** 31 - 1;
+    case "Float":
+      return typeof value === "number" && Number.isFinite(value);
+    case "String":
+      return typeof value === "string";
+    case "Boolean":
+      return typeof value === "boolean";
+    case "ID":
+      return typeof value === "string" || Number.isInteger(value);
+    default:
+      return true;
+  }
 }
 
 function constant(v: Value): unknown {
