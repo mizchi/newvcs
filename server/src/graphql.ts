@@ -23,8 +23,12 @@ export type FieldDef = {
   args?: readonly string[];
   /// What it gives, from the object it is on. Without one, the object's property of its name,
   /// called with the arguments where it is a function.
-  resolve?: (parent: any, args: Record<string, unknown>, ctx: any) => unknown;
+  resolve?: (parent: any, args: Record<string, unknown>, ctx: any, info: Info) => unknown;
 };
+
+/// What a resolver is told of how it is asked: of a connection, whether its nodes (or edges) are
+/// asked for, or only how many there are.
+export type Info = { nodes: boolean };
 
 export type TypeDef = {
   fields: Record<string, FieldDef>;
@@ -604,8 +608,10 @@ export async function execute(schema: Schema, source: string, variables: unknown
           throw new GraphQLError(`Passing both \`first\` and \`last\` to paginate the \`${node.name}\` connection is not supported.`);
         }
         // A property that is a function is called for the value, with the field's arguments.
-        const own = def.resolve ? def.resolve(value, args, ctx) : value?.[node.name];
-        const got = await (typeof own === "function" ? own.call(value, args, ctx) : own);
+        const inner = unwrap(def.type).inner;
+        const info: Info = { nodes: inner.endsWith("Connection") && fieldsOf(inner, sub).some(([, x]) => x.name === "nodes" || x.name === "edges") };
+        const own = def.resolve ? def.resolve(value, args, ctx, info) : value?.[node.name];
+        const got = await (typeof own === "function" ? own.call(value, args, ctx, info) : own);
         out[key] = await complete(def.type, got, sub, [...path, key]);
       } catch (error) {
         if (!(error instanceof GraphQLError)) throw error;

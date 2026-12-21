@@ -304,8 +304,8 @@ values answered is refused, and so is a directive or a subscription. So
 is one that could come to more than 500,000 nodes, counted before
 anything runs as GitHub counts them (each connection's `first` or `last`,
 times those above it; 100 where a connection's nodes are asked with
-neither, and that is the page it gives; none where only its `totalCount`
-is; a field asked twice under one name counted once, as it is run), in
+neither, and that is the page it gives, issues, pull requests and a
+search included; none where only its `totalCount` is; a field asked twice under one name counted once, as it is run), in
 GitHub's words; a query that reaches 100,000 values as it runs is stopped
 there whole, with one error and no data. A mutation stopped there keeps
 what it did: the fields before the one stopped are answered, that one is
@@ -453,7 +453,8 @@ same with and without the pairing and the rules (283 and 299 ms before
 them, 291 and 254 ms after, two runs each).
 
 REST's pull request also says how many commits it has (`commits`), as
-Git's `base..head` counts them, up to 10,000 (none past that).
+Git's `base..head` counts them, up to 10,000 (none past that): those its
+diff went over, and counted apart only where the diff was refused.
 
 It is refused in words where it is not worked out, and then `additions`,
 `deletions` and `changedFiles` are null (which `gh` shows as 0): where
@@ -461,7 +462,9 @@ It is refused in words where it is not worked out, and then `additions`,
 commits `base` has not, where those change more than 20,000 paths
 (directories on the way counted), 3,000 files, or files in 4,096
 directories (each directory counted where it is, so a tree that holds one
-directory twice over is not walked twice), where the contents to compare
+directory twice over is not walked twice) or in directories of more than
+16 MiB in all (the trees read to find what changed below a directory set
+whole, and the rules of attributes in one), where the contents to compare
 are more than 16 MiB, or more than 32 MiB counted once for each file that
 has them and once for each file a `.gitattributes` is read for, and
 where what a path was is not in the server's index of a ref. Not done yet: a
@@ -509,15 +512,15 @@ file of the same bytes (Git writes a `GIT binary patch`, whose compressed bytes 
 in an encoding other than UTF-8. Refused too where Git's `format-patch`
 dies or would write what is not worked out here: an author's date before
 1970 where it was made (`59 -2359`, which Git calls a timestamp before
-the Unix epoch), and one past the year 275,760, beyond JavaScript's
-dates (Git writes it; its author is still listed, with no date). A date
+the Unix epoch), and one past the year 275,760 where it was made, beyond
+JavaScript's dates (Git writes it; its author is still listed, with no date). A date
 past the year 9999 is given to gh as none, since GitHub's form of a date
 has four digits of year and gh cannot read `+010000-…`; its patch is
 Git's. A file's mode is read as Git reads it from a tree (`canon_mode`):
 100664 is 100644, and a submodule at the all-zero id has no `index`
 line. The limits are the diff's, counted over
 all the commits together: 10,000 commits, 20,000 paths, 3,000 files,
-4,096 directories, 16 MiB of contents, and 32 MiB counted once for each
+4,096 directories and 16 MiB of them, 16 MiB of contents, and 32 MiB counted once for each
 file of each commit. A file changed by two commits is two files of the
 count, and its contents are read once. What it costs is
 the commits and the paths each changed: in node's stand-in, 100 commits

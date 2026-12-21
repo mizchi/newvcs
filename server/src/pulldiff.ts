@@ -25,6 +25,10 @@ export const PULL_BYTES_MAX = 16 << 20;
 /// has it: what the answer shows grows with it, and not with what was sent (hundred and first
 /// round: two contents of 330 kB flipped in 150 commits made a patch of 101 MB).
 export const PULL_COMPARED_MAX = 32 << 20;
+/// The most bytes of directories (tree objects) read for one answer, to find what changed below
+/// a directory set whole and the rules of attributes in one (a review of mizchi/newvcs#110: those
+/// were bounded in number, 4,096, and not in size, up to 31 MiB each).
+export const PULL_TREE_BYTES_MAX = 16 << 20;
 
 /// The line diff, the rules of attributes and the pairing of moves, from the merger.
 export type Differ = Pick<Merger, "hunks" | "diffUnset" | "renamePairs">;
@@ -69,12 +73,13 @@ const refused = (why: string, walked: number) => Object.assign(new Refused(why),
 
 /// Reads what the repository holds, each object held to its id before it is used.
 type Reader = { stub: DurableObjectStub<Repo>; read(placed: Placed[]): Promise<Map<string, Uint8Array>> };
-async function contents(r: Reader, ids: string[], check: (bytes: Uint8Array) => Uint8Array, most = Infinity, budget: Budget | null = null): Promise<Map<string, Uint8Array>> {
+async function contents(r: Reader, ids: string[], check: (bytes: Uint8Array) => Uint8Array, most = Infinity, budget: Budget | null = null, sized: (size: number) => void = () => {}): Promise<Map<string, Uint8Array>> {
   const wanted = [...new Set(ids)];
   if (wanted.length === 0) return new Map();
   const placed = (await r.stub.where(wanted.map(unhex))) as Placed[];
   // As large as they are unpacked, before any is read.
   const size = placed.reduce((n, c) => n + (c.raw ?? c.length), 0);
+  sized(size);
   if (size > most) throw new Refused(`the files ${budget?.changes ?? PULL.changes} are more than ${most / (1 << 20)} MiB: ${budget === null || budget.changes === PULL.changes ? "its diff is" : budget.what} not worked out here`);
   const read = await r.read(placed);
   for (const id of wanted) {
@@ -88,17 +93,23 @@ async function contents(r: Reader, ids: string[], check: (bytes: Uint8Array) => 
 type Pair = { path: string; old: Entry | null; new: Entry | null };
 /// How much one answer may open: shared by every diff it makes. `changes` and `what` say what is
 /// counted, as a refusal says it.
-type Budget = { changes: string; what: string; trees: number; files: number };
+type Budget = { changes: string; what: string; trees: number; files: number; treeBytes: number };
 const tooMany = (b: Budget, phrase: string) => new Refused(`${b.changes} ${phrase}: ${b.what} not worked out here`);
-const PULL: Omit<Budget, "trees" | "files"> = { changes: "the pull request changes", what: "what it changes is" };
-const COMMITS: Omit<Budget, "trees" | "files"> = { changes: "the pull request's commits change", what: "their patches are" };
+/// Directories, as tree objects, counted in bytes against what one answer may read.
+const trees = (r: Reader, ids: string[], budget: Budget) =>
+  contents(r, ids, (bytes) => objectId(KIND_TREE, bytes), Infinity, budget, (size) => {
+    budget.treeBytes += size;
+    if (budget.treeBytes > PULL_TREE_BYTES_MAX) throw tooMany(budget, `files in directories of more than ${PULL_TREE_BYTES_MAX / (1 << 20)} MiB`);
+  });
+const PULL: Omit<Budget, "trees" | "files" | "treeBytes"> = { changes: "the pull request changes", what: "what it changes is" };
+const COMMITS: Omit<Budget, "trees" | "files" | "treeBytes"> = { changes: "the pull request's commits change", what: "their patches are" };
 
 /// What `head` changes against where it left `base`, a file at a time, in the order Git writes
 /// them. Throws `Refused` where it is not worked out.
 export async function pullDiff(r: Reader, differ: Differ, head: string, base: string, most = PULL_COMMITS_MAX): Promise<PullDiff> {
   const said = await r.stub.pullChanges(head, base, most, PULL_PATHS_MAX);
   if ("why" in said) throw refused(said.why, said.walked);
-  const budget: Budget = { ...PULL, trees: 0, files: 0 };
+  const budget: Budget = { ...PULL, trees: 0, files: 0, treeBytes: 0 };
   try {
     const [files] = await filesOf(r, differ, said.at, [await pairsOf(r, said.changes as PullChange[], budget)], budget);
     return { files: files!, additions: files!.reduce((n, f) => n + f.additions, 0), deletions: files!.reduce((n, f) => n + f.deletions, 0), walked: said.walked };
@@ -120,7 +131,7 @@ export async function pullCommitDiffs(
 ): Promise<{ commits: { id: string; rest: Uint8Array; files: FileDiff[] }[]; walked: number }> {
   const said = await r.stub.pullCommits(head, base, most, PULL_PATHS_MAX);
   if ("why" in said) throw refused(said.why, said.walked);
-  const budget: Budget = { ...COMMITS, trees: 0, files: 0 };
+  const budget: Budget = { ...COMMITS, trees: 0, files: 0, treeBytes: 0 };
   try {
     const pairs: Pair[][] = [];
     for (const c of said.commits) pairs.push(await pairsOf(r, c.changes as PullChange[], budget));
@@ -138,7 +149,7 @@ async function pairsOf(r: Reader, changes: PullChange[], budget: Budget): Promis
   const within = [...new Set(changes.flatMap((c) => [c.old?.within, c.new?.within].filter((t): t is string => typeof t === "string")))];
   budget.trees += within.length;
   if (budget.trees > PULL_TREES_MAX) throw tooMany(budget, `files in more than ${PULL_TREES_MAX.toLocaleString("en-US")} directories`);
-  const holding = await contents(r, within, (bytes) => objectId(KIND_TREE, bytes));
+  const holding = await trees(r, within, budget);
   const entry = (path: string, side: PullSide): Entry | null => {
     if (!side) return null;
     if (!side.within) return { mode: canonMode(side.mode), id: side.id };
@@ -168,7 +179,7 @@ async function pairsOf(r: Reader, changes: PullChange[], budget: Budget): Promis
       // tree that is each other twice over is a million paths from 21 trees).
       budget.trees += level.length;
       if (budget.trees > PULL_TREES_MAX) throw tooMany(budget, `files in more than ${PULL_TREES_MAX.toLocaleString("en-US")} directories`);
-      const read = await contents(r, ids, (bytes) => objectId(KIND_TREE, bytes));
+      const read = await trees(r, ids, budget);
       const next: typeof level = [];
       for (const l of level) {
         const names = new Map<string, { old: Entry | null; new: Entry | null }>();
@@ -302,7 +313,7 @@ async function attributesOf(r: Reader, differ: Differ, at: PullAt, paths: string
   const within = [...new Set(found.flatMap((f) => (f.side.within ? [f.side.within] : [])))];
   budget.trees += within.length;
   if (budget.trees > PULL_TREES_MAX) throw tooMany(budget, `files in more than ${PULL_TREES_MAX.toLocaleString("en-US")} directories`);
-  const holding = await contents(r, within, (bytes) => objectId(KIND_TREE, bytes));
+  const holding = await trees(r, within, budget);
   const modeOf = (side: NonNullable<PullSide>) => {
     if (!side.within) return canonMode(side.mode);
     let mode: number | null = null;
@@ -312,7 +323,10 @@ async function attributesOf(r: Reader, differ: Differ, at: PullAt, paths: string
     return mode;
   };
   // Only a file: Git does not follow a link there.
-  const files = found.filter((f) => modeOf(f.side) === 0o100644 || modeOf(f.side) === 0o100755);
+  const files = found.filter((f) => {
+    const mode = modeOf(f.side);
+    return mode === 0o100644 || mode === 0o100755;
+  });
   const read = await contents(r, files.map((f) => f.side.id), blobId, PULL_BYTES_MAX, budget);
   const rules = new Map(files.map((f) => [f.dir, read.get(f.side.id)!]));
   if (rules.size === 0) return () => false;

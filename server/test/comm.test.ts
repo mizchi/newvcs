@@ -384,6 +384,23 @@ test("a kind the server does not know is refused, and a review is of a commit on
   const head = hex(idOf(t.base));
   const r = await t.push([[`pulls/${p}/${ulid()}.md`, file({ kind: "review", verdict: "approve", commit: head })]], t.commenter, on);
   assert.equal(r.status, 200, await r.clone().text());
+
+  // A head started on another ref's tip has that commit on its line still once it moves on (a
+  // review of mizchi/newvcs#110: only the head ref's own commits and its tip were taken).
+  const b = text("b\n");
+  const moved = commit(idOf(t.base), [["b", b]], "on topic");
+  assert.equal((await t.ask("/o/r/push/topic?after=0", { method: "POST", body: frame(moved, b), key: t.writer })).status, 200);
+  const q = ulid();
+  assert.equal((await t.push([[`pulls/${q}/open.md`, file({ kind: "open", title: "q", head: "topic", base: "main" })]])).status, 200);
+  const inherited = await t.push([[`pulls/${q}/${ulid()}.md`, file({ kind: "review", verdict: "approve", commit: head })]]);
+  assert.equal(inherited.status, 200, await inherited.clone().text());
+  const own = await t.push([[`pulls/${q}/${ulid()}.md`, file({ kind: "review", verdict: "approve", commit: hex(idOf(moved)) })]]);
+  assert.equal(own.status, 200, await own.clone().text());
+  // And a commit of another ref that the head never had is not one of its.
+  const c = text("c\n");
+  const elsewhere = commit(idOf(t.base), [["c", c]], "elsewhere");
+  assert.equal((await t.ask("/o/r/push/other?after=0", { method: "POST", body: frame(elsewhere, c), key: t.writer })).status, 200);
+  await refused(await t.push([[`pulls/${q}/${ulid()}.md`, file({ kind: "review", verdict: "approve", commit: hex(idOf(elsewhere)) })]]), 400, /not a commit of `topic`/);
 });
 
 test("a file of a kind this server does not know is refused as it comes, and passed over as it is read", () => {

@@ -6,7 +6,7 @@
 // any push to `comm` is. What GitHub has and `comm` does not (milestones, projects, reactions,
 // checks) is answered as there being none of it; what cannot be answered truly is refused, in
 // words, before anything is written.
-import { execute, GraphQLError, type FieldDef, type Schema } from "./graphql.ts";
+import { execute, GraphQLError, type FieldDef, type Info, type Schema } from "./graphql.ts";
 import { blobIdOf, encode, hex, parentOf, restOf, unhex } from "./commit.ts";
 import { commFile, type CommItem } from "./comm.ts";
 import { enough, type May, type Placed, type Repo } from "./repo.ts";
@@ -430,6 +430,10 @@ const empty = () => ({ nodes: [], edges: [], totalCount: 0, pageInfo: pageInfo(f
 /// and with neither a page of 100, as a query's nodes are counted before it runs (a review of
 /// mizchi/newvcs#110: every one was given). Only the nodes of the page are made (`make`).
 const PAGE_DEFAULT = 100;
+/// A listing's arguments with the page of 100 it is counted as where its nodes are asked for with
+/// neither `first` nor `last`; none where only how many there are is.
+const paged = (args: Record<string, unknown>, info: Info): Record<string, unknown> =>
+  (args.first ?? null) === null && (args.last ?? null) === null && info.nodes ? { ...args, first: PAGE_DEFAULT } : args;
 function conn<T, U = T>(all: T[], args: Record<string, unknown>, make: (t: T) => U = (t) => t as unknown as U) {
   const at = (c: unknown) => (typeof c === "string" && /^[0-9]{1,9}$/.test(c) ? Number(c) : null);
   let from = 0;
@@ -519,7 +523,10 @@ function latest(full: Full): File[] {
 }
 
 function repoObject(a: Ask, r: RepoAt): Record<string, unknown> {
-  const listing = (kind: "issue" | "pull") => (args: Record<string, unknown>) => a.listOnce([r.full, kind, args], () => list(a, r, kind, args));
+  const listing = (kind: "issue" | "pull") => (said: Record<string, unknown>, _a: Ask, info: Info) => {
+    const args = paged(said, info);
+    return a.listOnce([r.full, kind, args], () => list(a, r, kind, args));
+  };
   const itemOf = (kind: "issue" | "pull" | null) => async (args: Record<string, unknown>) => {
     const item = await a.item(r, args.number);
     if (kind !== null && item.kind !== kind) {
@@ -1311,7 +1318,7 @@ export const SCHEMA: Schema = {
             return itemObject(a, r, it);
           },
         },
-        search: { type: "SearchResultItemConnection", args: [...PAGE, "type", "query"], resolve: (_p, args, a: Ask) => search(a, args) },
+        search: { type: "SearchResultItemConnection", args: [...PAGE, "type", "query"], resolve: (_p, args, a: Ask, info) => search(a, paged(args, info)) },
         __type: {
           type: "__Type",
           args: ["name"],
@@ -1605,7 +1612,8 @@ async function pullJson(a: Ask, r: RepoAt, it: CommItem, whole = false) {
       if (!whole) return {};
       const d = await a.diff(r, it);
       // How many commits, as Git's `base..head` counts them (hundred and first round: not said).
-      const counted = await a.ahead(r, it);
+      // The diff went over them already; they are counted apart only where it was refused.
+  const counted = d instanceof Refused ? await a.ahead(r, it) : d.walked;
       const commits = counted instanceof Refused ? null : counted;
       return d instanceof Refused ? { additions: null, deletions: null, changed_files: null, commits } : { additions: d.additions, deletions: d.deletions, changed_files: d.files.length, commits };
     })()),

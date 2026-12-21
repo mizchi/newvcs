@@ -9205,3 +9205,17 @@ Its second pass, on those fixes, found eight more, each fixed with a test that f
 - **A repository's labels were read whole for each time they were asked for:** a hundred
   aliases of `labels` read the list a hundred times before each was cut to a page. They are
   read once for the request.
+
+Its third pass, on those, found four more, each fixed with a test that failed first, and asked
+whether a review could be of a commit a pull request's head took from the ref it started on (it
+can: the start is on the head's line, and a test now says so):
+
+- **REST's pull request counted its commits again after its diff had gone over them:** 6,000
+  commits gone over for a head 3,000 ahead. The diff's count is its answer.
+- **Issues, pull requests and a search asked for their nodes with neither `first` nor `last` gave
+  none,** though counted as 100. They give a page of 100, as other connections do.
+- **The last second JavaScript has, in a zone east of Greenwich, was written as `undefined, NaN`**
+  in a patch's `Date`. A date is held to that limit where it was made.
+- **The directories read for a diff were bounded in number and not in size:** three directories
+  set whole of 6 MB each, a file changed below each, were 18 MB of trees for one answer, and 4,096
+  could be 31 MiB each. They are 16 MiB in all for one answer.

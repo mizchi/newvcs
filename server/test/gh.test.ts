@@ -1084,7 +1084,7 @@ test("what one GraphQL request asks of issues and pull requests is worked out on
   }
   // How many commits the repository goes over for a request, counted where it goes over them.
   const walked = { n: 0 };
-  const counting = async (query: string) => {
+  const countingOf = async <T,>(run: () => Promise<T>): Promise<T> => {
     const kept = { changes: Repo.prototype.pullChanges, commits: Repo.prototype.pullCommits, ahead: Repo.prototype.ahead };
     Repo.prototype.pullChanges = function (this: InstanceType<typeof Repo>, ...args: Parameters<typeof kept.changes>) {
       const said = kept.changes.apply(this, args);
@@ -1103,11 +1103,12 @@ test("what one GraphQL request asks of issues and pull requests is worked out on
     };
     walked.n = 0;
     try {
-      return await direct(k, query);
+      return await run();
     } finally {
       Object.assign(Repo.prototype, { pullChanges: kept.changes, pullCommits: kept.commits, ahead: kept.ahead });
     }
   };
+  const counting = (query: string) => countingOf(() => direct(k, query));
   const all = await counting(`{ repository(owner: "o", name: "many") { pullRequests(first: 10) { nodes { number baseRefName changedFiles commits(first: 1) { totalCount } } } } }`);
   const nodes = all.answer.data.repository.pullRequests.nodes as { baseRefName: string; changedFiles: number | null; commits: { totalCount: number } | null }[];
   // A comparison is its diff and its commits, 3,000 commits gone over for each: the first takes
@@ -1137,6 +1138,15 @@ test("what one GraphQL request asks of issues and pull requests is worked out on
     [3000, 3000],
     [null, null],
   ]);
+  // A pull request read through REST is its diff and how many commits it has: the diff has gone
+  // over them, and they are not gone over again (a review of mizchi/newvcs#110: 6,000 for 3,000).
+  const first = (nodes as unknown as { number: number }[])[0]!.number;
+  const pulled = await countingOf(async () => {
+    const said = await worker.fetch(new Request(`https://server/api/v3/repos/o/many/pulls/${first}`, { headers: { authorization: `token ${k}` } }) as never, env as never);
+    return (await said.json()) as { commits: number | null; changed_files: number | null };
+  });
+  assert.deepEqual([pulled.commits, pulled.changed_files], [3000, 1]);
+  assert.ok(walked.n <= 3_001, `${walked.n} commits gone over for one pull request`);
 
   // A listing asked again after a write in the same request is what is there after it (a review
   // of mizchi/newvcs#110: the second count was the first).
@@ -1316,6 +1326,12 @@ test("an author's date Git will not write a patch for is refused in words, and o
   assert.notEqual(farPatch.code, 0);
   assert.match(farPatch.err, /past the year 275,760/);
   assert.doesNotMatch(farPatch.err, /no author Git can read/);
+  // The last second there is, in a zone east of Greenwich: past it where it was made (a review of
+  // mizchi/newvcs#110: its date was `undefined, NaN undefined NaN`).
+  const edge = await pull("edge", "8640000000000 +0100");
+  const edgePatch = await gh(dot, "pr", "diff", edge, "-R", "o/dates", "--patch");
+  assert.notEqual(edgePatch.code, 0);
+  assert.match(edgePatch.err, /past the year 275,760 \(`8640000000000 \+0100`\)/);
   const listed = JSON.parse(await ok(dot, "api", `repos/o/dates/pulls/${far}/commits`));
   assert.deepEqual(listed[0].commit.author, { name: "t", email: "t@example.com", date: null });
   const late = await pull("late", "253402300800 +0000");
@@ -1325,6 +1341,55 @@ test("an author's date Git will not write a patch for is refused in words, and o
   const iso = await graphql(dot, `{ repository(owner: "o", name: "dates") { pullRequest(number: ${late}) { commits(first: 1) { nodes { commit { authoredDate committedDate } } } } } }`);
   assert.deepEqual(iso.data.repository.pullRequest.commits.nodes[0].commit, { authoredDate: null, committedDate: "1970-01-01T00:00:01Z" });
   assert.match(await ok(dot, "pr", "diff", late, "-R", "o/dates", "--patch"), /\nDate: Sat, 1 Jan 10000 00:00:00 \+0000\n/);
+});
+
+test("the directories a pull request's rules are found in are read as far as one answer may", { skip }, async () => {
+  // A review of mizchi/newvcs#110: the trees that hold the rules of a diff, where a directory was
+  // set whole, were read however large they were. Three of 6 MB each, with a file below each that
+  // the pull request changes, are 18 MB of trees for one answer.
+  assert.equal((await ask("/o/wide/rule/comm?rule=comm", { method: "POST" })).status, 200);
+  const x = text("x\n");
+  const rules = text("f -diff\n");
+  const A = commit(null, [
+    ["top", x],
+    ["rules", rules],
+  ]);
+  const first = await ask("/o/wide/push/main?after=0", { method: "POST", body: frame(A, x, rules) });
+  assert.equal(first.status, 200, await first.clone().text());
+  const made = await ask(`/o/wide/keys/wide?may=commenter`, { method: "POST" });
+  const k = ((await made.json()) as { key: string }).key;
+  const sub = treeBytes([["f", 0o100644, blobIdOf(x)]]);
+  const subId = blake3(Uint8Array.from([2, ...sub]));
+  const wide = (n: number) => {
+    const entries: [string, number, Uint8Array][] = [
+      [".gitattributes", 0o100644, blobIdOf(rules)],
+      ["sub", 0o40000, subId],
+    ];
+    for (let i = 0; i < 27_000; i++) entries.push([`${String(n)}${"n".repeat(190)}${String(i).padStart(6, "0")}`, 0o100644, blobIdOf(x)]);
+    const bytes = treeBytes(entries);
+    return { bytes, id: blake3(Uint8Array.from([2, ...bytes])) };
+  };
+  const dirs = [wide(1), wide(2), wide(3)];
+  assert.ok(dirs[0]!.bytes.length > 6_000_000);
+  assert.equal((await ask("/o/wide/adopt/trees", { method: "POST", body: frame(sub) })).status, 200);
+  for (const d of dirs) assert.equal((await ask("/o/wide/adopt/trees", { method: "POST", body: frame(d.bytes) })).status, 200);
+  const rest = text("author t <t@example.com> 1 +0000\ncommitter t <t@example.com> 1 +0000\n\nm\n");
+  const set = encode({ parents: [idOf(A)], rest, changes: dirs.map((d, i) => ({ path: text(`w${i}`), entry: { mode: 0o40000, id: d.id } })) } satisfies Commit);
+  assert.equal((await ask("/o/wide/push/main?after=1", { method: "POST", body: frame(set) })).status, 200);
+  const y = text("y\n");
+  const pull = async (ref: string, n: number) => {
+    const head = encode({ parents: [idOf(set)], rest, changes: Array.from({ length: n }, (_, i) => ({ path: text(`w${i}/sub/f`), entry: { mode: 0o100644, id: blobIdOf(y) } })) } satisfies Commit);
+    assert.equal((await ask(`/o/wide/push/${ref}?after=0`, { method: "POST", body: frame(head, y) })).status, 200);
+    return (await ok(k, "pr", "create", "-R", "o/wide", "--head", ref, "--base", "main", "-t", ref, "-b", "")).trim().split("/").pop()!;
+  };
+  // One is read, and its rules apply.
+  const one = await pull("one", 1);
+  assert.match(await ok(k, "pr", "diff", one, "-R", "o/wide"), /Binary files a\/w0\/sub\/f and b\/w0\/sub\/f differ/);
+  // Three are past what one answer may read.
+  const three = await pull("three", 3);
+  const said = await gh(k, "pr", "diff", three, "-R", "o/wide");
+  assert.notEqual(said.code, 0);
+  assert.match(said.err, /the pull request changes files in directories of more than 16 MiB: what it changes is not worked out here/);
 });
 
 test("the rules of a deep path are looked up once a directory, not once a directory for each below it", { skip }, async () => {
@@ -1399,4 +1464,18 @@ test("a connection asked for its nodes with no page size gives a page of 100, as
     Repo.prototype.commLabels = kept;
   }
   assert.equal(reads, 1);
+
+  // Issues, pull requests and a search asked for their nodes with neither give the same page of
+  // 100 (a review of mizchi/newvcs#110: they gave none), and only how many there are where that is
+  // all that is asked.
+  const more = Array.from({ length: 120 }, (_, i) => `i${i}: createIssue(input: {repositoryId: "${nodeId("R", ["o", "paged"])}", title: "${i}", body: ""}) { clientMutationId }`).join(" ");
+  assert.equal((await direct(k, `mutation { ${more} }`)).answer.errors, undefined);
+  const lists = await direct(
+    k,
+    `{ repository(owner: "o", name: "paged") { issues { totalCount pageInfo { hasNextPage } nodes { number } } pullRequests { nodes { number } } counted: issues { totalCount } } search(type: ISSUE, query: "repo:o/paged is:issue") { issueCount edges { node { ... on Issue { number } } } } }`,
+  );
+  assert.equal(lists.answer.errors, undefined, JSON.stringify(lists.answer.errors));
+  const listed = lists.answer.data.repository;
+  assert.deepEqual([listed.issues.totalCount, listed.issues.nodes.length, listed.issues.pageInfo.hasNextPage, listed.pullRequests.nodes.length, listed.counted.totalCount], [121, 100, true, 0, 121]);
+  assert.deepEqual([lists.answer.data.search.issueCount, lists.answer.data.search.edges.length], [121, 100]);
 });

@@ -276,12 +276,15 @@ function mail(rest: Uint8Array, nr: number, total: number): string {
   if (!commit.author) throw new Refused("a commit of the pull request has no author Git can read: its patch is not made here");
   // Git dies where the date is before 1970 in the zone it was made in (`gm_time_t`), and writes
   // what it gives a date past the year 275,760, which is not worked out here.
+  // Both are of the time where it was made: the last second there is, east of Greenwich, is past
+  // it there (a review of mizchi/newvcs#110: its date was `undefined, NaN …`).
   const { time, tz, far } = commit.author;
   const minutes = Math.abs(tz);
-  if (!far && time + (Math.trunc(minutes / 100) * 60 + (minutes % 100)) * (tz < 0 ? -60 : 60) < 0) {
+  const there = time + (Math.trunc(minutes / 100) * 60 + (minutes % 100)) * (tz < 0 ? -60 : 60);
+  if (!far && there < 0) {
     throw new Refused(`a commit of the pull request has an author date before 1970 where it was made (\`${commit.author.said}\`): Git's format-patch will not write it, and its patch is not made here`);
   }
-  if (far) throw new Refused(`a commit of the pull request has an author date past the year 275,760 (\`${commit.author.said.slice(0, 64)}\`), which is not worked out here: its patch is not made here`);
+  if (far || there > LATEST) throw new Refused(`a commit of the pull request has an author date past the year 275,760 (\`${commit.author.said.slice(0, 64)}\`), which is not worked out here: its patch is not made here`);
   const message = latin(commit.message);
   const name = latin(commit.author.name);
   const address = latin(commit.author.mail);
