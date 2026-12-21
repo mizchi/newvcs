@@ -317,7 +317,8 @@ from -2,147,483,648), and `first` with `last` on one connection. A page says whe
 it: `startCursor`, and with `last` what comes before it, not after.
 REST's `page` and `per_page` are whole numbers (422 otherwise), and a page
 past the end is empty. Within one request, a pull request's diff and its
-commits are worked out once, however often they are asked for, and the
+commits, and the labels a repository has used, are worked out once,
+however often they are asked for, and the
 pull requests it asks of go over 10,000 commits between them at most,
 their patches and the counting of their commits included: each is given what is left of them before it
 starts, and past that each is an error at its field, in words. A listing

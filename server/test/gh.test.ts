@@ -1382,4 +1382,21 @@ test("a connection asked for its nodes with no page size gives a page of 100, as
   assert.equal(got.pageInfo.hasNextPage, true);
   const rest = await direct(k, `{ repository(owner: "o", name: "paged") { issue(number: 1) { comments(after: "${got.pageInfo.endCursor}") { nodes { body } } } } }`);
   assert.equal(rest.answer.data.repository.issue.comments.nodes.length, 50);
+
+  // The repository's labels are read once for a request, however many times they are asked for
+  // (the same review: a hundred aliases of them read the whole list a hundred times).
+  const kept = Repo.prototype.commLabels;
+  let reads = 0;
+  Repo.prototype.commLabels = function (this: InstanceType<typeof Repo>, ...args: Parameters<typeof kept>) {
+    reads++;
+    return kept.apply(this, args);
+  };
+  try {
+    const aliased = Array.from({ length: 50 }, (_, i) => `l${i}: labels { totalCount nodes { name } }`).join(" ");
+    const labels = await direct(k, `{ repository(owner: "o", name: "paged") { ${aliased} } }`);
+    assert.equal(labels.answer.errors, undefined, JSON.stringify(labels.answer.errors));
+  } finally {
+    Repo.prototype.commLabels = kept;
+  }
+  assert.equal(reads, 1);
 });

@@ -9185,7 +9185,7 @@ fixed with a test that failed first:
 - **The tests that compare with Git took the developer's Git configuration:** `diff.renames=false`
   failed them. The defaults they compare with are set in the twin repositories.
 
-Its second pass, on those fixes, found seven more, each fixed with a test that failed first:
+Its second pass, on those fixes, found eight more, each fixed with a test that failed first:
 
 - **Counting a pull request's commits, where their list was not worked out, was outside the
   request's 10,000:** two aliases of `commits(last: 1)` over ten pull requests went over 34,001.
@@ -9202,3 +9202,6 @@ Its second pass, on those fixes, found seven more, each fixed with a test that f
   read by its own directories' alone, and those are counted with the 32 MiB as often as read.
 - **A mutation stopped at 100,000 values gave no answer at all,** writes that had landed with
   it included. What it did is answered, and what it did not do is an error that says so.
+- **A repository's labels were read whole for each time they were asked for:** a hundred
+  aliases of `labels` read the list a hundred times before each was cut to a page. They are
+  read once for the request.

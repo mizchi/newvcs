@@ -400,10 +400,14 @@ class Ask {
     throw new GraphQLError(`this key has a label of its own in each repository it opens (${[...labels].map(([r, l]) => `\`${l}\` in ${r}`).join(", ")}), and so is no one person here: ask of one`, "UNPROCESSABLE");
   }
 
-  async labels(r: RepoAt): Promise<string[]> {
-    const names = await r.stub.commLabels(GH_REF);
-    if (names === null) throw notKept(r);
-    return names;
+  /// The labels a repository's issues have used, read once for the request however often they are
+  /// asked for (a review of mizchi/newvcs#110: a hundred aliases read them a hundred times).
+  labels(r: RepoAt): Promise<string[]> {
+    return this.listOnce(["labels", r.full], async () => {
+      const names = await r.stub.commLabels(GH_REF);
+      if (names === null) throw notKept(r);
+      return names;
+    });
   }
 }
 
