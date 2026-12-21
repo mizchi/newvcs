@@ -66,6 +66,7 @@ assume until it is seen:
   none;
 - how long the `pushed` event takes to arrive, and whether it can be
   lost or come twice.
+- how soon a token that was revoked is refused.
 
 ## A ref has one writer: the nv server
 
@@ -77,6 +78,18 @@ is a rule of who is given a write token, not something Artifacts holds:
   `read` token of its Artifacts repository. The key is checked first,
   and the token's lifetime is the shorter of an hour and what the key
   has left. That is what a Git reader clones with.
+- A token outlives nothing it was minted for. Artifacts checks its own
+  token, not the nv key, so the repository's object keeps the id of
+  each token it minted (never the secret) under the label it was minted
+  for, until the token expires. Taking a key back, or granting its
+  label another key, revokes each of them through the binding
+  (`revokeToken`) before it is answered, so that the next request with
+  one is refused as the next request with the key is ("a key taken back
+  is refused by the next request, not some seconds later"). A revoke
+  Artifacts does not confirm leaves the token's id kept, is tried again
+  on an alarm, and is said in the answer. How soon Artifacts refuses a
+  token after it is revoked is not in its documentation, and is one of
+  the deployment checks below.
 - Only the server's own key can ask for a `write` token, until
   following outside pushes is built ([Following Git's
   writes](#following-gits-writes)). Then a key that may write may have
@@ -169,8 +182,8 @@ What it costs, and what it does not:
   moved it too, and only the one push recorded in `sending` is taken as
   nv's own. The run stops, writes nothing to Artifacts, and records the
   ref as *diverged*, naming Git's id it found. nv's writers go on
-  pushing to the nv server, and the ref goes on landing there; Git's copy of it stays where the
-  other writer left it. A diverged ref is shown by `nv team events`
+  pushing to the nv server, and the ref goes on landing there; Git's
+  copy of it stays where the other writer left it. A diverged ref is shown by `nv team events`
   and in the answer of each push to it, and the mirror of it starts
   again when the server's key says so (after a Git writer's commits
   were brought into nv by hand), or, once it is built, by following.
@@ -288,7 +301,9 @@ repository, with a script that:
 4. pushes a history without deltas and clones it, recording the size of
    the clone's pack against `git clone --no-local` of the same history;
 5. pushes once and times the `pushed` event's arrival in a queue;
-6. times a mirror run of one commit of one file, of 1,000 paths, and of
+6. mints a read token, revokes it, and times how long a fetch with it
+   is still served;
+7. times a mirror run of one commit of one file, of 1,000 paths, and of
    a history of 300 commits, on the deployed Worker.
 
 The answers go in this document, with the date and the account's plan,
@@ -307,7 +322,9 @@ and decide the questions above before the mirror is turned on.
    commit of nv's, which is diverged), and a commit past a push's
    limits, each with a test that fails first. A push to the nv server is
    timed with the mirror on and off, against the 4–6 ms in `AGENTS.md`.
-3. **Tokens for Git's readers**, minted for a key that may read.
+3. **Tokens for Git's readers**, minted for a key that may read, and
+   revoked when it is taken back or replaced: tests first that a fetch
+   with the token is refused after either.
 4. **The deployment check** above, by the deployer, and this document
    brought up to date with what it found.
 5. **Following Git's writes:** first a pack reader for the Worker,
