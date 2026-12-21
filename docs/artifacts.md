@@ -354,5 +354,11 @@ and decide the questions above before the mirror is turned on.
   stops there and says so.
 - `comm` is not mirrored by default; issues and pull requests are read
   through `gh` from the nv server.
+- If the deployment check finds that Artifacts goes on serving a token
+  for some time after it is revoked, a key taken back can still fetch
+  through a token minted for it for that long, and an hour at most, the
+  longest a read token lives. That is accepted, and written here with
+  the time measured, rather than putting every Git read through the
+  Worker.
 - Which of the behaviours above Artifacts has is not known until the
   deployment check.
