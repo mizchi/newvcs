@@ -775,6 +775,7 @@ test("a pull request's moves are paired as Git pairs them, and its attributes re
     "plain.txt": file("plain\n"),
     "link.dat": file("a.txt", 0o120000),
     "kind.dat": file("kind\n"),
+    "same.dat": file("plain.txt"),
   });
   execFileSync("git", ["-C", gitDir, "branch", "topic"]);
   execFileSync("git", ["-C", gitDir, "branch", "attrs"]);
@@ -854,6 +855,39 @@ test("a pull request's moves are paired as Git pairs them, and its attributes re
   const refused = await gh(mover, "pr", "diff", a, "-R", "o/mv", "--patch");
   assert.notEqual(refused.code, 0);
   assert.match(refused.err, /`bin\/t.txt` is binary: Git gives it as a binary patch, which is not made here/);
+
+  // A file become a link of the same bytes is still the file removed, as binary, and the link
+  // added: Git writes a binary patch of it (a review of mizchi/newvcs#110: it was taken for a
+  // file whose contents are as they were).
+  execFileSync("git", ["-C", gitDir, "checkout", "-q", "main"]);
+  execFileSync("git", ["-C", gitDir, "checkout", "-q", "-b", "same"]);
+  const S1 = await both("o/mv", "same", 0, B0, gitDir, { ".gitattributes": file("*.dat -diff\n"), "same.dat": file("plain.txt", 0o120000) });
+  const s = (await ok(mover, "pr", "create", "-R", "o/mv", "--head", "same", "--base", "main", "-t", "same", "-b", "")).trim().split("/").pop()!;
+  assert.match(git("format-patch", "--stdout", "--no-signature", "main..same"), /GIT binary patch/);
+  const sameDiff = git("diff", "--no-color", "--no-ext-diff", "main...same");
+  assert.equal(await ok(mover, "pr", "diff", s, "-R", "o/mv", "--color", "never"), sameDiff);
+  const same = await gh(mover, "pr", "diff", s, "-R", "o/mv", "--patch");
+  assert.notEqual(same.code, 0);
+  assert.match(same.err, /`same.dat` is binary: Git gives it as a binary patch, which is not made here/);
+
+  // The rules a diff is read by are those of the commit its changes were read at, though the
+  // head moved on in between (a review of mizchi/newvcs#110: they were read at the newest).
+  const kept = Repo.prototype.pullChanges;
+  let raced = false;
+  Repo.prototype.pullChanges = async function (this: InstanceType<typeof Repo>, ...args: Parameters<typeof kept>) {
+    const said = kept.apply(this, args);
+    if (!raced) {
+      raced = true;
+      await both("o/mv", "same", 1, S1, gitDir, { ".gitattributes": file("") });
+    }
+    return said;
+  } as unknown as typeof kept;
+  try {
+    assert.equal(await ok(mover, "pr", "diff", s, "-R", "o/mv", "--color", "never"), sameDiff);
+  } finally {
+    Repo.prototype.pullChanges = kept;
+  }
+  assert.ok(raced);
 });
 
 test("a diff not worked out is refused in words, and how much it changes is not said", { skip }, async () => {
@@ -973,6 +1007,28 @@ test("what a pull request's diff and patches cost is bounded by what they would 
   const patch = await gh(k, "pr", "diff", f, "-R", "o/cost", "--patch");
   assert.notEqual(patch.code, 0);
   assert.match(patch.err, /the pull request's commits change more than 32 MiB of files: their patches are not worked out here/);
+
+  // The rules a file is read by are its own directories' `.gitattributes`, read again for each
+  // file, and counted as often (a review of mizchi/newvcs#110: every directory's were read for
+  // every file, and not counted). Fifty of 100 kB, each over two files of its own, are 10 MB;
+  // one of a megabyte at the top, over forty files, is more than 32 MiB.
+  const rules = (head: string) => text(`${head}*.dat -diff\n${"# padding\n".repeat(10_000)}`);
+  const spread: [string, Uint8Array][] = [];
+  for (let i = 0; i < 50; i++) spread.push([`d${i}/.gitattributes`, rules(`# ${i}\n`)], [`d${i}/f.dat`, text(`f ${i}\n`)]);
+  const spreadCommit = commit(idOf(A), spread);
+  assert.equal((await ask("/o/cost/push/spread?after=0", { method: "POST", body: frame(spreadCommit, ...spread.map(([, b]) => b)) })).status, 200);
+  const sp = await open("spread");
+  const spreadFiles = JSON.parse(await ok(k, "pr", "view", sp, "-R", "o/cost", "--json", "files")).files as { path: string; additions: number }[];
+  assert.equal(spreadFiles.length, 100);
+  assert.deepEqual(spreadFiles.find((f) => f.path === "d0/f.dat"), { path: "d0/f.dat", additions: 0, deletions: 0, changeType: "ADDED" });
+  assert.equal(spreadFiles.find((f) => f.path === "d0/.gitattributes")!.additions, 10_002);
+  const top = text(`*.dat -diff\n${"# padding\n".repeat(100_000)}`);
+  const heavy: [string, Uint8Array][] = [[".gitattributes", top], ...Array.from({ length: 40 }, (_, i) => [`h${i}.dat`, text(`h ${i}\n`)] as [string, Uint8Array])];
+  assert.equal((await ask("/o/cost/push/heavy?after=0", { method: "POST", body: frame(commit(idOf(A), heavy), ...heavy.map(([, b]) => b)) })).status, 200);
+  const h = await open("heavy");
+  const heavyDiff = await gh(k, "pr", "diff", h, "-R", "o/cost");
+  assert.notEqual(heavyDiff.code, 0);
+  assert.match(heavyDiff.err, /the pull request changes more than 32 MiB of files and of the rules they are read by: what it changes is not worked out here/);
 });
 
 /// GraphQL straight to the Worker, as `gh` sends it, timed.
@@ -1026,27 +1082,33 @@ test("what one GraphQL request asks of issues and pull requests is worked out on
     const { answer } = await direct(k, `mutation { createPullRequest(input: {repositoryId: "${id}", baseRefName: "${base}", headRefName: "long", title: "t", body: ""}) { pullRequest { number } } }`);
     assert.equal(answer.errors, undefined, JSON.stringify(answer.errors));
   }
-  // How many commits the repository goes over for the request, counted where it goes over them.
+  // How many commits the repository goes over for a request, counted where it goes over them.
   const walked = { n: 0 };
-  const keptChanges = Repo.prototype.pullChanges;
-  const keptCommits = Repo.prototype.pullCommits;
-  Repo.prototype.pullChanges = function (this: InstanceType<typeof Repo>, ...args: Parameters<typeof keptChanges>) {
-    const said = keptChanges.apply(this, args);
-    walked.n += said.walked;
-    return said;
+  const counting = async (query: string) => {
+    const kept = { changes: Repo.prototype.pullChanges, commits: Repo.prototype.pullCommits, ahead: Repo.prototype.ahead };
+    Repo.prototype.pullChanges = function (this: InstanceType<typeof Repo>, ...args: Parameters<typeof kept.changes>) {
+      const said = kept.changes.apply(this, args);
+      walked.n += said.walked;
+      return said;
+    };
+    Repo.prototype.pullCommits = function (this: InstanceType<typeof Repo>, ...args: Parameters<typeof kept.commits>) {
+      const said = kept.commits.apply(this, args);
+      walked.n += said.walked;
+      return said;
+    };
+    Repo.prototype.ahead = function (this: InstanceType<typeof Repo>, ...args: Parameters<typeof kept.ahead>) {
+      const said = kept.ahead.apply(this, args);
+      walked.n += said ?? args[2] + 1;
+      return said;
+    };
+    walked.n = 0;
+    try {
+      return await direct(k, query);
+    } finally {
+      Object.assign(Repo.prototype, { pullChanges: kept.changes, pullCommits: kept.commits, ahead: kept.ahead });
+    }
   };
-  Repo.prototype.pullCommits = function (this: InstanceType<typeof Repo>, ...args: Parameters<typeof keptCommits>) {
-    const said = keptCommits.apply(this, args);
-    walked.n += said.walked;
-    return said;
-  };
-  let all: Awaited<ReturnType<typeof direct>>;
-  try {
-    all = await direct(k, `{ repository(owner: "o", name: "many") { pullRequests(first: 10) { nodes { number baseRefName changedFiles commits(first: 1) { totalCount } } } } }`);
-  } finally {
-    Repo.prototype.pullChanges = keptChanges;
-    Repo.prototype.pullCommits = keptCommits;
-  }
+  const all = await counting(`{ repository(owner: "o", name: "many") { pullRequests(first: 10) { nodes { number baseRefName changedFiles commits(first: 1) { totalCount } } } } }`);
   const nodes = all.answer.data.repository.pullRequests.nodes as { baseRefName: string; changedFiles: number | null; commits: { totalCount: number } | null }[];
   // A comparison is its diff and its commits, 3,000 commits gone over for each: the first takes
   // 6,000 of the request's 10,000, the second's diff 3,000 more, and its commits are stopped at
@@ -1064,6 +1126,17 @@ test("what one GraphQL request asks of issues and pull requests is worked out on
   );
   assert.match(all.answer.errors![0]!.message, /this request has gone over 10,000 commits of pull requests, as many as one may: ask for fewer at once/);
   assert.ok(walked.n <= 10_001, `${walked.n} commits gone over in one request`);
+  // How many commits a pull request has, and its last, where they are not listed: counted within
+  // the same 10,000, once however often it is asked (a review of mizchi/newvcs#110: each alias
+  // counted another 3,000).
+  const lasts = await counting(`{ repository(owner: "o", name: "many") { pullRequests(first: 10) { nodes { changedFiles a: commits(last: 1) { totalCount } b: commits(last: 1) { totalCount } } } } }`);
+  assert.ok(walked.n <= 10_001, `${walked.n} commits gone over in one request`);
+  const counted = (lasts.answer.data.repository.pullRequests.nodes as { a: { totalCount: number } | null; b: { totalCount: number } | null }[]).map((n) => [n.a?.totalCount ?? null, n.b?.totalCount ?? null]);
+  // The first is listed whole; the second's diff and listing leave nothing to count it with.
+  assert.deepEqual(counted.slice(0, 2), [
+    [3000, 3000],
+    [null, null],
+  ]);
 
   // A listing asked again after a write in the same request is what is there after it (a review
   // of mizchi/newvcs#110: the second count was the first).
@@ -1289,4 +1362,24 @@ test("the rules of a deep path are looked up once a directory, not once a direct
   } finally {
     Repo.prototype.pullAttributes = tracked;
   }
+});
+
+test("a connection asked for its nodes with no page size gives a page of 100, as its nodes are counted", { skip }, async () => {
+  // A review of mizchi/newvcs#110: such a connection was counted as 100 nodes before the query
+  // ran, and gave every one it had when it ran.
+  assert.equal((await ask("/o/paged/rule/comm?rule=comm", { method: "POST" })).status, 200);
+  const made = await ask(`/o/paged/keys/paged?may=commenter`, { method: "POST" });
+  const k = ((await made.json()) as { key: string }).key;
+  const opened = await direct(k, `mutation { createIssue(input: {repositoryId: "${nodeId("R", ["o", "paged"])}", title: "t", body: ""}) { issue { id } } }`);
+  const id = opened.answer.data.createIssue.issue.id as string;
+  const comments = Array.from({ length: 150 }, (_, i) => `c${i}: addComment(input: {subjectId: "${id}", body: "${i}"}) { clientMutationId }`).join(" ");
+  assert.equal((await direct(k, `mutation { ${comments} }`)).answer.errors, undefined);
+  const page = await direct(k, `{ repository(owner: "o", name: "paged") { issue(number: 1) { comments { totalCount pageInfo { hasNextPage endCursor } nodes { body } } } } }`);
+  assert.equal(page.answer.errors, undefined, JSON.stringify(page.answer.errors));
+  const got = page.answer.data.repository.issue.comments;
+  assert.equal(got.totalCount, 150);
+  assert.equal(got.nodes.length, 100);
+  assert.equal(got.pageInfo.hasNextPage, true);
+  const rest = await direct(k, `{ repository(owner: "o", name: "paged") { issue(number: 1) { comments(after: "${got.pageInfo.endCursor}") { nodes { body } } } } }`);
+  assert.equal(rest.answer.data.repository.issue.comments.nodes.length, 50);
 });

@@ -8,7 +8,7 @@ import { hex, unhex } from "./commit.ts";
 import { blobId, objectId } from "./hash.ts";
 import { eachEntry, KIND_TREE, MODE_DIR, MODE_GITLINK } from "./tree.ts";
 import type { Merger } from "./merger.ts";
-import type { Placed, PullChange, PullSide, Repo } from "./repo.ts";
+import type { Placed, PullAt, PullChange, PullSide, Repo } from "./repo.ts";
 
 /// The most commits of a head that are diffed against its base.
 export const PULL_COMMITS_MAX = 10_000;
@@ -100,7 +100,7 @@ export async function pullDiff(r: Reader, differ: Differ, head: string, base: st
   if ("why" in said) throw refused(said.why, said.walked);
   const budget: Budget = { ...PULL, trees: 0, files: 0 };
   try {
-    const [files] = await filesOf(r, differ, head, [await pairsOf(r, said.changes as PullChange[], budget)], budget);
+    const [files] = await filesOf(r, differ, said.at, [await pairsOf(r, said.changes as PullChange[], budget)], budget);
     return { files: files!, additions: files!.reduce((n, f) => n + f.additions, 0), deletions: files!.reduce((n, f) => n + f.deletions, 0), walked: said.walked };
   } catch (error) {
     if (error instanceof Refused) error.walked = said.walked;
@@ -124,7 +124,7 @@ export async function pullCommitDiffs(
   try {
     const pairs: Pair[][] = [];
     for (const c of said.commits) pairs.push(await pairsOf(r, c.changes as PullChange[], budget));
-    const files = await filesOf(r, differ, head, pairs, budget);
+    const files = await filesOf(r, differ, said.at, pairs, budget);
     return { commits: said.commits.map((c, i) => ({ id: c.id, rest: c.rest, files: files[i]! })), walked: said.walked };
   } catch (error) {
     if (error instanceof Refused) error.walked = said.walked;
@@ -214,8 +214,8 @@ async function pairsOf(r: Reader, changes: PullChange[], budget: Budget): Promis
 
 /// Each list of files diffed, their contents read once for all of them, at most
 /// `PULL_BYTES_MAX` of them in all; files moved paired as Git pairs them, and each read by the
-/// rules of attributes at the tip of `head`, as Git reads a diff by those of what is checked out.
-async function filesOf(r: Reader, differ: Differ, head: string, lists: Pair[][], budget: Budget): Promise<FileDiff[][]> {
+/// rules of attributes where the head was read (`at`), as Git reads a diff by those of what is checked out.
+async function filesOf(r: Reader, differ: Differ, at: PullAt, lists: Pair[][], budget: Budget): Promise<FileDiff[][]> {
   const ids = lists.flat().flatMap((f) => [f.old, f.new].filter((e): e is Entry => e !== null && e.mode !== MODE_GITLINK).map((e) => e.id));
   // Each content once, however many files have it.
   const read = await contents(r, ids, blobId, PULL_BYTES_MAX, budget);
@@ -245,7 +245,7 @@ async function filesOf(r: Reader, differ: Differ, head: string, lists: Pair[][],
   let compared = 0;
   for (const f of lists.flat()) for (const e of [f.old, f.new]) if (e && e.mode !== MODE_GITLINK) compared += read.get(e.id)!.length;
   if (compared > PULL_COMPARED_MAX) throw tooMany(budget, `more than ${PULL_COMPARED_MAX / (1 << 20)} MiB of files`);
-  const unset = await attributesOf(r, differ, head, lists.flat().map((f) => f.path), budget);
+  const unset = await attributesOf(r, differ, at, lists.flat().map((f) => f.path), budget, compared);
   const empty = new Uint8Array();
   return lists.map((files) => {
     type Paired = { path: string; from: string | null; score: number; old: Side | null; new: Side | null };
@@ -283,12 +283,18 @@ async function filesOf(r: Reader, differ: Differ, head: string, lists: Pair[][],
   });
 }
 
-/// Whether the rules at the tip of `head` say a path's changes are not shown as lines: each
-/// directory's `.gitattributes` on the way to one of `paths`, a file, read as Git reads them.
-async function attributesOf(r: Reader, differ: Differ, head: string, paths: string[], budget: Budget): Promise<(path: string) => boolean> {
-  const dirs = new Set<string>([""]);
-  for (const path of paths) for (let i = path.indexOf("/"); i > 0; i = path.indexOf("/", i + 1)) dirs.add(path.slice(0, i));
-  const said = await r.stub.pullAttributes(head, [...dirs]);
+/// Whether the rules where the head was read (`at`) say a path's changes are not shown as lines:
+/// each directory's `.gitattributes` on the way to one of `paths`, a file, read as Git reads them.
+/// A path is read by its own directories' files alone, and they are counted, with the `compared`
+/// bytes of the files, as often as they are read.
+async function attributesOf(r: Reader, differ: Differ, at: PullAt, paths: string[], budget: Budget, compared: number): Promise<(path: string) => boolean> {
+  const dirsOf = (path: string) => {
+    const dirs = [""];
+    for (let i = path.indexOf("/"); i > 0; i = path.indexOf("/", i + 1)) dirs.push(path.slice(0, i));
+    return dirs;
+  };
+  const dirs = new Set(paths.flatMap(dirsOf));
+  const said = await r.stub.pullAttributes(at, [...dirs]);
   if ("why" in said) throw new Refused(said.why);
   const found = said.files as { dir: string; side: NonNullable<PullSide> }[];
   if (found.length === 0) return () => false;
@@ -310,10 +316,24 @@ async function attributesOf(r: Reader, differ: Differ, head: string, paths: stri
   const read = await contents(r, files.map((f) => f.side.id), blobId, PULL_BYTES_MAX, budget);
   const rules = new Map(files.map((f) => [f.dir, read.get(f.side.id)!]));
   if (rules.size === 0) return () => false;
+  // Each path's own: the top's and those of the directories above it.
+  const own = new Map<string, Map<string, Uint8Array>>();
+  for (const path of paths) {
+    if (own.has(path)) continue;
+    const mine = new Map<string, Uint8Array>();
+    for (const dir of dirsOf(path)) {
+      const bytes = rules.get(dir);
+      if (!bytes) continue;
+      mine.set(dir, bytes);
+      compared += bytes.length;
+    }
+    own.set(path, mine);
+  }
+  if (compared > PULL_COMPARED_MAX) throw tooMany(budget, `more than ${PULL_COMPARED_MAX / (1 << 20)} MiB of files and of the rules they are read by`);
   const known = new Map<string, boolean>();
   return (path) => {
     let unset = known.get(path);
-    if (unset === undefined) known.set(path, (unset = differ.diffUnset(path, rules)));
+    if (unset === undefined) known.set(path, (unset = differ.diffUnset(path, own.get(path)!)));
     return unset;
   };
 }

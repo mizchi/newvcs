@@ -304,19 +304,22 @@ values answered is refused, and so is a directive or a subscription. So
 is one that could come to more than 500,000 nodes, counted before
 anything runs as GitHub counts them (each connection's `first` or `last`,
 times those above it; 100 where a connection's nodes are asked with
-neither, none where only its `totalCount` is; a field asked twice under
-one name counted once, as it is run), in GitHub's words; a
-query that reaches 100,000 values as it runs is stopped there whole, with
-one error and no data. What the specification refuses is refused: a
-fragment or a variable never used, a fragment on a type that cannot be
-there, a variable whose value or default is not of its type, and `first`
-with `last` on one connection. A page says where it is as GitHub says
+neither, and that is the page it gives; none where only its `totalCount`
+is; a field asked twice under one name counted once, as it is run), in
+GitHub's words; a query that reaches 100,000 values as it runs is stopped
+there whole, with one error and no data. A mutation stopped there keeps
+what it did: the fields before the one stopped are answered, that one is
+an error at its path, and those after it are not done, each an error
+that says so. What the specification refuses is refused: a fragment or a
+variable never used, a fragment on a type that cannot be there, a
+variable whose value or default is not of its type (an `Int` is 32 bits,
+from -2,147,483,648), and `first` with `last` on one connection. A page says where it is as GitHub says
 it: `startCursor`, and with `last` what comes before it, not after.
 REST's `page` and `per_page` are whole numbers (422 otherwise), and a page
 past the end is empty. Within one request, a pull request's diff and its
 commits are worked out once, however often they are asked for, and the
 pull requests it asks of go over 10,000 commits between them at most,
-its patches included: each is given what is left of them before it
+their patches and the counting of their commits included: each is given what is left of them before it
 starts, and past that each is an error at its field, in words. A listing
 asked again after a write in the same request is listed again. A field it has but
 does not answer (who may be assigned, or the commits of a head that has
@@ -432,8 +435,9 @@ REST file `renamed` with its `previous_filename`, and GraphQL's
 makes (`src/renames.rs`, compiled into `server/merger`): Git's order, the
 same bytes first, then the same name, then the most alike, at most a
 thousand files on each side scored. And a file is read by the rules of
-`.gitattributes` at the tip of the head, each directory's on the way to
-it, as Git reads a diff by the rules of what is checked out: one marked
+`.gitattributes` at the commit of the head its changes were read at
+(though the head moved on in between), each directory's on the way to
+it and no other, as Git reads a diff by the rules of what is checked out: one marked
 `-diff`, or `binary`, is shown as binary files that differ and counted as
 no lines. As in Git, the rules are of a regular file's contents: a link
 there is shown as its target and a submodule as its commit, and a file
@@ -458,7 +462,7 @@ commits `base` has not, where those change more than 20,000 paths
 directories (each directory counted where it is, so a tree that holds one
 directory twice over is not walked twice), where the contents to compare
 are more than 16 MiB, or more than 32 MiB counted once for each file that
-has them, and
+has them and once for each file a `.gitattributes` is read for, and
 where what a path was is not in the server's index of a ref. Not done yet: a
 merged pull request is compared as it is now, its head against a base
 that has its commits, which is no change at all, where GitHub keeps the
@@ -498,8 +502,8 @@ at two digits) and compares both answers with `git format-patch`'s,
 and the commits with `git log`'s.
 
 Refused in words, where Git would write something nv does not make: a
-file that is binary on either side and changed (Git writes a `GIT binary
-patch`, whose compressed bytes are its own; `gh pr diff` without
+file that is binary on either side and changed, or become a link or a
+file of the same bytes (Git writes a `GIT binary patch`, whose compressed bytes are its own; `gh pr diff` without
 `--patch` shows it), a commit that holds a NUL, or one that says it is
 in an encoding other than UTF-8. Refused too where Git's `format-patch`
 dies or would write what is not worked out here: an author's date before

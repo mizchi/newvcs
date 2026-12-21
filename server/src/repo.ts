@@ -219,6 +219,8 @@ export type Stated = { mode: number; id: string };
 /// whole has `within`, the tree whose entry says its mode.
 export type PullSide = { mode: number; id: string; within: string | null } | null;
 export type PullChange = { path: string; old: PullSide; new: PullSide };
+/// Where the head of a pull request was when what it changes was read: its ref and how far.
+export type PullAt = { ref: string; hi: number };
 /// What a pusher says of the paths it changes that `.gitattributes` merges by union: each one's
 /// entry at the push's base, and the `.gitattributes` files above it there (`null`: none).
 export type Attested = { union: { path: string; base: Stated | null }[]; attributes: { path: string; entry: Stated | null }[] };
@@ -2473,7 +2475,7 @@ export class Repo extends DurableObject<Env> {
   /// words, where the two share no commit, where `head` has more than `maxCommits` commits or
   /// its commits change more than `maxPaths` paths, and where what a path was is not known.
   /// Each answer says how many commits it went over (`walked`), for the asker to count.
-  pullChanges(head: string, base: string, maxCommits: number, maxPaths: number): ({ changes: PullChange[] } | { why: string }) & { walked: number } {
+  pullChanges(head: string, base: string, maxCommits: number, maxPaths: number): ({ changes: PullChange[]; at: PullAt } | { why: string }) & { walked: number } {
     this.schema();
     const found = this.aheadOf(head, base, maxCommits);
     if ("why" in found) return found;
@@ -2486,24 +2488,24 @@ export class Repo extends DurableObject<Env> {
       if (!bytes) return { why: "a commit of the pull request's head is not in the repository", walked };
       if (!this.pathsOf(bytes, paths, maxPaths)) return { why: `the commits of \`${head}\` change more than ${maxPaths.toLocaleString("en-US")} paths: what they change is not worked out here`, walked };
     }
-    return { ...this.sides(paths, left, tip), walked };
+    const said = this.sides(paths, left, tip);
+    return "why" in said ? { ...said, walked } : { ...said, at: tip, walked };
   }
 
-  /// What `.gitattributes` is in each of `dirs` (`""` for the top) at the tip of `head`, as
-  /// `pullChanges` says a side, where there is one: the rules a diff of a pull request is read
+  /// What `.gitattributes` is in each of `dirs` (`""` for the top) where the head of a pull
+  /// request was when its changes were read (`at`, as `pullChanges` and `pullCommits` say it),
+  /// as `pullChanges` says a side, where there is one: the rules a diff of a pull request is read
   /// by, as Git reads those of the files checked out. Refused, in words, where it is not known.
-  pullAttributes(head: string, dirs: string[]): { files: { dir: string; side: PullSide }[] } | { why: string } {
+  pullAttributes(at: PullAt, dirs: string[]): { files: { dir: string; side: PullSide }[] } | { why: string } {
     this.schema();
-    const [tip] = this.ctx.storage.sql.exec<{ seq: number }>("SELECT seq FROM refs WHERE name = ?", head).toArray();
-    if (!tip) return { why: `there is no ref \`${head}\`` };
     const files: { dir: string; side: PullSide }[] = [];
     this.held = new Map();
     this.heldLast = new Map();
     try {
       for (const dir of new Set(dirs)) {
         const path = dir === "" ? ".gitattributes" : `${dir}/.gitattributes`;
-        const e = this.entryOf(head, path, tip.seq);
-        if (e === undefined) return { why: `what \`${path}\` is is not known to this server: the history of \`${head}\` before it was first pushed here is not in its index` };
+        const e = this.entryOf(at.ref, path, at.hi);
+        if (e === undefined) return { why: `what \`${path}\` is is not known to this server: the history of \`${at.ref}\` before it was first pushed here is not in its index` };
         if (e && e.mode !== MODE_DIR) files.push({ dir, side: { mode: e.mode, id: hex(e.id), within: e.within ? hex(e.within) : null } });
       }
     } finally {
@@ -2523,7 +2525,7 @@ export class Repo extends DurableObject<Env> {
     base: string,
     maxCommits: number,
     maxPaths: number | null,
-  ): ({ commits: { id: string; parent: string | null; rest: Uint8Array; changes: PullChange[] | null }[] } | { why: string }) & { walked: number } {
+  ): ({ commits: { id: string; parent: string | null; rest: Uint8Array; changes: PullChange[] | null }[]; at: PullAt } | { why: string }) & { walked: number } {
     this.schema();
     const found = this.aheadOf(head, base, maxCommits);
     if ("why" in found) return found;
@@ -2555,7 +2557,7 @@ export class Repo extends DurableObject<Env> {
       }
       commits.push({ id: hex(new Uint8Array(c.id)), parent: parent ? hex(parent) : null, rest: restOf(bytes).slice(), changes });
     }
-    return { commits, walked };
+    return { commits, at: found.tip, walked };
   }
 
   /// The commits of `head`'s line that `base`'s does not have, newest first, where they are, and

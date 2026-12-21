@@ -220,6 +220,23 @@ test("a query that resolves as many fields as it may is stopped there, whole", a
   assert.deepEqual(answer.errors, [{ message: "A query resolves at most 100,000 fields", type: "MAX_NODE_LIMIT_EXCEEDED" }]);
 });
 
+test("a mutation stopped at as many fields as it may keeps the answers of what it did", async () => {
+  // A review of mizchi/newvcs#110: the whole answer was dropped, writes that had landed with it.
+  const log: string[] = [];
+  const base = nested({ n: 0 });
+  const s: Schema = { ...base, mutation: "Mutation", types: { ...base.types, Mutation: { fields: { write: { type: "Repository", args: ["n"], resolve: (_p, a) => (log.push(String(a.n)), { name: "r" }) } } } } };
+  // The issues of an issue's repository are counted where they are asked for, as a query's are.
+  s.types.Repository!.fields.issues!.resolve = (_p, a) => ({ nodes: Array.from({ length: (a.first ?? 100) as number }, (_, i) => ({ number: i + 1, title: "t", repository: { name: "r" } })), totalCount: 100 });
+  const fields = Array.from({ length: 12 }, (_, i) => `t${i}: title`).join(" ");
+  const answer = await execute(s, `mutation { a: write(n: 1) { name } b: write(n: 2) { issues(first: 100) { nodes { repository { issues(first: 100) { nodes { ${fields} } } } } } } c: write(n: 3) { name } }`, {}, null, {});
+  assert.deepEqual(log, ["1", "2"]);
+  assert.deepEqual(answer.data, { a: { name: "r" }, b: null, c: null });
+  assert.deepEqual(answer.errors, [
+    { message: "A query resolves at most 100,000 fields", type: "MAX_NODE_LIMIT_EXCEEDED", path: ["b"] },
+    { message: "not done: the request was stopped before it", path: ["c"] },
+  ]);
+});
+
 test("what the GraphQL specification refuses is refused: unused fragments and variables, impossible fragments, defaults of the wrong type", async () => {
   // Hundred and first round: each of these was answered.
   const said = async (query: string, variables: unknown = {}) => (await execute(schema(), query, variables, null, {})).errors?.map((e) => e.message) ?? [];
@@ -229,6 +246,9 @@ test("what the GraphQL specification refuses is refused: unused fragments and va
   assert.deepEqual(await said(`{ repository(owner: "o", name: "r") { ...u } } fragment u on User { login }`), ["Fragment u on User can't be spread inside Repository"]);
   assert.deepEqual(await said(`query Q($n: Int = "s") { repository(owner: "o", name: "r") { issues(first: $n) { args } } }`), ['Default value for $n doesn\'t match type Int']);
   assert.deepEqual(await said(`query Q($n: Int) { repository(owner: "o", name: "r") { issues(first: $n) { args } } }`, { n: "s" }), ["Variable $n of type Int was provided invalid value"]);
+  // An Int is a signed 32-bit number, the least of them included (a review of mizchi/newvcs#110).
+  const int = async (n: number) => (await said(`query Q($n: Int) { repository(owner: "o", name: "r") { issues(first: $n) { args } } }`, { n })).includes("Variable $n of type Int was provided invalid value");
+  assert.deepEqual(await Promise.all([-(2 ** 31) - 1, -(2 ** 31), 2 ** 31 - 1, 2 ** 31].map(int)), [true, false, false, true]);
   // What is possible still is: a fragment on an interface inside one of its types, and the other way.
   assert.deepEqual(await said(`{ node(id: "u") { ... on User { login } } repository(owner: "o", name: "r") { issues(first: 1) { nodes { ... on Node { __typename } } } } }`), []);
   assert.deepEqual(await said(`query Q($n: Int = 3, $s: [String!] = "a", $f: Float = 1) { repository(owner: "o", name: $s) { issues(first: $n, states: $f) { args } } }`), []);

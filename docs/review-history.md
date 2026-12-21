@@ -9184,3 +9184,21 @@ fixed with a test that failed first:
   it again:** 161,202 lookups for a file 400 levels down, now 1,602 (four for each directory).
 - **The tests that compare with Git took the developer's Git configuration:** `diff.renames=false`
   failed them. The defaults they compare with are set in the twin repositories.
+
+Its second pass, on those fixes, found seven more, each fixed with a test that failed first:
+
+- **Counting a pull request's commits, where their list was not worked out, was outside the
+  request's 10,000:** two aliases of `commits(last: 1)` over ten pull requests went over 34,001.
+  The count is given what is left, as a diff is.
+- **A connection asked for its nodes with neither `first` nor `last` gave all of them,** though
+  it was counted as 100. It gives a page of 100.
+- **A file become a link of the same bytes was taken for a file unchanged** where its patch was
+  made, and given as text where Git writes a binary patch. It is refused, as a binary file is.
+- **-2,147,483,648 was refused as an `Int`,** the least of 32 bits.
+- **The rules of attributes were read at the head's newest commit,** not the one its changes
+  were read at: a push between the two showed a diff by rules it never had.
+- **Every directory's `.gitattributes` was handed over for every file, and not counted:** a
+  megabyte of them at the top over thousands of files was read thousands of times. A file is
+  read by its own directories' alone, and those are counted with the 32 MiB as often as read.
+- **A mutation stopped at 100,000 values gave no answer at all,** writes that had landed with
+  it included. What it did is answered, and what it did not do is an error that says so.

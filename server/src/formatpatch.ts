@@ -420,7 +420,11 @@ export function patches(differ: Differ, commits: { sha: string; rest: Uint8Array
   const total = commits.length > 1 ? commits.length : 0;
   commits.forEach((c, i) => {
     for (const f of c.files) {
-      if (f.binary && !(f.old && f.new && f.old.sha === f.new.sha)) {
+      // Contents as they were, as a file still (a move, a change of mode), are no patch; a file
+      // become a link of the same bytes is the file removed and the link added (a review of
+      // mizchi/newvcs#110).
+      const kept = f.old && f.new && f.old.sha === f.new.sha && (f.old.mode & 0o170000) === (f.new.mode & 0o170000);
+      if (f.binary && !kept) {
         throw new Refused(`\`${f.path}\` is binary: Git gives it as a binary patch, which is not made here (its diff is: \`gh pr diff\` without \`--patch\`)`);
       }
     }

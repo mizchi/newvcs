@@ -23,7 +23,6 @@ const REST_MAX = 512 << 10;
 /// The most repositories looked in for a key's label, to say who it is (`viewer`, `/user`).
 const VIEWER_REPOS = 16;
 /// The most commits of a pull request's head that are counted: past it, how many is not said.
-const AHEAD_MAX = 10_000;
 /// The most files or commits of a pull request listed over REST in a page, as GitHub lists them.
 const FILES_PAGE_MAX = 100;
 /// What `gh` is told this server is, at `/api/v3/meta`: a version of GitHub Enterprise Server
@@ -140,6 +139,7 @@ class Ask {
   private fulls = new Map<string, Promise<Full>>();
   private diffs = new Map<string, Promise<PullDiff | Refused>>();
   private listed = new Map<string, Promise<PullCommit[] | Refused>>();
+  private counted = new Map<string, Promise<number | null | Refused>>();
   private lists = new Map<string, Promise<unknown>>();
   /// A listing, once for the request for what it asks (hundred and first round: the same listing
   /// asked for in each of a hundred issues, a hundred times over, held the repository 7 s).
@@ -255,6 +255,27 @@ class Ask {
         (c) => c.walked,
       ).then((c) => (c instanceof Refused ? c : c.commits));
       this.listed.set(key, found);
+    }
+    return found;
+  }
+
+  /// How many commits of `head` its base does not have, as Git's `rev-list --count base..head`
+  /// says, once for the request and within what is left of its commits (a review of
+  /// mizchi/newvcs#110: counted outside them, once for each alias); `null` past as many as one
+  /// pull request may have.
+  ahead(r: RepoAt, it: CommItem): Promise<number | null | Refused> {
+    const key = JSON.stringify([r.full, it.head, it.base]);
+    let found = this.counted.get(key);
+    if (!found) {
+      found = this.walk(
+        async (left) => {
+          const n = await r.stub.ahead(it.head!, it.base!, left);
+          if (n === null) throw Object.assign(new Refused(`\`${it.head}\` has more than ${left.toLocaleString("en-US")} commits \`${it.base}\` does not`), { walked: left + 1 });
+          return n;
+        },
+        (n) => n,
+      ).then((n) => (n instanceof Refused && n.message.startsWith(`\`${it.head}\` has more than`) ? null : n));
+      this.counted.set(key, found);
     }
     return found;
   }
@@ -401,8 +422,11 @@ function label(a: Ask, r: RepoAt, name: string) {
 const pageInfo = (hasNextPage: boolean, endCursor: string | null, hasPreviousPage = false, startCursor: string | null = null) => ({ hasNextPage, endCursor, hasPreviousPage, startCursor });
 const empty = () => ({ nodes: [], edges: [], totalCount: 0, pageInfo: pageInfo(false, null) });
 
-/// A list in memory as a connection: `first` or `last`, `after` or `before` a position in it.
-function conn<T>(all: T[], args: Record<string, unknown>) {
+/// A list in memory as a connection: `first` or `last`, `after` or `before` a position in it,
+/// and with neither a page of 100, as a query's nodes are counted before it runs (a review of
+/// mizchi/newvcs#110: every one was given). Only the nodes of the page are made (`make`).
+const PAGE_DEFAULT = 100;
+function conn<T, U = T>(all: T[], args: Record<string, unknown>, make: (t: T) => U = (t) => t as unknown as U) {
   const at = (c: unknown) => (typeof c === "string" && /^[0-9]{1,9}$/.test(c) ? Number(c) : null);
   let from = 0;
   let to = all.length;
@@ -414,7 +438,8 @@ function conn<T>(all: T[], args: Record<string, unknown>) {
   const last = count(args.last);
   if (first !== null) to = Math.min(to, from + first);
   if (last !== null) from = Math.max(from, to - last);
-  const nodes = all.slice(from, Math.max(from, to));
+  if (first === null && last === null) to = Math.min(to, from + PAGE_DEFAULT);
+  const nodes = all.slice(from, Math.max(from, to)).map(make);
   return {
     nodes,
     edges: nodes.map((node, i) => ({ node, cursor: String(from + i) })),
@@ -538,7 +563,7 @@ function repoObject(a: Ask, r: RepoAt): Record<string, unknown> {
     labels: async (args: Record<string, unknown>) => {
       let names = await a.labels(r);
       if (typeof args.query === "string" && args.query !== "") names = names.filter((n) => n.toLowerCase().includes((args.query as string).toLowerCase()));
-      return conn(names.map((n) => label(a, r, n)), args);
+      return conn(names, args, (n) => label(a, r, n));
     },
     label: async (args: Record<string, unknown>) => ((await a.labels(r)).includes(args.name as string) ? label(a, r, args.name as string) : null),
     milestones: empty,
@@ -593,12 +618,12 @@ function itemObject(a: Ask, r: RepoAt, it: CommItem): Record<string, unknown> {
     },
     authorAssociation: it.by === "server" ? "OWNER" : "COLLABORATOR",
     includesCreatedEdit: async () => (await full()).edited !== null,
-    labels: (args: Record<string, unknown>) => conn(it.labels.map((n) => label(a, r, n)), args),
-    assignees: (args: Record<string, unknown>) => conn(it.assignees.map((n) => user(a, n)), args),
-    assignedActors: (args: Record<string, unknown>) => conn(it.assignees.map((n) => user(a, n)), args),
+    labels: (args: Record<string, unknown>) => conn(it.labels, args, (n) => label(a, r, n)),
+    assignees: (args: Record<string, unknown>) => conn(it.assignees, args, (n) => user(a, n)),
+    assignedActors: (args: Record<string, unknown>) => conn(it.assignees, args, (n) => user(a, n)),
     comments: async (args: Record<string, unknown>) => {
       const f = await full();
-      return conn(f.comments.map((c) => commentObject(a, r, f, c)), args);
+      return conn(f.comments, args, (c) => commentObject(a, r, f, c));
     },
     milestone: null,
     projectCards: empty,
@@ -662,10 +687,7 @@ function itemObject(a: Ask, r: RepoAt, it: CommItem): Record<string, unknown> {
     files: async (args: Record<string, unknown>) => {
       const d = await a.diff(r, it);
       if (d instanceof Refused) throw new GraphQLError(d.message);
-      return conn(
-        d.files.map((f) => ({ __typename: "PullRequestChangedFile", path: f.path, additions: f.additions, deletions: f.deletions, changeType: changeType(f) })),
-        args,
-      );
+      return conn(d.files, args, (f) => ({ __typename: "PullRequestChangedFile", path: f.path, additions: f.additions, deletions: f.deletions, changeType: changeType(f) }));
     },
     // The commits of `head` that `base` does not have, oldest first, as Git's `base..head`. Past
     // as many as are listed, only how many there are (none said past that) and the head's last.
@@ -673,11 +695,12 @@ function itemObject(a: Ask, r: RepoAt, it: CommItem): Record<string, unknown> {
       const listed = await a.commits(r, it);
       const node = (c: PullCommit) => ({ __typename: "PullRequestCommit", id: nodeId("PRC", [r.owner, r.name, it.number, c.id]), commit: commitObject(c) });
       if (!(listed instanceof Refused)) {
-        return conn(listed.map(node), args);
+        return conn(listed, args, node);
       }
       const lastOnly = args.last === 1 && args.first == null && args.after == null && args.before == null;
       if (!lastOnly) throw new GraphQLError(listed.message);
-      const totalCount = await r.stub.ahead(head, base, AHEAD_MAX);
+      const totalCount = await a.ahead(r, it);
+      if (totalCount instanceof Refused) throw new GraphQLError(totalCount.message);
       const tip = (await r.stub.head(head))?.tip ?? null;
       const bytes = tip ? await r.stub.commit(unhex(tip)) : null;
       const nodes = tip && bytes ? [node({ id: tip, parent: parentOf(bytes) ? hex(parentOf(bytes)!) : null, rest: restOf(bytes) })] : [];
@@ -685,11 +708,11 @@ function itemObject(a: Ask, r: RepoAt, it: CommItem): Record<string, unknown> {
     },
     reviews: async (args: Record<string, unknown>) => {
       const f = await full();
-      return conn(f.reviews.map((x) => reviewObject(a, r, f, x)), args);
+      return conn(f.reviews, args, (x) => reviewObject(a, r, f, x));
     },
     latestReviews: async (args: Record<string, unknown>) => {
       const f = await full();
-      return conn(latest(f).map((x) => reviewObject(a, r, f, x)), args);
+      return conn(latest(f), args, (x) => reviewObject(a, r, f, x));
     },
     reviewDecision: async () => {
       const states = latest(await full()).map((f) => f.headers.verdict);
@@ -1578,7 +1601,8 @@ async function pullJson(a: Ask, r: RepoAt, it: CommItem, whole = false) {
       if (!whole) return {};
       const d = await a.diff(r, it);
       // How many commits, as Git's `base..head` counts them (hundred and first round: not said).
-      const commits = await r.stub.ahead(it.head!, it.base!, AHEAD_MAX);
+      const counted = await a.ahead(r, it);
+      const commits = counted instanceof Refused ? null : counted;
       return d instanceof Refused ? { additions: null, deletions: null, changed_files: null, commits } : { additions: d.additions, deletions: d.deletions, changed_files: d.files.length, commits };
     })()),
   };

@@ -613,8 +613,24 @@ export async function execute(schema: Schema, source: string, variables: unknown
         errors.push({ message: error.message, ...(error.type ? { type: error.type } : {}), path: [...path, key] });
       }
     };
-    if (serial) for (const [key, nodes] of fields) await one(key, nodes);
-    else await Promise.all([...fields].map(([key, nodes]) => one(key, nodes)));
+    if (serial) {
+      // A mutation's fields each change something: one stopped at the limit is that field's
+      // error, what those before it did stands in the answer, and those after it are not done.
+      for (const [key, nodes] of fields) {
+        if (stopped) {
+          out[key] = null;
+          errors.push({ message: "not done: the request was stopped before it", path: [...path, key] });
+          continue;
+        }
+        try {
+          await one(key, nodes);
+        } catch (error) {
+          if (!(error instanceof Stop)) throw error;
+          out[key] = null;
+          errors.push({ message: error.message, type: error.type, path: [...path, key] });
+        }
+      }
+    } else await Promise.all([...fields].map(([key, nodes]) => one(key, nodes)));
     return out;
   };
   const complete = async (type: string, value: unknown, sels: Selection[], path: (string | number)[]): Promise<unknown> => {
@@ -631,7 +647,7 @@ export async function execute(schema: Schema, source: string, variables: unknown
   try {
     count(root, op.selections, 1);
     const data = await object(root, {}, op.selections, [], op.kind === "mutation");
-    if (stopped) throw stopped;
+    if (stopped && op.kind !== "mutation") throw stopped;
     return errors.length > 0 ? { data, errors } : { data };
   } catch (error) {
     if (error instanceof Stop) return { errors: [{ message: error.message, type: error.type }] };
@@ -647,7 +663,7 @@ function fits(type: string, value: unknown): boolean {
   if (type.startsWith("[")) return Array.isArray(value) ? value.every((x) => fits(type.slice(1, -1), x)) : fits(type.slice(1, -1), value);
   switch (type) {
     case "Int":
-      return Number.isInteger(value) && Math.abs(value as number) <= 2 ** 31 - 1;
+      return Number.isInteger(value) && (value as number) >= -(2 ** 31) && (value as number) <= 2 ** 31 - 1;
     case "Float":
       return typeof value === "number" && Number.isFinite(value);
     case "String":
