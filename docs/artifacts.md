@@ -1,0 +1,364 @@
+# Git through Cloudflare Artifacts (design)
+
+Nothing here is built yet. This is the design, written before the tests,
+as [comm](comm.md) was. It names the property in `AGENTS.md` each part
+leans on, what it gives up, and what has to be measured before it is
+believed.
+
+## What it is for
+
+nv's writers push to the nv server, on Workers, and do not queue behind
+each other: the server rebases a push behind the tip when it touches
+other paths (property 4). Git's writers and readers need a Git server.
+The nv server speaks Git's fetch itself ([Through Git](comm.md#through-git)),
+but not its push, and what it serves has no deltas: a clone is about four
+times the bytes of Git's own pack, and the first fetch of a long history
+can be cut short by the Worker's limit on time.
+
+[Cloudflare Artifacts](https://developers.cloudflare.com/artifacts/) is a
+Git server on the same platform: one repository per name, smart HTTP
+with version 1 and 2 of fetch and version 1 of push, tokens scoped to
+one repository with a lifetime, and a binding a Worker reaches it by.
+The design puts the two side by side:
+
+- **nv's writers push to the nv server**, as now. Nothing about how a
+  push lands changes, and a push is answered as fast as now.
+- **The nv server mirrors each ref it is told to into an Artifacts
+  repository**, after the push has landed. Git clones, fetches and
+  pulls from Artifacts, with a token the nv server hands out.
+- **What Git pushes to Artifacts is followed by the nv server**, later
+  and not in the first steps: taken in as Git made it, and joined to
+  what nv's writers did since by a merge the server makes.
+
+The nv server stays the one place where the order of a ref's commits is
+decided. Artifacts holds a copy of that order, and Git's writes are
+asked into it rather than written over it.
+
+## What Artifacts gives, and what it does not
+
+From its documentation (read from the source of developers.cloudflare.com,
+as of 2026-12-21), and to be checked against a real repository before
+any of it is relied on (see [Checking a deployment](#checking-a-deployment)):
+
+| | |
+| --- | --- |
+| A repository | `https://<account>.artifacts.cloudflare.net/git/<namespace>/<repo>.git`, made by the binding's `create(name)` or `import({source, target})` |
+| Reads by Git | `git-upload-pack`, protocol v1 and v2 (`ls-refs`, `fetch`; shallow and deepen in v1; not `filter` or `include-tag`) |
+| Writes by Git | `git-receive-pack`, protocol v1 only |
+| Writes otherwise | none: the binding and the REST API create, import, fork, delete, mint and revoke tokens, and read refs, commits, trees and files. Every change to a ref is a Git push. |
+| Tokens | `read` or `write`, for one repository and all of its refs, a lifetime of 60 s to 365 days; `Authorization: Bearer <token>` or Basic with the token as the password |
+| Telling others | an event `cf.artifacts.repo.pushed` with the ref, `before`, `after` and the commits, through a queue's event subscription; `listRefs()` to look |
+| Limits | 64 MiB and 50,000 objects a push; 32 MiB a file; 100,000 entries a directory; 1 GB a repository (made after 2026-09-29); 2,000 Git requests in 10 s for one repository |
+| Errors that matter here | `UPSTREAM_UNAVAILABLE` (10401: busy with another write, retry after `Retry-After`), `RATE_LIMITED` (10403), `MEMORY_LIMIT` (10402), `REQUEST_TIMEOUT` (10107: a push upload stalled) |
+| Cost | each push, clone or fetch is an operation; 10,000 a month, then $0.15 a thousand (Workers Paid). Storage $0.50 a GB-month past the first |
+| Local tests | a simulator behind the binding, backed by a real Git on the machine, through `wrangler dev` or Workers Vitest |
+
+What its documentation does not say, and what the design must not
+assume until it is seen:
+
+- whether a push's old value is checked, so that `<old> <new> <ref>`
+  fails when the ref is no longer `<old>` (Git's own `receive-pack`
+  does, under the ref's lock);
+- whether a push that is not a fast-forward is refused or taken, and
+  whether a ref can be kept from being moved by any write token;
+- whether `atomic` is offered for a push of several refs;
+- whether a pack it serves has deltas when the pack it was pushed had
+  none;
+- how long the `pushed` event takes to arrive, and whether it can be
+  lost or come twice.
+- how soon a token that was revoked is refused.
+
+## A ref has one writer: the nv server
+
+The mirrored ref in Artifacts is written by the nv server and by nobody
+else, in the first steps. A token can not be kept to some refs, so this
+is a rule of who is given a write token, not something Artifacts holds:
+
+- A key that may read the nv repository can ask the nv server for a
+  `read` token of its Artifacts repository. The key is checked first,
+  and the token's lifetime is the shorter of an hour and what the key
+  has left. That is what a Git reader clones with.
+- A token outlives nothing it was minted for. Artifacts checks its own
+  token, not the nv key, so the repository's object keeps the id of
+  each token it minted (never the secret) under the label it was minted
+  for, until the token expires. Taking a key back, or granting its
+  label another key, revokes each of them through the binding
+  (`revokeToken`) before it is answered, so that the next request with
+  one is refused as the next request with the key is ("a key taken back
+  is refused by the next request, not some seconds later"). A revoke
+  Artifacts does not confirm leaves the token's id kept, is tried again
+  on an alarm, and is said in the answer. How soon Artifacts refuses a
+  token after it is revoked is not in its documentation, and is one of
+  the deployment checks below.
+- Only the server's own key can ask for a `write` token, until
+  following outside pushes is built ([Following Git's
+  writes](#following-gits-writes)). Then a key that may write may have
+  one too, and its pushes are followed, not refused.
+- The token the mirror pushes with is minted by the Worker through the
+  binding, held in the memory of the repository's object until a minute
+  before it expires, and never written to its storage, a log, an answer
+  or the bucket.
+
+(Leans on "the server knows who asks before it reads what they sent"
+and "a key lives outside every workspace". Gives up: a Git writer who
+is handed a write token can still move the mirrored ref; the mirror
+then stops, as below, rather than being kept from it.)
+
+## The mirror
+
+Each repository that is mirrored names its Artifacts repository and the
+refs that go to it (by default every ref but `comm`, which holds issues
+and pull requests as nv's files and is read through `gh`). The
+repository's object keeps, for each mirrored ref:
+
+- `sent`: Git's id of the commit Artifacts is known to have on the ref,
+  or none;
+- `sending`: the one push a run has sent and not yet heard `ok` for,
+  as its old value and the commit it moves the ref to, or none;
+- `due`: whether the ref has moved since.
+
+A push that lands sets `due` in the same write that moves the ref, and
+nothing else: the push is answered as it is now (property 4, "no write
+waits on the whole"). An alarm of the repository's object then runs the
+mirror, at most once a second for each repository, so that a hundred
+pushes in a second are one push to Artifacts. Each run:
+
+1. Works out Git's ids of the ref's new commits, as a fetch from the nv
+   server does now (`server/src/git.ts`), a round at a time and kept,
+   so that a run cut short is taken up where it stopped.
+2. Makes a pack of what the ref's tip has that `sent` does not: the
+   commits, and the trees and contents each changed, as the fetch's
+   pack is made. Past 64 MiB or 50,000 objects it is cut at a commit,
+   and the ref is pushed to that commit first, then on from there. A
+   commit is never cut: one that alone is past either limit (the nv
+   server takes 100,000 paths in a push, `PUSH_PATHS_MAX`) stops the
+   mirror of the ref at that commit, which is recorded with the limit it
+   is past and shown as a diverged ref is (below). It is not tried again
+   until the server's key says so, after the commit was replaced by
+   smaller ones or the limit was raised.
+3. Writes `sending`, the old value and the commit this push moves the
+   ref to (the tip, or where the pack was cut), and only then pushes it
+   with `receive-pack` version 1:
+   `<sent or zeros> <that commit> refs/heads/<ref>` with
+   `report-status`, and `atomic` where it is offered.
+4. Only once Artifacts says `ok` for the ref, writes `sent` as that
+   commit and clears `sending` in the same write, and clears `due` if
+   the ref has not moved again meanwhile. An answer that is not `ok`
+   clears `sending` too.
+
+What it costs, and what it does not:
+
+- A run sends what changed since `sent`, never the whole tree: a pack of
+  the commits and of the trees and contents they changed (property 1,
+  "costs what changed").
+- Pushes that land close together are one run, and one Artifacts
+  operation. At most one push a second for a repository is at most 2.6
+  million operations a month, about $390 at the price above, however
+  many writers there are; a repository pushed to every few seconds costs
+  a fraction of that. A longer interval, set for the repository, trades
+  how stale Git's copy is for that cost. The interval is a limit of
+  `limits` and is measured before it is set.
+- A contents is read from the bucket once for the pack and hashed as it
+  is read, as for a fetch. A file over 32 MiB is a file Artifacts will
+  not take: the mirror stops at the commit that adds it and says so.
+
+### When a run is killed, refused or finds something else
+
+- **Killed after Artifacts took the push, before `sent` was written:**
+  the next run reads the ref from the advertisement of `receive-pack`
+  (or `listRefs()`), finds the commit `sending` names, writes `sent` as
+  it, clears `sending` and goes on. It pushes nothing twice ("a process
+  killed at any moment leaves what was, or what was meant"). Finding
+  `sending`'s old value instead, it knows the push did not land, clears
+  `sending` and pushes again.
+- **Refused for being busy, limited or out of time** (`UPSTREAM_UNAVAILABLE`,
+  `RATE_LIMITED`, `REQUEST_TIMEOUT`): the run ends, `due` stays, and the
+  alarm is set again after `Retry-After`, or after a wait that doubles to
+  a limit. Every wait goes through `limits` ("nothing waits without
+  end").
+- **The ref in Artifacts is neither `sent` nor what `sending` names:**
+  somebody else moved it. That it is a commit the nv ref has says
+  nothing: a Git writer who moved it back to an older commit of nv's
+  moved it too, and only the one push recorded in `sending` is taken as
+  nv's own. The run stops, writes nothing to Artifacts, and records the
+  ref as *diverged*, naming Git's id it found. nv's writers go on
+  pushing to the nv server, and the ref goes on landing there; Git's
+  copy of it stays where the other writer left it. A diverged ref is shown by `nv team events`
+  and in the answer of each push to it, and the mirror of it starts
+  again when the server's key says so (after a Git writer's commits
+  were brought into nv by hand), or, once it is built, by following.
+- **What the push says is wrong** (an `ng` the run does not know, a
+  report that does not parse): the run stops for that ref, and says what
+  Artifacts said, cut to a line. Nothing is retried that would push
+  again what was refused.
+
+### What a reader of the mirror sees
+
+Every commit nv's writers pushed, under the ids Git would give it: the
+ids the nv server already gives a fetch, the same as `src/git.rs` gives
+on a client, and an imported Git commit's own. A snapshot never reaches
+it ("a snapshot is private"). It is at most the interval behind the nv
+server, more while Artifacts refuses, and the nv server says how far
+behind it is (`sent` against the tip) for each ref.
+
+## Following Git's writes
+
+Later, and only once the mirror is in use. A push that Git makes to
+Artifacts is taken in by the nv server; nothing a Git writer committed
+is dropped, and nothing nv's writers committed is either.
+
+- **Learning of it:** the `pushed` event, through a queue the Worker
+  consumes, and a look at `listRefs()` at each mirror run in case an
+  event was lost. An event that comes twice is a ref already followed.
+  A lost event on a repository nv's writers have stopped pushing to
+  would bring no mirror run, so a followed repository also has an alarm
+  of its own that looks at `listRefs()` every so often whether or not
+  anything is due: an interval of `limits`, set from what the deployment
+  check finds of how often events are lost, and counted in the cost
+  above (a `listRefs()` is a read, one hundredth of an operation).
+- **Reading it:** `upload-pack` from Artifacts, asking for what is past
+  the commits the nv server has. The pack is read in the Worker: inflated,
+  its deltas resolved, each object's SHA-1 checked, held to the same
+  sizes as a push to the nv server, and every commit and tree held to
+  the checks a push is held to, in the one place they are made ("what
+  comes from outside is checked where it comes in"). A commit that does
+  not pass is not taken, and the ref is diverged as above. The making of
+  an nv commit from a Git commit's changes is the client's (`nv import`),
+  built into the Worker's WebAssembly as the merger is, not written a
+  second time. Two things it leans on are Git's, and a Worker has no Git
+  to ask:
+  - **The changes of each commit.** The client has them from
+    `git log --raw` and `git diff-tree`. The Worker works them out
+    itself, from the commit's tree and its first parent's, going only
+    into directories whose ids differ, so that it costs what changed
+    and not the tree (property 1). Its output is held to `git log
+    --raw`'s for the same commits in a test, before it is used.
+  - **The objects in a pack.** The client reads loose objects itself
+    and asks `git cat-file` for packed ones (`src/git.rs`). One has to
+    be chosen or written: inflating a pack's objects and resolving their
+    deltas, both kinds, held to the sizes above before an object is
+    unpacked. A pack's format is Git's and nothing more, so gitoxide's
+    (`gix-pack`'s decoding of pack data, not its store) is the first to
+    be weighed, under "Borrowing from gitoxide" in `AGENTS.md`.
+
+  What these add to the Worker's size, and how much memory a pack takes
+  to read within its 128 MB, is measured before they are chosen; a pack
+  too large to read at once is read a commit at a time, as Git ids are
+  worked out now.
+- **Taking it in:** Git's commits are kept as Git made them, with their
+  own ids: they are what every Git clone of Artifacts already has, and a
+  rebase would give them others. If nv's ref has not moved past the
+  commit they stand on, the ref takes them as they are. If it has, the
+  server makes a merge commit of the two, as it rebases a push now:
+  paths only one side changed are taken from that side, a `merge=union`
+  file is merged, and the merge lands on nv's ref and is mirrored as a
+  fast-forward of the Git writer's tip. Where both sides changed one
+  file otherwise, there is no merge: the ref is diverged, and the nv
+  tip is pushed to Artifacts under `refs/heads/nv/<ref>` for a Git
+  writer to merge and push.
+- **What a merge needs of the nv server:** today a ref there is one line
+  of commits. The decoder refuses a commit of more than one parent
+  (`server/src/commit.ts`), and Git's ids are worked out with one parent
+  each (`server/src/git.ts`). A Git writer's merge, or the server's own
+  merge above, is neither, so following needs, before anything is taken
+  in:
+  - a commit of more than one parent kept and checked, as a commit is
+    a list of parents and the paths changed against the first;
+  - the line check of a push and of a sync made to allow a merge's other
+    parents, as long as each is a commit the ref already had or one the
+    same push brings;
+  - history walks (what a sync is sent, what a pull request is ahead by,
+    the rebase of a push behind the tip) along the first parent, with a
+    merge's other parents' commits reachable for a fetch;
+  - Git's ids of a commit with every parent it has.
+  Each is its own step with a test that fails first. Until they are
+  built, only a Git push that is a fast-forward of the nv ref, one line
+  of commits of one parent each, is taken in, and anything else leaves
+  the ref diverged.
+
+(Leans on "where Git shares the directory, Git is Git and nv follows",
+at the size of a server, and on "a push lands whole": a followed push
+lands as one write. Gives up: Git's history of a ref that both kinds of
+writer use has a merge each time they cross, where nv's own writers
+would have had none.)
+
+## What a Git writer may do instead, at the end
+
+If following is not enough, the Worker can take Git's push itself: answer
+`receive-pack` for the nv repository, read the pack as above, and land it
+through its own push path, under the asking key, with refs a key may and
+may not write. Artifacts is then a mirror only. This is the last step,
+and only if the others leave a need.
+
+## Checking a deployment
+
+None of this can be checked from an agent's container: Artifacts needs
+the deployer's Cloudflare account, and the Worker is not deployed by an
+agent. The tests run against a stand-in made of a real Git: a bare
+repository served by `git http-backend`, behind a binding that hands out
+its address and a token. That checks the protocol against Git's own
+`receive-pack`, including a push whose old value is no longer the ref's.
+Before a mirror is used, the deployer checks against a real Artifacts
+repository, with a script that:
+
+1. pushes a ref with an old value that is no longer the ref's, and sees
+   it refused;
+2. pushes a commit that is not a fast-forward, and records whether it is
+   taken;
+3. pushes two refs with `atomic`, one of them stale, and records what
+   lands;
+4. pushes a history without deltas and clones it, recording the size of
+   the clone's pack against `git clone --no-local` of the same history;
+5. pushes once and times the `pushed` event's arrival in a queue;
+6. mints a read token, revokes it, and times how long a fetch with it
+   is still served;
+7. times a mirror run of one commit of one file, of 1,000 paths, and of
+   a history of 300 commits, on the deployed Worker.
+
+The answers go in this document, with the date and the account's plan,
+and decide the questions above before the mirror is turned on.
+
+## Order of work
+
+1. **A Git push client in the Worker:** `receive-pack` version 1 against
+   the stand-in, with `report-status`, the old value checked, and the
+   pack made as a fetch's is. Tests first: a push of one commit, of a
+   history, of a ref whose old value is stale (refused, nothing
+   written), and of one cut in two at the object limit.
+2. **The mirror in the repository's object:** `sent` and `due`, the
+   alarm, the run, and each way it is killed, refused or finds the ref
+   moved (a lost `ok`, and a ref another writer moved back to an older
+   commit of nv's, which is diverged), and a commit past a push's
+   limits, each with a test that fails first. A push to the nv server is
+   timed with the mirror on and off, against the 4–6 ms in `AGENTS.md`.
+3. **Tokens for Git's readers**, minted for a key that may read, and
+   revoked when it is taken back or replaced: tests first that a fetch
+   with the token is refused after either.
+4. **The deployment check** above, by the deployer, and this document
+   brought up to date with what it found.
+5. **Following Git's writes:** first a pack reader for the Worker and
+   the changes of a commit worked out from its trees, each chosen and
+   measured as above; then fast-forwards of one line taken
+   in; then merges, with the server's changes for commits of more than
+   one parent listed above.
+6. **The Worker taking Git's push**, if it is still needed.
+
+## Given up, and open
+
+- Git's copy of a ref is behind nv's by the mirror's interval at least.
+  A Git reader who needs what was pushed a moment ago asks the nv server
+  (its own `upload-pack` stays).
+- Contents are stored twice, in the nv server's bucket and in Artifacts.
+- A repository past 1 GB, a file past 32 MiB, or a directory of more
+  than 100,000 entries can be in nv and not in Artifacts: its mirror
+  stops there and says so.
+- `comm` is not mirrored by default; issues and pull requests are read
+  through `gh` from the nv server.
+- If the deployment check finds that Artifacts goes on serving a token
+  for some time after it is revoked, a key taken back can still fetch
+  through a token minted for it for that long, and an hour at most, the
+  longest a read token lives. That is accepted, and written here with
+  the time measured, rather than putting every Git read through the
+  Worker.
+- Which of the behaviours above Artifacts has is not known until the
+  deployment check.
