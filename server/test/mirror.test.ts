@@ -27,12 +27,13 @@ const on = async (name: string) => {
 const state = async (name: string) => (await (await ask(`/o/${name}/mirror/all`)).json()) as { to: string; refs: Record<string, { sent: string | null; due: boolean; stopped: Record<string, unknown> | null }> };
 /// When the object's alarm is set for, or null.
 const alarm = (name: string) => (object(name) as unknown as { ctx: { storage: { alarm: number | null } } }).ctx.storage.alarm;
-/// The alarm going off: the runtime takes it away as it calls the object.
+const sqlOf = (name: string) => (object(name) as unknown as { ctx: { storage: { sql: { exec(q: string, ...a: unknown[]): { toArray(): Record<string, unknown>[] } } } } }).ctx.storage.sql;
+/// The alarm going off at the time it was set for: the runtime takes it away as it calls the object.
 const run = (name: string) => {
   (object(name) as unknown as { ctx: { storage: { alarm: number | null } } }).ctx.storage.alarm = null;
+  sqlOf(name).exec("UPDATE mirror SET alarm = ? WHERE alarm > ?", Date.now(), Date.now());
   return (object(name) as unknown as { alarm(): Promise<void> }).alarm();
 };
-const sqlOf = (name: string) => (object(name) as unknown as { ctx: { storage: { sql: { exec(q: string, ...a: unknown[]): { toArray(): Record<string, unknown>[] } } } } }).ctx.storage.sql;
 /// When the last run started.
 const ran = (name: string) => sqlOf(name).exec("SELECT ran FROM mirror").toArray()[0]!.ran as number;
 /// A key of the repository that may read it, and nothing more.

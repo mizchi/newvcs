@@ -86,6 +86,8 @@
 //   DELETE /<owner>/<repo>/mirror/all             -> 204 | 404                           (NV_ADMIN only)
 //   POST   /<owner>/<repo>/mirror/<ref>?to=<name>[&found=<sha|none>] -> that stopped ref started again (NV_ADMIN only)
 //   GET    /<owner>/<repo>/mirror/all             -> { to, refs: { <ref>: { sent, due, stopped } } } | 404
+//   POST   /<owner>/<repo>/token/read             -> { remote, token, expires }: a read token of the
+//                                                    Artifacts repository for an hour, for a key that reads
 //
 // where the key may also come as the password of Basic, and its lack is a 401 that asks for one.
 //
@@ -1432,7 +1434,11 @@ const worker = {
         if (request.method === "DELETE") {
           const taken = await repo.revoke(arg);
           await settle(was);
-          return taken ? new Response(null, { status: 204 }) : json({ error: "no key has that label" }, 404);
+          if (!taken) return json({ error: "no key has that label" }, 404);
+          // Its tokens for Git's readers are revoked before this is answered (`docs/artifacts.md`).
+          // Set to be revoked as it was taken back, those of a request killed here are the alarm's.
+          const unconfirmed = await repo.mirrorRevokeStale(arg);
+          return unconfirmed > 0 ? json({ revoked: arg, tokens: { unconfirmed } }) : new Response(null, { status: 204 });
         }
         if (request.method !== "POST") return json({ error: "method not allowed" }, 405);
         const may = url.searchParams.get("may") as May | null;
@@ -1465,7 +1471,10 @@ const worker = {
           if (key !== null) throw new Error("a key just made is under another label already");
           return json({ error: `that key is \`${other}\` here already: take it back first, or grant it again as \`${other}\`` }, 409);
         }
-        return key === null ? json({ label: arg, may, hash }) : json({ label: arg, may, hash, key });
+        // The tokens of the key the label had are revoked before this is answered.
+        const unconfirmed = await repo.mirrorRevokeStale(arg);
+        const tokens = unconfirmed > 0 ? { tokens: { unconfirmed } } : {};
+        return key === null ? json({ label: arg, may, hash, ...tokens }) : json({ label: arg, may, hash, key, ...tokens });
       }
       // A ref's rule and the policies checks run under are the server's key's to set, as keys are.
       if (what === "rule" || what === "policy") {
@@ -1633,6 +1642,20 @@ const worker = {
         }
         return answered(await repo.scope(who.admin ? null : who.hash, arg, paths, ttl));
       }
+      if (what === "token") {
+        // A read token of the mirror's Artifacts repository, for Git to fetch with: for a key that
+        // may read, for an hour, revoked when the key is taken back (`docs/artifacts.md`).
+        if (arg !== "read") return json({ error: "a token is `token/read`: a write token is the mirror's own" }, 404);
+        if (request.method !== "POST") return json({ error: "a token is asked for with POST" }, 405);
+        if (!(await reading(repo))) return json({ error: "this key may not read this repository" }, 403);
+        const handed = await repo.mirrorToken(who.admin ? null : who.hash);
+        if (handed.kind === "not mirrored") return json({ error: "this repository is not mirrored to Artifacts" }, 404);
+        if (handed.kind === "no binding") return json({ error: "this server has no Artifacts binding (`ARTIFACTS`)" }, 503);
+        if (handed.kind === "taken back") return json({ error: "this key was taken back, or the mirror set elsewhere, while its token was made" }, 403);
+        const answer = json({ remote: handed.remote, token: handed.token, expires: handed.expires });
+        answer.headers.set("cache-control", "no-store");
+        return answer;
+      }
       if (what === "mirror") {
         // What the mirror to Artifacts has sent, for whoever may read; set, taken back and started
         // again with the server's own key alone (`docs/artifacts.md`, "The mirror").
@@ -1646,9 +1669,15 @@ const worker = {
           const to = url.searchParams.get("to") ?? "";
           if (!MIRROR_NAME.test(to)) return json({ error: "`to` names an Artifacts repository: 1 to 100 letters, digits, `.`, `-` and `_`" }, 400);
           await repo.mirrorSet(to);
-          return json(await repo.mirrorState());
+          // Tokens of the repository it was set to before are revoked before this is answered.
+          const unconfirmed = await repo.mirrorRevokeStale();
+          return json({ ...(await repo.mirrorState()), ...(unconfirmed > 0 ? { tokens: { unconfirmed } } : {}) });
         }
-        if (arg === "all" && request.method === "DELETE") return (await repo.mirrorUnset()) ? new Response(null, { status: 204 }) : json({ error: "this repository is not mirrored" }, 404);
+        if (arg === "all" && request.method === "DELETE") {
+          if (!(await repo.mirrorUnset())) return json({ error: "this repository is not mirrored" }, 404);
+          const unconfirmed = await repo.mirrorRevokeStale();
+          return unconfirmed > 0 ? json({ tokens: { unconfirmed } }) : new Response(null, { status: 204 });
+        }
         // Any ref, `all` too: POST is only ever the start of a ref again.
         if (request.method === "POST") {
           if (!refOk(arg)) return json({ error: "that is not a name for a ref" }, 400);

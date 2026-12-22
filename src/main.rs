@@ -2073,7 +2073,11 @@ fn run(args: &[String]) -> Result<()> {
       }
     }
     "grant" => {
-      match remote::grant(arg(1)?, arg(2)?, arg(3)?, args.get(4).map(String::as_str))? {
+      let (key, unconfirmed) = remote::grant(arg(1)?, arg(2)?, arg(3)?, args.get(4).map(String::as_str))?;
+      if unconfirmed > 0 {
+        eprintln!("{}", still_fetching(unconfirmed, &format!("the key `{}` had before", arg(2)?)));
+      }
+      match key {
         // The key and nothing else on standard output: it is said once, and is for a file or a pipe.
         Some(key) => {
           eprintln!("`{}` may {} {}. The key, which the server will not say again:", arg(2)?, arg(3)?, arg(1)?.trim_end_matches('/'));
@@ -2087,8 +2091,11 @@ fn run(args: &[String]) -> Result<()> {
     "team" => team(args)?,
     "issue" | "pr" => comm(args)?,
     "revoke" => {
-      remote::revoke(arg(1)?, arg(2)?)?;
+      let unconfirmed = remote::revoke(arg(1)?, arg(2)?)?;
       eprintln!("the key `{}` opens nothing in {} any more", arg(2)?, arg(1)?.trim_end_matches('/'));
+      if unconfirmed > 0 {
+        eprintln!("{}", still_fetching(unconfirmed, &format!("the key `{}`", arg(2)?)));
+      }
     }
     "clone" => {
       let (url, name) = server_ref(arg(1)?, arg(2)?)?;
@@ -2893,6 +2900,15 @@ fn print_stats(store: &Store) {
   for (name, [count, raw, stored]) in ["full blobs", "delta blobs", "trees", "commits"].iter().zip(s.by_class) {
     println!("  {name:<12} {count:>8} objects {:>9.1} MB raw {:>8.1} MB stored", raw as f64 / 1e6, stored as f64 / 1e6);
   }
+}
+
+/// What a server said of tokens for Git's readers it could not yet confirm revoked: they may
+/// still fetch from the mirror until its alarm revokes them, or they expire within the hour.
+fn still_fetching(unconfirmed: u64, whose: &str) -> String {
+  format!(
+    "{unconfirmed} token{} for Git's readers {whose} was handed may still fetch from the mirror: Artifacts did not confirm the revoke, which the server tries again until it does, or the token expires (an hour at most)",
+    if unconfirmed == 1 { "" } else { "s" }
+  )
 }
 
 /// A repository on a server and a ref of it, as given on the command line: held to their forms.

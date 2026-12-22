@@ -51,8 +51,21 @@ export type Asked = { method: string; url: string; authorization: string | null 
 /// Minted tokens, as the stand-in binding was asked for them.
 export type Minted = { name: string; scope: string; ttl: number };
 
-  /// The Artifacts binding of the stand-in: a repository's address, and the tokens minted for it.
-export function binding(minted: Minted[]) {
+/// A token the stand-in holds, as Artifacts would: until it is revoked or expires.
+export type Token = { id: string; plaintext: string; name: string; scope: "read" | "write"; expires: number };
+/// The tokens of a stand-in, shared by its binding and its Git server (`standIn`), and what a
+/// test has the binding do as it mints or revokes one.
+export type Tokens = {
+  live: Token[];
+  revoked: string[];
+  minting?: (token: Token) => Promise<void>;
+  /// Answered in place of the revoke: false or a throw is a revoke not confirmed.
+  revoking?: (id: string) => Promise<boolean>;
+};
+export const tokens = (): Tokens => ({ live: [], revoked: [] });
+
+/// The Artifacts binding of the stand-in: a repository's address, and the tokens minted for it.
+export function binding(minted: Minted[], kept: Tokens = tokens()) {
   return {
     async get(name: string) {
       return {
@@ -61,7 +74,18 @@ export function binding(minted: Minted[]) {
         },
         async createToken(scope: "read" | "write" = "write", ttl = 86400) {
           minted.push({ name, scope, ttl });
-          return { id: `tok-${minted.length}`, plaintext: `art_v2_${name}_${minted.length}`, scope, expiresAt: new Date(Date.now() + ttl * 1000).toISOString() };
+          const token: Token = { id: `tok-${minted.length}`, plaintext: `art_v2_${name}_${minted.length}`, name, scope, expires: Date.now() + ttl * 1000 };
+          kept.live.push(token);
+          await kept.minting?.(token);
+          return { id: token.id, plaintext: token.plaintext, scope, expiresAt: new Date(token.expires).toISOString() };
+        },
+        async revokeToken(tokenOrId: string) {
+          if (kept.revoking && !(await kept.revoking(tokenOrId))) return false;
+          const at = kept.live.findIndex((t) => t.name === name && (t.id === tokenOrId || t.plaintext === tokenOrId));
+          if (at < 0) return false;
+          kept.revoked.push(kept.live[at]!.id);
+          kept.live.splice(at, 1);
+          return true;
         },
         [Symbol.dispose]() {},
       };
@@ -109,11 +133,24 @@ export function harness(repoEnv: Record<string, unknown> = {}) {
 
   /// `git http-backend` answering requests for the repositories under `dir`, as a `fetch` the push
   /// client is handed. `before` runs before each request is answered, and may change what Git holds.
-  function standIn(asked: Asked[], before: (request: Request) => void = () => {}) {
+  /// Given `kept`, it takes only a token that is live, of that repository, and of the scope
+  /// asked: a write token to push, either to fetch.
+  function standIn(asked: Asked[], before: (request: Request) => void = () => {}, kept?: Tokens) {
     return async (request: Request): Promise<Response> => {
       const url = new URL(request.url);
       asked.push({ method: request.method, url: url.pathname + url.search, authorization: request.headers.get("authorization") });
       before(request);
+      if (kept) {
+        const sent = request.headers.get("authorization") ?? "";
+        const bearer = /^Bearer (.+)$/.exec(sent)?.[1];
+        const basic = /^Basic (.+)$/.exec(sent)?.[1];
+        const plaintext = bearer ?? (basic ? atob(basic).slice(atob(basic).indexOf(":") + 1) : null);
+        const name = /^\/git\/([^/]+)\.git\//.exec(url.pathname)?.[1];
+        const token = kept.live.find((t) => t.plaintext === plaintext && t.name === name && t.expires > Date.now());
+        if (!token) return new Response("unauthorized", { status: 401 });
+        const pushing = url.pathname.endsWith("/git-receive-pack") || url.searchParams.get("service") === "git-receive-pack";
+        if (pushing && token.scope !== "write") return new Response("forbidden", { status: 403 });
+      }
       const body = request.body ? new Uint8Array(await request.arrayBuffer()) : new Uint8Array();
       const child = spawn("git", ["http-backend"], {
         env: {
