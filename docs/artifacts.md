@@ -1,7 +1,8 @@
 # Git through Cloudflare Artifacts (design)
 
-Nothing here is built yet. This is the design, written before the tests,
-as [comm](comm.md) was. It names the property in `AGENTS.md` each part
+This is the design, written before the tests, as [comm](comm.md) was.
+Of it, only the first step of the order of work is built: the push
+client (`server/src/gitpush.ts`). Nothing pushes with it yet. It names the property in `AGENTS.md` each part
 leans on, what it gives up, and what has to be measured before it is
 believed.
 
@@ -324,7 +325,27 @@ and decide the questions above before the mirror is turned on.
    the stand-in, with `report-status`, the old value checked, and the
    pack made as a fetch's is. Tests first: a push of one commit, of a
    history, of a ref whose old value is stale (refused, nothing
-   written), and of one cut in two at the object limit.
+   written), and of one cut in two at the object limit. *Built*
+   (`server/src/gitpush.ts`, `server/test/gitpush.test.ts`):
+   - The advertisement is read first. A ref that is not at the old value
+     is not pushed to (`moved`, naming what is there). One moved between
+     that look and the push is refused by Git itself: `git http-backend`
+     answers `atomic transaction failed` and keeps the other writer's
+     commit.
+   - The pack holds what the ref's line has past the old value. Its size
+     is bounded before it is sent: each object's bytes, as zlib holds
+     them at their worst. Past a limit, the push goes to the last commit
+     that fits (`tip: false`), found by halving, and the caller pushes on
+     from there. A commit past a limit by itself is not sent at all
+     (`too large`, naming the commit and the limit).
+   - `sending` is told the old value and the commit before the pack is
+     sent, and only if it is.
+   - An answer of 408, 429 or 5xx is `unavailable`, with `Retry-After`
+     where it was given; any other refusal is `refused`. So is a report
+     that is not exactly `unpack ok` and one line for the ref.
+   - Each request and the reading of its answer is waited for for two
+     minutes at most (`PUSH_WAIT_MS`).
+   - The token is sent as a bearer on both requests.
 2. **The mirror in the repository's object:** `sent` and `due`, the
    alarm, the run, and each way it is killed, refused or finds the ref
    moved (a lost `ok`, and a ref another writer moved back to an older

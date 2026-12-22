@@ -1251,15 +1251,7 @@ async function gitAnswer(request: Request, env: Env, repo: DurableObjectStub<Rep
   if (!/(^|:)version=2(:|$)/.test(request.headers.get("git-protocol") ?? "")) {
     return gitText(400, "this server speaks version 2 of Git's protocol alone: Git 2.26 or later, or `git -c protocol.version=2`");
   }
-  const reading: Reading = {
-    repo,
-    read: (placed) => read(env, placed),
-    direct: async (c) => {
-      const object = await env.OBJECTS.get(`objects/${hex(c.id)}`);
-      if (!object) throw new Error(`content ${hex(c.id)} is not in the bucket`);
-      return object.body;
-    },
-  };
+  const reading = readingOf(env, repo);
   const headers = { "cache-control": "no-cache" };
   if (what === "info") return new Response(advertisement(), { headers: { ...headers, "content-type": "application/x-git-upload-pack-advertisement" } });
   const result = { ...headers, "content-type": "application/x-git-upload-pack-result" };
@@ -1276,6 +1268,19 @@ async function gitAnswer(request: Request, env: Env, repo: DurableObjectStub<Rep
     if (error instanceof GitRefusal) return new Response(refusal(error.message), { headers: result });
     throw error;
   }
+}
+
+/// What `src/git.ts` reads a repository by: its object, and the bucket's contents.
+export function readingOf(env: Env, repo: DurableObjectStub<Repo>): Reading {
+  return {
+    repo,
+    read: (placed) => read(env, placed),
+    direct: async (c) => {
+      const object = await env.OBJECTS.get(`objects/${hex(c.id)}`);
+      if (!object) throw new Error(`content ${hex(c.id)} is not in the bucket`);
+      return object.body;
+    },
+  };
 }
 
 async function gunzip(bytes: Uint8Array, max: number): Promise<Uint8Array> {

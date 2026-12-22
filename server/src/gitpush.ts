@@ -1,0 +1,247 @@
+// Pushing a ref of the nv server to a Git server: `receive-pack` version 1 over smart HTTP, as
+// Cloudflare Artifacts takes it (`docs/artifacts.md`, "The mirror"). The first step of the
+// mirror, and nothing of the mirror yet: what is pushed, from where and when is the caller's.
+//
+// The pack is the one a fetch from the nv server is sent (`src/git.ts`): what each commit since
+// the old value changed, never the whole tree, nothing as a delta. The push names the old value,
+// so a Git server that checks it under the ref's lock, as Git's own `receive-pack` does, moves
+// the ref only from where it was left; and the advertisement is read first, so a ref that is not
+// there is not pushed to at all.
+
+import { hex, unhex } from "./commit.ts";
+import { cat, commitShas, Deriving, FLUSH, pack, pkt, pkts, plan, type Planned, type Reading } from "./git.ts";
+
+/// Where a ref is pushed: a repository's smart HTTP address and a token for it, sent as a bearer.
+/// `fetch` is the runtime's, or a stand-in's in tests.
+export type Target = { url: string; token: string; fetch?: (request: Request) => Promise<Response> };
+
+/// What one push may hold at most, as Artifacts takes it (`docs/artifacts.md`): its bytes, and its
+/// objects.
+export type Limits = { bytes: number; objects: number };
+export const ARTIFACTS_LIMITS: Limits = { bytes: 64 << 20, objects: 50_000 };
+
+export type Pushed =
+  /// The ref was moved to `sha`: the tip asked for, or a commit on the way where the push was cut.
+  | { kind: "ok"; sha: string; tip: boolean }
+  /// The ref is not where the push would move it from: at `found`, or not there (null).
+  | { kind: "moved"; found: string | null }
+  /// The commit that would be pushed next is past a limit by itself.
+  | { kind: "too large"; commit: string; limit: "objects" | "bytes" }
+  /// The server is busy, limits the asker or ran out of time: worth asking again, after
+  /// `retryAfter` seconds where it says.
+  | { kind: "unavailable"; status: number; retryAfter: number | null; said: string }
+  /// The push was refused, or the answer is not one that says it landed.
+  | { kind: "refused"; said: string };
+
+/// How long one request to the Git server is waited for, in milliseconds ("nothing waits without
+/// end"): an answer whole, a push's pack sent included.
+export const PUSH_WAIT_MS = 120_000;
+
+export type PushOptions = {
+  limits?: Limits;
+  wait?: number;
+  /// Told the old value and the commit the ref is about to be moved to, before the push is sent,
+  /// and only if it is (`sending`, `docs/artifacts.md`).
+  sending?: (old: string | null, to: string) => Promise<void>;
+};
+
+const ZEROS = "0".repeat(40);
+const AGENT = "agent=nv";
+const decoder = new TextDecoder();
+
+/// What a server said, as one line short enough to keep.
+const said = (s: string) => s.replace(/[\x00-\x1f\x7f]+/g, " ").trim().slice(0, 1000);
+
+class Answered extends Error {
+  readonly pushed: Pushed;
+  constructor(pushed: Pushed) {
+    super(pushed.kind);
+    this.pushed = pushed;
+  }
+}
+
+/// A refusal, or something worth asking again for, from an answer that is not a success.
+function failed(response: Response, bytes: Uint8Array): Pushed {
+  const body = said(decoder.decode(bytes));
+  const { status } = response;
+  if (status === 408 || status === 429 || status >= 500) return { kind: "unavailable", status, retryAfter: retryAfter(response.headers.get("retry-after")), said: body };
+  return { kind: "refused", said: `${status}: ${body}` };
+}
+
+function retryAfter(value: string | null): number | null {
+  if (value === null) return null;
+  if (/^\d+$/.test(value.trim())) return Number(value.trim());
+  const at = Date.parse(value);
+  return Number.isNaN(at) ? null : Math.max(0, Math.ceil((at - Date.now()) / 1000));
+}
+
+type Advertised = { refs: Map<string, string>; capabilities: Set<string> };
+
+/// The refs and capabilities of `info/refs?service=git-receive-pack`, protocol version 1.
+function advertised(bytes: Uint8Array): Advertised {
+  let all;
+  try {
+    all = pkts(bytes);
+  } catch (error) {
+    throw new Answered({ kind: "refused", said: `the refs it advertised are not pkt-lines: ${(error as Error).message}` });
+  }
+  const lines = all.map((p) => (p.kind === "data" ? decoder.decode(p.bytes) : p.kind));
+  if (lines[0] !== "# service=git-receive-pack\n" || lines[1] !== "flush" || lines.at(-1) !== "flush" || lines.slice(2, -1).some((l) => l === "flush" || l === "delim")) {
+    throw new Answered({ kind: "refused", said: "it does not advertise refs as Git's receive-pack does" });
+  }
+  const refs = new Map<string, string>();
+  let capabilities = new Set<string>();
+  for (const [i, l] of lines.slice(2, -1).entries()) {
+    const [head, caps] = l.replace(/\n$/, "").split("\0", 2) as [string, string | undefined];
+    const m = /^([0-9a-f]{40}) (\S+)$/.exec(head);
+    if (!m || (i === 0) !== (caps !== undefined)) throw new Answered({ kind: "refused", said: `a ref it advertised is not one: ${said(l).slice(0, 200)}` });
+    if (caps !== undefined) capabilities = new Set(caps.split(" ").filter(Boolean));
+    if (m[2] !== "capabilities^{}") refs.set(m[2]!, m[1]!);
+  }
+  return { refs, capabilities };
+}
+
+/// The most a pack of these may come to: each object's head and its bytes as zlib holds them,
+/// stored or deflated, at their worst.
+function packBound(planned: Planned, commitBytes: number[]): number {
+  const entry = (n: number) => 10 + n + 5 * Math.ceil(Math.max(n, 1) / 16384) + 16;
+  let bound = 12 + 20 + planned.treeBytes + planned.trees.length * entry(0);
+  for (const n of commitBytes) bound += entry(n);
+  for (const c of planned.blobs) bound += entry(c.raw ?? c.length);
+  return bound;
+}
+
+/// Pushes `tip`, a commit of the nv repository `r` reads, to `refs/heads/<ref>` of `to`, from
+/// `old` (Git's id of the commit the ref was left at, or null where there was none). A push past
+/// `limits` is cut at the last commit that fits, which the answer names: the caller pushes on
+/// from there.
+export async function pushRef(r: Reading, to: Target, ref: string, old: string | null, tip: Uint8Array, options: PushOptions = {}): Promise<Pushed> {
+  const limits = options.limits ?? ARTIFACTS_LIMITS;
+  const wait = options.wait ?? PUSH_WAIT_MS;
+  const send = to.fetch ?? ((request: Request) => fetch(request));
+  // Each request, and the reading of its answer, within `wait`.
+  const ask = async (url: string, init: RequestInit = {}) => {
+    const timer = new AbortController();
+    const held = setTimeout(() => timer.abort(), wait);
+    try {
+      const response = await send(new Request(url, { ...init, signal: timer.signal }));
+      return { response, bytes: new Uint8Array(await response.arrayBuffer()) };
+    } catch (error) {
+      if (timer.signal.aborted) throw new Answered({ kind: "unavailable", status: 0, retryAfter: null, said: `no answer within ${wait} ms` });
+      throw error;
+    } finally {
+      clearTimeout(held);
+    }
+  };
+  const base = to.url.replace(/\/+$/, "");
+  const name = `refs/heads/${ref}`;
+  const headers = { authorization: `Bearer ${to.token}` };
+  try {
+    const tipSha = (await commitShas(r, tip, [tip])).get(hex(tip))!;
+    const looked = await ask(`${base}/info/refs?service=git-receive-pack`, { headers });
+    if (!looked.response.ok) return failed(looked.response, looked.bytes);
+    const type = looked.response.headers.get("content-type");
+    if (type !== "application/x-git-receive-pack-advertisement") {
+      return { kind: "refused", said: `it answered the refs with ${said(type ?? "no content type")}, not Git's advertisement` };
+    }
+    const { refs, capabilities } = advertised(looked.bytes);
+    const found = refs.get(name) ?? null;
+    if (found !== old) return { kind: "moved", found };
+    if (old === tipSha) return { kind: "ok", sha: tipSha, tip: true };
+    if (!capabilities.has("report-status")) return { kind: "refused", said: "it does not report what a push did (`report-status`)" };
+    for (const c of capabilities) {
+      if (c.startsWith("object-format=") && c !== "object-format=sha1") return { kind: "refused", said: `it names objects by ${said(c.slice("object-format=".length))}, not SHA-1` };
+    }
+
+    // What is pushed: the tip, or the last commit on the way to it that fits.
+    const haves: Uint8Array[] = [];
+    if (old !== null) {
+      const [known] = await r.repo.gitNamed([unhex(old)]);
+      if (!known || known.kind !== 3) throw new Error(`the ref was left at ${old}, which names no commit of this repository`);
+      haves.push(known.id);
+    }
+    const d = new Deriving(r);
+    const walk = await r.repo.gitWalk([tip], haves);
+    const count = walk.ids.length / 32;
+    // Oldest first.
+    const line = Array.from({ length: count }, (_, i) => ({ id: walk.ids.slice(32 * (count - 1 - i), 32 * (count - i)), sha: hex(walk.shas.slice(20 * (count - 1 - i), 20 * (count - i))) }));
+    const sized = async (k: number) => {
+      const planned = await plan(d, [line[k]!.id], haves);
+      const objects = planned.commits.length + planned.trees.length + planned.blobs.length;
+      const commitBytes: number[] = [];
+      for (let from = 0; from < planned.commits.length; ) {
+        const got = await r.repo.gitCommits(planned.commits.slice(from));
+        commitBytes.push(...got.map((b) => b.length));
+        from += got.length;
+      }
+      const bytes = packBound(planned, commitBytes);
+      return { planned, over: objects > limits.objects ? ("objects" as const) : bytes > limits.bytes ? ("bytes" as const) : null };
+    };
+    let at = line.length - 1;
+    let chosen = await sized(at);
+    if (chosen.over) {
+      // The last that fits, if the first does: each takes in all before it.
+      const first = await sized(0);
+      if (first.over) return { kind: "too large", commit: line[0]!.sha, limit: first.over };
+      let [lo, hi] = [0, line.length - 1];
+      chosen = first;
+      while (hi - lo > 1) {
+        const mid = (lo + hi) >> 1;
+        const tried = await sized(mid);
+        if (tried.over) hi = mid;
+        else [lo, chosen] = [mid, tried];
+      }
+      at = lo;
+    }
+    const target = line[at]!.sha;
+    await options.sending?.(old, target);
+
+    const asked = [...["report-status", "atomic", "object-format=sha1"].filter((c) => capabilities.has(c)), AGENT];
+    const head = cat(pkt(`${old ?? ZEROS} ${target} ${name}\0${asked.join(" ")}\n`), FLUSH);
+    const parts = pack(d, chosen.planned);
+    let headSent = false;
+    const body = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        if (!headSent) {
+          headSent = true;
+          return controller.enqueue(head);
+        }
+        const { done, value } = await parts.next();
+        if (done) controller.close();
+        else controller.enqueue(value);
+      },
+      async cancel() {
+        await parts.return(undefined);
+      },
+    });
+    const answer = await ask(`${base}/git-receive-pack`, {
+      method: "POST",
+      headers: { ...headers, "content-type": "application/x-git-receive-pack-request", accept: "application/x-git-receive-pack-result" },
+      body,
+      duplex: "half",
+    } as RequestInit);
+    if (!answer.response.ok) return failed(answer.response, answer.bytes);
+    const report = reported(answer.bytes, name);
+    return report ?? { kind: "ok", sha: target, tip: at === line.length - 1 };
+  } catch (error) {
+    if (error instanceof Answered) return error.pushed;
+    throw error;
+  }
+}
+
+/// What `report-status` says of the push: nothing where the ref was moved, or why it was not.
+function reported(bytes: Uint8Array, name: string): Pushed | null {
+  let all;
+  try {
+    all = pkts(bytes);
+  } catch (error) {
+    return { kind: "refused", said: `its report is not pkt-lines: ${(error as Error).message}` };
+  }
+  const lines = all.map((p) => (p.kind === "data" ? decoder.decode(p.bytes).replace(/\n$/, "") : `(${p.kind})`));
+  const whole = lines.join("; ");
+  if (lines.length !== 3 || lines[2] !== "(flush)") return { kind: "refused", said: `its report is not one of a push of one ref: ${said(whole)}` };
+  if (lines[0] !== "unpack ok") return { kind: "refused", said: said(lines[0]!.replace(/^unpack /, "the pack was not taken: ")) };
+  if (lines[1] === `ok ${name}`) return null;
+  if (lines[1]!.startsWith(`ng ${name} `)) return { kind: "refused", said: said(lines[1]!.slice(`ng ${name} `.length)) };
+  return { kind: "refused", said: `its report names another ref: ${said(whole)}` };
+}
