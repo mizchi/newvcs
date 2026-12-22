@@ -401,8 +401,7 @@ export function dotName(name: string, long: string, short: string): boolean {
 export function nameOk(name: Uint8Array): boolean {
   if (name.length === 0 || name.includes(0)) return false;
   try {
-    const text = utf8.decode(name);
-    return partOk(text) && windowsOk(text);
+    return partAllowed(utf8.decode(name));
   } catch {
     return false;
   }

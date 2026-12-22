@@ -203,6 +203,27 @@ export function mirrorResume(s: MirrorStorage, ref: string, to: string, found: s
   return "started";
 }
 
+/// What following a ref needs of its mirror (`src/follow.ts`): where it goes, what Artifacts is
+/// known to have, whether a push of the mirror's is on its way, and why it stopped, if it did.
+export function mirrorFollowing(sql: Sql, ref: string): { to: string; sent: string | null; sending: boolean; stopped: Stopped | null } | null {
+  const m = configured(sql);
+  const row = m && ref !== COMM_REF ? sql.exec<Row>("SELECT ref, sent, sending_old, sending_to, due, stopped FROM mirror_refs WHERE ref = ?", ref).toArray()[0] : undefined;
+  if (!m || !row) return null;
+  return { to: m.name, sent: row.sent, sending: row.sending_to !== null, stopped: row.stopped ? (JSON.parse(row.stopped) as Stopped) : null };
+}
+
+/// A Git writer's commits taken in: Artifacts has the ref at `now`, which the nv ref has too. Only
+/// where nothing changed since following looked (the mirror's repository, `was`, no push of the
+/// mirror's on its way, and no stop but a ref found moved); the ref is due, so that what nv's
+/// writers pushed meanwhile goes on from there.
+export function mirrorFollowed(s: MirrorStorage, ref: string, to: string, was: string, now: string): boolean {
+  const seen = mirrorFollowing(s.sql, ref);
+  if (!seen || seen.to !== to || seen.sent !== was || seen.sending || (seen.stopped && seen.stopped.kind !== "diverged")) return false;
+  s.sql.exec("UPDATE mirror_refs SET sent = ?, stopped = NULL, due = 1 WHERE ref = ?", now, ref);
+  schedule(s);
+  return true;
+}
+
 /// One run of the mirror, as the alarm goes off: each due ref pushed, until a push is refused for
 /// being busy (the run ends, and the alarm is set for after `Retry-After` or a wait that doubles)
 /// or the pushes of one run are made. `held` is where the token is kept between runs; `told` is
