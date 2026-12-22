@@ -84,22 +84,30 @@ type Advertised = { refs: Map<string, string>; capabilities: Set<string> };
 
 /// The refs and capabilities of `info/refs?service=git-receive-pack`, protocol version 1.
 function advertised(bytes: Uint8Array): Advertised {
+  const ad = advertisedRefs(bytes, "git-receive-pack");
+  if (typeof ad === "string") throw new Answered({ kind: "refused", said: ad });
+  return ad;
+}
+
+/// The refs and capabilities of `info/refs?service=<service>`, protocol version 1, or what is
+/// wrong with it.
+export function advertisedRefs(bytes: Uint8Array, service: "git-receive-pack" | "git-upload-pack"): Advertised | string {
   let all;
   try {
     all = pkts(bytes);
   } catch (error) {
-    throw new Answered({ kind: "refused", said: `the refs it advertised are not pkt-lines: ${(error as Error).message}` });
+    return `the refs it advertised are not pkt-lines: ${(error as Error).message}`;
   }
   const lines = all.map((p) => (p.kind === "data" ? decoder.decode(p.bytes) : p.kind));
-  if (lines[0] !== "# service=git-receive-pack\n" || lines[1] !== "flush" || lines.at(-1) !== "flush" || lines.slice(2, -1).some((l) => l === "flush" || l === "delim")) {
-    throw new Answered({ kind: "refused", said: "it does not advertise refs as Git's receive-pack does" });
+  if (lines[0] !== `# service=${service}\n` || lines[1] !== "flush" || lines.at(-1) !== "flush" || lines.slice(2, -1).some((l) => l === "flush" || l === "delim")) {
+    return `it does not advertise refs as Git's ${service.slice(4)} does`;
   }
   const refs = new Map<string, string>();
   let capabilities = new Set<string>();
   for (const [i, l] of lines.slice(2, -1).entries()) {
     const [head, caps] = l.replace(/\n$/, "").split("\0", 2) as [string, string | undefined];
     const m = /^([0-9a-f]{40}) (\S+)$/.exec(head);
-    if (!m || (i === 0) !== (caps !== undefined)) throw new Answered({ kind: "refused", said: `a ref it advertised is not one: ${said(l).slice(0, 200)}` });
+    if (!m || (i === 0) !== (caps !== undefined)) return `a ref it advertised is not one: ${said(l).slice(0, 200)}`;
     if (caps !== undefined) capabilities = new Set(caps.split(" ").filter(Boolean));
     if (m[2] !== "capabilities^{}") refs.set(m[2]!, m[1]!);
   }

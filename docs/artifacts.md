@@ -229,10 +229,16 @@ is dropped, and nothing nv's writers committed is either.
   the checks a push is held to, in the one place they are made ("what
   comes from outside is checked where it comes in"). A commit that does
   not pass is not taken, and the ref is diverged as above. The making of
-  an nv commit from a Git commit's changes is the client's (`nv import`),
-  built into the Worker's WebAssembly as the merger is, not written a
-  second time. Two things it leans on are Git's, and a Worker has no Git
-  to ask:
+  an nv commit from a Git commit's changes was to be the client's (`nv
+  import`), built into the Worker's WebAssembly as the merger is. It is
+  not: what the client's import does beyond the two things below is
+  bound to its store and to Git's command line, and what is left (a
+  commit's parent, its changes, and the rest of Git's commit as it is)
+  is a few lines on the server. What keeps the two from drifting is the
+  check the client makes too: each commit made is worked out back to
+  Git's tree and Git's id by the server's own derivation, the one a
+  fetch and the mirror use, and is not taken unless both are Git's. Two
+  things it leans on are Git's, and a Worker has no Git to ask:
   - **The changes of each commit.** The client has them from
     `git log --raw` and `git diff-tree`. The Worker works them out
     itself, from the commit's tree and its first parent's, going only
@@ -549,6 +555,110 @@ and decide the questions above before the mirror is turned on.
      - A history that unpacks to more than 256 MiB, such as this
        repository's whole history, is more than one pack. It is fetched
        a part at a time, when following asks for it.
+
+   *Built, its second part* (`server/src/follow.ts`, the route
+   `POST /<owner>/<repo>/follow/<ref>`, and `server/test/follow.test.ts`):
+   a Git writer's fast-forward of a mirrored ref, taken in when asked.
+   - **Who asks:** the server's own key, and nobody else (403). There is
+     nothing yet that asks on its own: no queue consumer for `pushed`
+     events and no look at `listRefs()`; until there is, whoever deploys
+     the server calls the route, for instance from a scheduled job. A
+     ref the repository does not mirror is 404.
+   - **What it does:** looks at the ref in Artifacts (`upload-pack`'s
+     advertisement, with a token of the mirror's, read), and, where it
+     is not where the mirror left it (`sent`), fetches the pack of what
+     is past `sent` (`upload-pack` version 1, not thin, 32 MiB at most,
+     each request two minutes at most) and reads it whole with the pack
+     reader, held to 48 MiB unpacked here (`FOLLOW_LIMITS`), since every
+     object is kept until the pack is read to its end. The changes of its
+     commits are held to what a push may change (100,000 paths, of a
+     million parts: each directory on the way and the file's name), and
+     the entries of trees read on the way to them to 400,000, all counted
+     as they are worked out: a pack of a few hundred bytes whose
+     trees name each other twice over at each of twenty levels names a
+     million files, and is refused while it is read (409). Artifacts that
+     cannot be reached, or does not answer in time, is 503. From the
+     advertised tip back to `sent`, each commit has to be in the pack
+     and have one parent: a merge is refused (409, "more than one
+     parent"), and a line that does not reach `sent` (a history
+     rewritten, a ref set elsewhere) is refused as not a fast-forward
+     (409). A ref taken away in Artifacts is refused too.
+   - **nv's ref has to be where Artifacts was:** its tip's Git id is
+     `sent`. Where nv's writers pushed meanwhile, nothing is taken in
+     (409, "moved past"): that is the merge of the next part. Where nv's
+     tip already is Artifacts' (it was followed before), the answer is
+     `followed: 0`.
+   - **Making nv's commits:** each Git commit, oldest first, is an nv
+     commit of the one before, the changes `treeChanges` finds from its
+     parent's tree to its own, and the rest of Git's commit after the
+     parent line as it is. A content is the pack's, or one the
+     repository already has under that Git id (a file set back to what
+     it was is not in the pack); anything else is refused. Before
+     anything is sent on, the commit is worked out back to a Git tree
+     and a Git id (`Deriving.apply` and the commit's bytes), and both
+     have to be Git's: a tree nv would write otherwise (an entry of mode
+     100664, which nv records as 100644, or entries out of Git's order)
+     is refused (409, "not one nv gives back"), never taken under an id
+     nobody else has.
+   - **Landing:** through the push route itself, as a request of the
+     Worker to its own handler with the server's key: every commit and
+     content is checked there as every push is (a name no tree may have,
+     two names a case-folding file system takes for one, `.gitmodules`,
+     the sizes), and the push lands whole or not at all. It is a push
+     with `ff=1`: it lands only where its first commit stands on the
+     ref's tip, and is otherwise 409 `{ status: "moved" }`, never rebased
+     and never kept aside, since a rebase would give Git's commits other
+     ids. A refusal there is answered as 409 with its reason, and
+     nothing lands.
+   - **The mirror:** once landed, the ref's `sent` is Artifacts' tip, a
+     stop of `diverged` is cleared, and the ref is due, so that the next
+     run pushes on from there what nv's writers pushed after (a
+     fast-forward of the Git writer's tip). A run that read the ref
+     before a follow moved `sent`, and was waiting on Artifacts as it did,
+     writes nothing of what it was answered (it would have found the Git
+     writer's commit and stopped the ref as diverged): it looks again
+     from where the ref is now. A ref that stopped for
+     another reason (too large, refused) is not followed until it is
+     started again (409), and one with a push of the mirror's on its way
+     is answered 503.
+   - **What it costs,** through the Worker on node, the stand-in's `git
+     http-backend` answering, on a 4-core Linux VM (`node
+     test/follow-bench.ts <files> 5`, the median of five follows, each
+     commit an edit of one file):
+
+     | Tree | 1 commit | 10 commits | 100 commits |
+     | --- | --- | --- | --- |
+     | 1,000 files | 32 ms | 53 ms | 178 ms |
+     | 10,000 files | 43 ms | 99 ms | 438 ms |
+
+     Of one commit's 43 ms, 12 are the advertisement and 17 the fetch,
+     both `git http-backend` starting; reading the pack, working out the
+     commit and landing it are 5 to 7 ms each. A commit's cost grows
+     with how deep and how wide the directories it changes are (40
+     directories of 25 and of 250 files here), as the tree diff and the
+     derivation read each directory on the way to the file whole; not
+     with the files elsewhere. Remembering a name's check, as a path's
+     already was, took 100 commits on 10,000 files from 547 ms to 438.
+     Holding the changes to a budget, after, was measured in turns with
+     and without it, three times each: 441 to 539 ms with it, 452 to
+     469 ms without, a spread of the machine's rather than of the budget,
+     which is a subtraction for each tree read and each path changed.
+   - Not done, and open:
+     - Nothing asks on its own (above). A `pushed` event that comes
+       twice, or a look that comes after a follow, finds the ref
+       followed and does nothing.
+     - No key is handed a write token of Artifacts yet ([A ref has one
+       writer](#a-ref-has-one-writer-the-nv-server)): following is
+       built for the writer who has one anyway, and handing them out is
+       its own step.
+     - A Git history past what one follow holds (a 32 MiB pack, 48 MiB
+       unpacked, 100,000 paths changed, a million parts of them, or
+       400,000 entries of trees read,
+       a push of 32 MiB or of more commits than a push may have) is
+       refused as too large, not taken in a part at a time.
+     - A Git writer's file of mode 100664, or a tree in an order Git does
+       not write today, is refused, as above.
+     - Merges, and a ref both kinds of writer moved, are the next part.
 6. **The Worker taking Git's push**, if it is still needed.
 
 ## Given up, and open

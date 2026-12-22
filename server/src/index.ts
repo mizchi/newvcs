@@ -1,6 +1,6 @@
 // Routes to the repository's Durable Object:
 //
-//   POST /<owner>/<repo>/push/<ref>?after=N&commits=M[&stated=1][&z=1][&inline=B[&under=P...]]
+//   POST /<owner>/<repo>/push/<ref>?after=N&commits=M[&stated=1][&z=1][&ff=1][&inline=B[&under=P...]]
 //                                     body: frames, M commits (one if not said, 4,096 at most)
 //                                     each on the one before, then, with `stated`, what the pusher says of the
 //                                     paths it changes that merge by union (JSON, `Attested`),
@@ -13,7 +13,10 @@
 //                                        `nv sync` would merge it, and lands; the answer names them.
 //                                        With `inline`, a push that lands is answered as `since` is,
 //                                        less the contents the push sent. The commits it landed as
-//                                        sent come with their ids and no bytes
+//                                        sent come with their ids and no bytes. With `ff`, it lands
+//                                        only where its first commit stands on the tip, and is
+//                                        otherwise 409 `{ status: "moved", tip }`: not rebased, not
+//                                        kept aside (a Git writer's commits followed keep Git's ids)
 //   GET  /<owner>/<repo>/since/<ref>?after=N[&inline=B[&under=P...]]
 //                                     -> { tip, seq, since: the commits after N } | 404: 16 MiB
 //                                        of them at most, and then tip and seq are where the ref
@@ -119,7 +122,10 @@ import { MERGE_PUSH_LINES, mergeBytes, mergeLines, merging } from "./merger.ts";
 import compiledMerger from "./merger.wasm";
 import { ADOPT_NOTES, type Answer, type Attested, COMM_FORBIDDEN, COMM_PAGE, COMM_REFUSED, enough, EVENTS_PAGE, KINDS, type Landed, type May, type Need, PROMOTED, PROMOTED_ONLY, promotedOnly, PUSH_COMMITS_MAX, PUSH_PARTS_MAX, PUSH_PATHS_MAX, partsOf, SAY_MAX, SCOPE_PATHS, SCOPE_TTL, SCOPE_TTL_MAX, LOG_PAGE, Repo, type Placed, placedOf, type Spots, type Stated, type Step } from "./repo.ts";
 import { PACKED_MAX, asKept } from "./unpack.ts";
-import { MIRROR_NAME } from "./mirror.ts";
+import { MIRROR_NAME, transport as mirrorTransport } from "./mirror.ts";
+import { follow, NotFollowed } from "./follow.ts";
+import { reading as packReading } from "./packread.ts";
+import compiledPackreader from "./packreader.wasm";
 import { contentOf, read, readingOf, type Run, runsOf, SPAN_MAX, unpack } from "./bucket.ts";
 import { dirsOf, KIND_TREE, knownTree, MAX_FILES, MODE_DIR, MODE_GITLINK, scanTree, type Tree } from "./tree.ts";
 import { contentSaid, dotfile, pathSaid } from "./fsck.ts";
@@ -173,7 +179,7 @@ const DIR_BYTES_MAX = 16 << 20;
 /// `z=1` on a write of a content, was passed over, and a client that meant something by it was
 /// answered as if it had not said it).
 const PARAMETERS: Record<string, readonly string[]> = {
-  "POST push": ["after", "commits", "stated", "z", "inline", "under", "sending", "rule"],
+  "POST push": ["after", "commits", "stated", "z", "inline", "under", "sending", "rule", "ff"],
   "POST withdraw": ["sent", "sending"],
   "POST locate": [],
   "POST own": [],
@@ -208,6 +214,7 @@ const PARAMETERS: Record<string, readonly string[]> = {
   "GET comm": ["after", "number", "state", "kind"],
   "GET info": ["service"],
   "POST git-upload-pack": [],
+  "POST follow": [],
   "POST git-receive-pack": [],
 };
 
@@ -948,6 +955,8 @@ async function inlined(
 }
 
 const merger = merging(compiledMerger);
+/// The pack reader, compiled once for the isolate; each pack is read in an instance of its own.
+const readPack = packReading(compiledPackreader);
 
 
 /// A content as a push with `z` sends it: a byte that says how, and the content as it is (0) or
@@ -1337,7 +1346,7 @@ const worker = {
     if (sendingSaid !== null && !/^[0-9a-f]{32}$/.test(sendingSaid)) return json({ error: "`sending` names a sending of a push: 32 lowercase hex digits" }, 400);
     const sending = sendingSaid === null ? null : unhex(sendingSaid);
     // A switch is on or off, and nothing else (round 32: `stated=yes` was taken for off).
-    for (const flag of ["z", "stated"]) {
+    for (const flag of ["z", "stated", "ff"]) {
       const value = url.searchParams.get(flag);
       if (value !== null && value !== "0" && value !== "1") return json({ error: `\`${flag}\` is 1 or 0` }, 400);
     }
@@ -1655,6 +1664,38 @@ const worker = {
         const answer = json({ remote: handed.remote, token: handed.token, expires: handed.expires });
         answer.headers.set("cache-control", "no-store");
         return answer;
+      }
+      if (what === "follow") {
+        // A Git writer's push to the Artifacts repository the ref is mirrored to, taken in
+        // (`docs/artifacts.md`, "Following Git's writes"): a fast-forward of one line, landed
+        // through the push route itself.
+        if (request.method !== "POST") return json({ error: "a ref is followed with POST" }, 405);
+        if (!who.admin) return json({ error: "a ref is followed with the server's own key" }, 403);
+        const mirrored = await repo.mirrorFollowing(arg);
+        if (!mirrored) return json({ error: `\`${arg}\` is not a ref this repository mirrors to Artifacts` }, 404);
+        const admin = (given as { NV_ADMIN?: string }).NV_ADMIN ?? "";
+        const path = `/${encodeURIComponent(owner)}/${encodeURIComponent(repository)}/push/${arg.split("/").map(encodeURIComponent).join("/")}`;
+        try {
+          return json(
+            await follow({
+              repo,
+              r: readingOf(env, repo),
+              ref: arg,
+              mirror: mirrored,
+              target: async () => {
+                const handed = await repo.mirrorToken(null);
+                if (handed.kind !== "handed") throw new NotFollowed(handed.kind === "no binding" ? 503 : 409, `no token of the mirror's Artifacts repository: ${handed.kind}`);
+                return { url: handed.remote, token: handed.token, fetch: (r) => mirrorTransport.fetch(r) };
+              },
+              readPack,
+              land: (body, commits, after) =>
+                worker.fetch(new Request(`${url.origin}${path}?after=${after}&commits=${commits}&ff=1`, { method: "POST", headers: { authorization: `Bearer ${admin}` }, body }), given),
+            }),
+          );
+        } catch (error) {
+          if (error instanceof NotFollowed) return json({ error: error.message }, error.status);
+          throw error;
+        }
       }
       if (what === "mirror") {
         // What the mirror to Artifacts has sent, for whoever may read; set, taken back and started
@@ -1990,12 +2031,13 @@ const worker = {
             contents.forEach((c, i) => placed.push({ id: c.id, pack: packId, at: at[i]!, length: c.stored.length, ...(c.raw === undefined ? {} : { raw: c.raw }) }));
             await env.OBJECTS.put(`packs/${hex(packId)}`, pack);
           }
-          const result = await repo.push(arg, chain, after, placed, bearer, PAGE, sending, comm);
+          const result = await repo.push(arg, chain, after, placed, bearer, PAGE, sending, comm, url.searchParams.get("ff") === "1");
           // An `open.md` of a push to a ref under the rule `comm` is numbered as it lands: the
           // answer says each number, the same however often the push is sent.
           if (comm && (result.status === "updated" || result.status === "rebased")) {
             (result as Landed & { numbers?: Record<string, number> }).numbers = await repo.numbered(arg, Object.keys(comm).filter((p) => p.endsWith("/open.md")));
           }
+          if (result.status === "moved") return json(result, 409);
           if (result.status === "conflict" && attested && !comm) {
             const merged = await mergeOnServer(env, repo, arg, all.slice(0, count).map((bytes) => bytes.slice()), attested, after, bearer, sending);
             if (merged?.status === "withdrawn") return json(merged, 409);

@@ -29,7 +29,7 @@ import { foldChanged, LIVE, refoldLive, spellChange, spellSets, type Sql, unspel
 import { TAKEN_BACK } from "./body.ts";
 import { RPC_MAX, unframed } from "./steps.ts";
 import { blobId, objectId } from "./hash.ts";
-import { type ArtifactsLike, type Held, MIRROR_SCHEMA, mirrorDue, mirrorLanded, mirrorResume, mirrorRetire, mirrorRevokeStale, mirrorRun, mirrorSeen, mirrorSet, mirrorState, type MirrorStorage, mirrorToken, mirrorUnset, nextWake, type Stopped } from "./mirror.ts";
+import { type ArtifactsLike, type Held, MIRROR_SCHEMA, mirrorDue, mirrorFollowed, mirrorFollowing, mirrorLanded, mirrorResume, mirrorRetire, mirrorRevokeStale, mirrorRun, mirrorSeen, mirrorSet, mirrorState, type MirrorStorage, mirrorToken, mirrorUnset, nextWake, type Stopped } from "./mirror.ts";
 import { readingOf } from "./bucket.ts";
 import { COMM, COMM_REF, commChange, commFile, commPath, type CommFiles, type CommItem, fold, mergeFile, ulidOf } from "./comm.ts";
 
@@ -200,7 +200,9 @@ export type PushResult =
   | Landed
   | { status: "conflict"; commit: string; tip: string; paths: string[]; behind: number }
   | { status: "unknown-base"; tip: string | null }
-  | { status: "withdrawn" };
+  | { status: "withdrawn" }
+  /// Asked to land only on the ref's tip (`ff`), and the ref was elsewhere: nothing landed.
+  | { status: "moved"; tip: string | null };
 
 /// Who sent a push, and each of its commits as it was sent: what `accept` keeps beside a commit
 /// that lands as another, and asks declarations about.
@@ -819,6 +821,7 @@ export class Repo extends DurableObject<Env> {
     page = RPC_MAX,
     sending: Uint8Array | null = null,
     comm: CommFiles | null = null,
+    ff = false,
   ): PushResult {
     this.schema();
     const sql = this.ctx.storage.sql;
@@ -994,7 +997,13 @@ export class Repo extends DurableObject<Env> {
           { submitted: (i) => chain[i]!, asker, ...(comm ? { comm } : {}) },
         )));
       // A new ref starts wherever its first commit says.
-      if (!tip || !at || (parent && hex(parent) === hex(tip))) return accept(null, "updated", 0);
+      if (!tip || !at || (parent && hex(parent) === hex(tip))) {
+        if (ff && (!tip || !at)) return { status: "moved", tip: null };
+        return accept(null, "updated", 0);
+      }
+      // Asked to land on the tip and nowhere else (a Git writer's commits followed, which keep
+      // Git's ids): not rebased, not kept aside.
+      if (ff) return { status: "moved", tip: hex(tip) };
 
       // The ref has moved on. Where was it when this chain was started?
       let base = 0;
@@ -2785,6 +2794,18 @@ export class Repo extends DurableObject<Env> {
   mirrorState(): ReturnType<typeof mirrorState> {
     this.schema();
     return mirrorState(this.ctx.storage.sql as unknown as Sql);
+  }
+
+  /// What following `ref` needs of its mirror (`src/follow.ts`).
+  mirrorFollowing(ref: string): ReturnType<typeof mirrorFollowing> {
+    this.schema();
+    return mirrorFollowing(this.ctx.storage.sql as unknown as Sql, ref);
+  }
+
+  /// A Git writer's commits taken in: Artifacts has `ref` at `now`, where it had it at `was`.
+  mirrorFollowed(ref: string, to: string, was: string, now: string): boolean {
+    this.schema();
+    return mirrorFollowed(this.mirrorStore(), ref, to, was, now);
   }
 
   mirrorResume(ref: string, to: string, found: string | null): ReturnType<typeof mirrorResume> {
