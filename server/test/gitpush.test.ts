@@ -283,3 +283,11 @@ test("a part asked to be larger than PLAN_COMMITS is planned as PLAN_COMMITS", a
   // Sixty-four commits' root trees, and the one the oldest of them stands on.
   assert.ok(most <= PLAN_COMMITS + 1, `${most} trees were asked for at once`);
 });
+
+test("a push told to stop while its pack is sent ends the upload, and the ref is not moved", async () => {
+  const { at } = await nvPush("halt", "main", [[["a.txt", "a\n"], ["b.txt", "b\n"], ["c/d.txt", "d\n"]]]);
+  const path = bare("halt");
+  let parts = 0;
+  await assert.rejects(pushRef(reading("halt"), target("halt", []), "main", null, at.id!, { going: () => ++parts < 2 }));
+  assert.equal(git(["for-each-ref"], path), "");
+});

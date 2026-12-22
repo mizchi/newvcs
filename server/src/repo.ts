@@ -29,7 +29,7 @@ import { foldChanged, LIVE, refoldLive, spellChange, spellSets, type Sql, unspel
 import { TAKEN_BACK } from "./body.ts";
 import { RPC_MAX, unframed } from "./steps.ts";
 import { blobId, objectId } from "./hash.ts";
-import { type ArtifactsLike, type Held, MIRROR_SCHEMA, mirrorLanded, mirrorResume, mirrorRun, mirrorSet, mirrorState, type MirrorStorage, mirrorUnset, type Stopped } from "./mirror.ts";
+import { type ArtifactsLike, type Held, MIRROR_SCHEMA, mirrorLanded, mirrorResume, mirrorRun, mirrorSeen, mirrorSet, mirrorState, type MirrorStorage, mirrorUnset, type Stopped } from "./mirror.ts";
 import { readingOf } from "./bucket.ts";
 import { COMM, COMM_REF, commChange, commFile, commPath, type CommFiles, type CommItem, fold, mergeFile, ulidOf } from "./comm.ts";
 
@@ -535,8 +535,13 @@ export class Repo extends DurableObject<Env> {
   /// A push answered as one that landed before: said to be another sending's where its last commit
   /// was landed by sendings this one is not among. One nothing was noted of (the server's own, or
   /// a push that named no sending) is not said to be anyone's.
-  private whose(ref: string, sent: Uint8Array, sending: Uint8Array | null, result: PushResult): PushResult {
-    if (sending === null || (result.status !== "updated" && result.status !== "rebased")) return result;
+  private whose(ref: string, sent: Uint8Array, sending: Uint8Array | null, landed: PushResult): PushResult {
+    if (landed.status !== "updated" && landed.status !== "rebased") return landed;
+    // Answered again as it landed: with what its mirror stopped for, as the first answer had it,
+    // and the mirror's alarm set if it was lost.
+    const stopped = mirrorSeen(this.mirrorStore(), ref);
+    const result: PushResult = stopped ? { ...landed, mirror: { stopped } } : landed;
+    if (sending === null) return result;
     const by = this.ctx.storage.sql.exec<{ sending: ArrayBuffer }>("SELECT sending FROM sent_by WHERE ref = ? AND id = ?", ref, sent).toArray();
     if (by.length === 0 || by.some((row) => hex(new Uint8Array(row.sending)) === hex(sending))) return result;
     return { ...result, theirs: true };
@@ -2758,9 +2763,9 @@ export class Repo extends DurableObject<Env> {
     return mirrorState(this.ctx.storage.sql as unknown as Sql);
   }
 
-  mirrorResume(ref: string): boolean {
+  mirrorResume(ref: string, to: string, found: string | null): ReturnType<typeof mirrorResume> {
     this.schema();
-    return mirrorResume(this.mirrorStore(), ref);
+    return mirrorResume(this.mirrorStore(), ref, to, found);
   }
 
   /// The alarm: the mirror's run, the only thing it is set for.

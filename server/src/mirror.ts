@@ -41,7 +41,7 @@ export const transport: { fetch: (request: Request) => Promise<Response>; limits
 };
 
 export const MIRROR_SCHEMA = `
-  CREATE TABLE IF NOT EXISTS mirror (one INTEGER PRIMARY KEY CHECK (one = 1), name TEXT NOT NULL, alarm INTEGER, ran INTEGER NOT NULL, wait INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS mirror (one INTEGER PRIMARY KEY CHECK (one = 1), name TEXT NOT NULL, epoch TEXT NOT NULL, alarm INTEGER, ran INTEGER NOT NULL, wait INTEGER NOT NULL);
   CREATE TABLE IF NOT EXISTS mirror_refs (ref TEXT PRIMARY KEY, sent TEXT, sending_old TEXT, sending_to TEXT, due INTEGER NOT NULL, stopped TEXT) WITHOUT ROWID;
 `;
 
@@ -68,8 +68,13 @@ export type ArtifactsLike = {
 /// to storage, a log, an answer or the bucket.
 export type Held = { name: string; url: string; token: string; until: number } | null;
 
-function configured(sql: Sql): { name: string; alarm: number | null; ran: number; wait: number } | null {
-  return sql.exec<{ name: string; alarm: number | null; ran: number; wait: number }>("SELECT name, alarm, ran, wait FROM mirror").toArray()[0] ?? null;
+/// The mirror as set: where to, and `epoch`, which a mirror set to another repository, or taken
+/// back and set again, does not share with the one before. A run holds to the epoch it started in:
+/// once it is not the mirror's, the run sends nothing more and writes nothing of what it heard, so
+/// that what one Artifacts repository answered is never taken for another's.
+type Configured = { name: string; epoch: string; alarm: number | null; ran: number; wait: number };
+function configured(sql: Sql): Configured | null {
+  return sql.exec<Configured>("SELECT name, epoch, alarm, ran, wait FROM mirror").toArray()[0] ?? null;
 }
 
 /// How long past the time it was set for an alarm may be and still be taken for one that is to go
@@ -77,11 +82,12 @@ function configured(sql: Sql): { name: string; alarm: number | null; ran: number
 /// write and setting it), and is set again.
 const ALARM_LATE_MS = 60_000;
 
-/// The alarm, set for `at` (or as soon as the interval lets) where it is not set already.
-function schedule(s: MirrorStorage, at?: number): void {
-  const m = configured(s.sql);
-  if (!m || (m.alarm !== null && m.alarm > Date.now() - ALARM_LATE_MS)) return;
-  const when = at ?? Math.max(Date.now(), m.ran + MIRROR_EVERY_MS);
+/// The alarm, set where it is not set already, as soon as the interval lets; or, by a run that has
+/// to wait (`at`), set for then whatever was set while it ran: a push that landed meanwhile does
+/// not bring it forward, and neither does a `Retry-After` shorter than the interval.
+function schedule(s: MirrorStorage, at?: number, m: Configured | null = configured(s.sql)): void {
+  if (!m || (at === undefined && m.alarm !== null && m.alarm > Date.now() - ALARM_LATE_MS)) return;
+  const when = Math.max(at ?? 0, Date.now(), m.ran + MIRROR_EVERY_MS);
   s.sql.exec("UPDATE mirror SET alarm = ?", when);
   void s.setAlarm(when);
 }
@@ -91,13 +97,15 @@ function schedule(s: MirrorStorage, at?: number): void {
 export function mirrorSet(s: MirrorStorage, name: string, refs: string[]): void {
   const was = configured(s.sql);
   if (was && was.name !== name) s.sql.exec("DELETE FROM mirror_refs");
-  if (!was) s.sql.exec("INSERT INTO mirror (one, name, alarm, ran, wait) VALUES (1, ?, NULL, 0, 0)", name);
-  else s.sql.exec("UPDATE mirror SET name = ?", name);
+  if (!was) s.sql.exec("INSERT INTO mirror (one, name, epoch, alarm, ran, wait) VALUES (1, ?, ?, NULL, 0, 0)", name, crypto.randomUUID());
+  else if (was.name !== name) s.sql.exec("UPDATE mirror SET name = ?, epoch = ?, wait = 0", name, crypto.randomUUID());
   for (const ref of refs) markDue(s.sql, ref);
   schedule(s);
 }
 
-/// The mirror taken back: nothing is kept of it, and an alarm that goes off finds nothing to do.
+/// The mirror taken back: nothing is kept of it, and an alarm that goes off finds nothing to do. A
+/// run under way sends nothing more, and a pack it is sending is cut short (`going`); a push whose
+/// pack was sent whole before may still land.
 export function mirrorUnset(s: MirrorStorage): boolean {
   const was = configured(s.sql) !== null;
   s.sql.exec("DELETE FROM mirror");
@@ -113,35 +121,59 @@ function markDue(sql: Sql, ref: string): void {
 /// A ref moved: due, in the write that moved it, where the repository is mirrored. What its
 /// mirror stopped for, if it did, for the answer of the push.
 export function mirrorLanded(s: MirrorStorage, ref: string): Stopped | null {
-  if (ref === COMM_REF || !configured(s.sql)) return null;
+  const m = ref === COMM_REF ? null : configured(s.sql);
+  if (!m) return null;
   markDue(s.sql, ref);
-  schedule(s);
-  const stopped = s.sql.exec<{ stopped: string | null }>("SELECT stopped FROM mirror_refs WHERE ref = ?", ref).toArray()[0]?.stopped;
+  const stopped = stoppedOf(s.sql, ref);
+  // Due and not stopped: something is due.
+  if (!stopped) schedule(s, undefined, m);
+  return stopped;
+}
+
+function stoppedOf(sql: Sql, ref: string): Stopped | null {
+  const stopped = sql.exec<{ stopped: string | null }>("SELECT stopped FROM mirror_refs WHERE ref = ?", ref).toArray()[0]?.stopped;
   return stopped ? (JSON.parse(stopped) as Stopped) : null;
+}
+
+/// A push to the ref answered again, as it landed before: what its mirror stopped for, and the
+/// alarm set where something is due and the alarm was lost.
+export function mirrorSeen(s: MirrorStorage, ref: string): Stopped | null {
+  const m = ref === COMM_REF ? null : configured(s.sql);
+  if (!m) return null;
+  if (s.sql.exec("SELECT 1 FROM mirror_refs WHERE due = 1 AND stopped IS NULL LIMIT 1").toArray().length > 0) schedule(s, undefined, m);
+  return stoppedOf(s.sql, ref);
 }
 
 /// The mirror and each of its refs, or null where the repository is not mirrored.
 export function mirrorState(sql: Sql): { to: string; refs: Record<string, MirrorRef> } | null {
   const m = configured(sql);
   if (!m) return null;
-  const refs: Record<string, MirrorRef> = {};
-  for (const r of sql.exec<Row>("SELECT ref, sent, sending_old, sending_to, due, stopped FROM mirror_refs ORDER BY ref").toArray()) {
-    refs[r.ref] = { sent: r.sent, due: r.due === 1, stopped: r.stopped ? (JSON.parse(r.stopped) as Stopped) : null };
-  }
+  // Each ref an entry of its own, `__proto__` too.
+  const refs: Record<string, MirrorRef> = Object.fromEntries(
+    sql
+      .exec<Row>("SELECT ref, sent, sending_old, sending_to, due, stopped FROM mirror_refs ORDER BY ref")
+      .toArray()
+      .map((r) => [r.ref, { sent: r.sent, due: r.due === 1, stopped: r.stopped ? (JSON.parse(r.stopped) as Stopped) : null }]),
+  );
   return { to: m.name, refs };
 }
 
 /// A stopped ref's mirror started again, by the server's key: from where the ref was found, if it
 /// was found moved (the push from there is held to being a fast-forward), or from where it was.
-/// False where the ref is not mirrored or was not stopped.
-export function mirrorResume(s: MirrorStorage, ref: string): boolean {
+/// The key names the stop it looked at: the Artifacts repository (`to`), and for a ref found moved,
+/// what it was found at (`found`, or "none" where it was taken away). A stop other than that one,
+/// of another repository the mirror was set to since or found at another commit, is not started.
+export function mirrorResume(s: MirrorStorage, ref: string, to: string, found: string | null): "started" | "not stopped" | "another stop" {
+  const m = configured(s.sql);
   const row = s.sql.exec<Row>("SELECT ref, sent, sending_old, sending_to, due, stopped FROM mirror_refs WHERE ref = ?", ref).toArray()[0];
-  if (!row?.stopped) return false;
+  if (!m || !row?.stopped) return "not stopped";
   const stopped = JSON.parse(row.stopped) as Stopped;
+  if (m.name !== to) return "another stop";
+  if (stopped.kind === "diverged" && (found === null || (stopped.found ?? "none") !== found)) return "another stop";
   const sent = stopped.kind === "diverged" ? stopped.found : row.sent;
   s.sql.exec("UPDATE mirror_refs SET sent = ?, sending_old = NULL, sending_to = NULL, stopped = NULL, due = 1 WHERE ref = ?", sent, ref);
   schedule(s);
-  return true;
+  return "started";
 }
 
 /// One run of the mirror, as the alarm goes off: each due ref pushed, until a push is refused for
@@ -158,6 +190,7 @@ export async function mirrorRun(
   const m = configured(s.sql);
   if (!m) return;
   s.sql.exec("UPDATE mirror SET alarm = NULL, ran = ?", Date.now());
+  const going = () => configured(s.sql)?.epoch === m.epoch;
   let waitFor: number | null = null;
   const backoff = () => Math.min(MIRROR_WAIT_MAX_MS, m.wait > 0 ? 2 * m.wait : MIRROR_WAIT_FIRST_MS);
   let pushes = 0;
@@ -166,8 +199,8 @@ export async function mirrorRun(
     const refs = s.sql.exec<{ ref: string }>("SELECT ref FROM mirror_refs WHERE due = 1 AND stopped IS NULL ORDER BY ref").toArray();
     for (const { ref } of refs) {
       for (;;) {
-        if (pushes >= MIRROR_PUSHES_PER_RUN) break;
-        const step = await pushOnce(s, r, target, ref, told);
+        if (pushes >= MIRROR_PUSHES_PER_RUN || !going()) break;
+        const step = await pushOnce(s, r, target, ref, going, (body) => told({ ...body, to: m.name }));
         pushes += step.pushed ? 1 : 0;
         if (step.wait !== undefined) {
           waitFor = step.wait ?? backoff();
@@ -178,11 +211,14 @@ export async function mirrorRun(
       if (waitFor !== null || pushes >= MIRROR_PUSHES_PER_RUN) break;
     }
   } catch (error) {
+    // Set elsewhere or taken back meanwhile: the mirror as it is now has its own alarm.
+    if (!going()) return;
     // Nothing is known of what happened (a token not minted, a push that threw): it is asked again
     // after a wait, and `sending`, if it was written, says what to look for.
     console.error(`the mirror to ${m.name} did not run: ${(error as Error).message}`);
     waitFor = backoff();
   }
+  if (!going()) return;
   if (waitFor !== null) {
     s.sql.exec("UPDATE mirror SET wait = ?", waitFor);
     schedule(s, Date.now() + waitFor);
@@ -219,6 +255,7 @@ async function pushOnce(
   r: Reading,
   target: Target,
   ref: string,
+  going: () => boolean,
   told: (body: Record<string, unknown>) => void,
 ): Promise<{ pushed: boolean; again?: boolean; wait?: number | null }> {
   const sql = s.sql;
@@ -236,11 +273,15 @@ async function pushOnce(
   let sent = false;
   const pushed: Pushed = await pushRef(r, target, ref, row.sent, new Uint8Array(at.tip), {
     limits: transport.limits,
+    going,
     sending: async (old, to) => {
+      if (!going()) throw new Stopping();
       sql.exec("UPDATE mirror_refs SET sending_old = ?, sending_to = ? WHERE ref = ?", old, to, ref);
       sent = true;
     },
   });
+  // What this Artifacts repository answered is not the mirror's to write, once it is set elsewhere.
+  if (!going()) throw new Stopping();
   switch (pushed.kind) {
     case "ok": {
       // Due no more only where the ref has not moved since the run looked.
@@ -261,9 +302,16 @@ async function pushOnce(
     case "refused":
       return stop({ kind: "refused", said: pushed.said });
     case "unavailable":
-      // An answer that says the push was not taken lets `sending` go; no answer at all keeps it,
-      // to be looked for in the next run.
-      if (pushed.status !== 0) sql.exec("UPDATE mirror_refs SET sending_old = NULL, sending_to = NULL WHERE ref = ?", ref);
+      // `sending` is kept: busy may be the answer to the advertisement, which says nothing of a push
+      // sent before, and a gateway's busy answer to a push does not say Git did not take it. The
+      // next advertisement says: at `sent`, the push is sent again; at `sending`, it landed.
       return { pushed: sent, wait: pushed.retryAfter === null ? null : Math.min(MIRROR_RETRY_AFTER_MAX_MS, pushed.retryAfter * 1000) };
+  }
+}
+
+/// A run of a mirror that was set elsewhere or taken back while it ran.
+class Stopping extends Error {
+  constructor() {
+    super("the mirror was set elsewhere or taken back");
   }
 }

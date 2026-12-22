@@ -32,6 +32,9 @@ const run = (name: string) => {
   (object(name) as unknown as { ctx: { storage: { alarm: number | null } } }).ctx.storage.alarm = null;
   return (object(name) as unknown as { alarm(): Promise<void> }).alarm();
 };
+const sqlOf = (name: string) => (object(name) as unknown as { ctx: { storage: { sql: { exec(q: string, ...a: unknown[]): { toArray(): Record<string, unknown>[] } } } } }).ctx.storage.sql;
+/// When the last run started.
+const ran = (name: string) => sqlOf(name).exec("SELECT ran FROM mirror").toArray()[0]!.ran as number;
 /// A key of the repository that may read it, and nothing more.
 const reader = async (name: string) => `Bearer ${((await (await ask(`/o/${name}/keys/reader?may=read`, { method: "POST" })).json()) as { key: string }).key}`;
 const posts = () => asked.filter((a) => a.method === "POST").length;
@@ -54,7 +57,7 @@ test("a push that lands makes its ref due, and the run pushes it to the Artifact
   const at = Date.now();
   const second = await nvPush("one", "main", [[["b.txt", "b\n"]]], first.at);
   assert.equal((await state("one")).refs.main!.due, true);
-  assert.ok(alarm("one")! >= at, `${alarm("one")} is before ${at}`);
+  assert.ok(alarm("one")! >= ran("one") + mirror.MIRROR_EVERY_MS, `${alarm("one")} is less than a second after the run at ${ran("one")}`);
   assert.ok(alarm("one")! <= at + mirror.MIRROR_EVERY_MS + 50);
   await run("one");
   assert.equal(git(["rev-parse", "main"], path), await shaOf("one", second.at.id));
@@ -137,7 +140,7 @@ test("a ref somebody else moved, even back to an older commit of nv's, is diverg
   assert.equal(git(["rev-parse", "main"], path), older);
   const s = (await state("back")).refs.main!;
   assert.deepEqual(s.stopped, { kind: "diverged", found: older });
-  assert.ok((await events("back")).some((e) => e.kind === "mirror" && e.ref === "main" && (e.stopped as { kind: string }).kind === "diverged"));
+  assert.ok((await events("back")).some((e) => e.kind === "mirror" && e.ref === "main" && e.to === "back" && (e.stopped as { kind: string }).kind === "diverged"));
   // The push answer says so too, and a run while it is stopped pushes nothing.
   const after = await nvPush("back", "main", [[["d.txt", "d\n"]]], more.at);
   assert.deepEqual((after.answer.mirror as { stopped: unknown }).stopped, { kind: "diverged", found: older });
@@ -146,9 +149,16 @@ test("a ref somebody else moved, even back to an older commit of nv's, is diverg
 
   // Only the server's key starts it again, from where the ref was found.
   const read = await reader("back");
-  assert.equal((await ask(`/o/back/mirror/main`, { method: "POST", headers: { authorization: read } })).status, 403);
+  assert.equal((await ask(`/o/back/mirror/main?to=back&found=${older}`, { method: "POST", headers: { authorization: read } })).status, 403);
   assert.equal((await ask(`/o/back/mirror/all`, { headers: { authorization: read } })).status, 200);
-  assert.equal((await ask(`/o/back/mirror/main`, { method: "POST" })).status, 200);
+  // It names the destination and the commit found there, as the server's key saw them: a stop
+  // other than the one looked at is not started again.
+  assert.equal((await ask(`/o/back/mirror/main`, { method: "POST" })).status, 400);
+  assert.equal((await ask(`/o/back/mirror/main?to=elsewhere&found=${older}`, { method: "POST" })).status, 409);
+  assert.equal((await ask(`/o/back/mirror/main?to=back&found=${"0".repeat(40)}`, { method: "POST" })).status, 409);
+  assert.equal((await ask(`/o/back/mirror/main?to=back&found=none`, { method: "POST" })).status, 409);
+  assert.ok((await state("back")).refs.main!.stopped);
+  assert.equal((await ask(`/o/back/mirror/main?to=back&found=${older}`, { method: "POST" })).status, 200);
   await run("back");
   assert.equal(git(["rev-parse", "main"], path), await shaOf("back", after.at.id));
   assert.deepEqual((await state("back")).refs.main, { sent: git(["rev-parse", "main"], path), due: false, stopped: null });
@@ -215,4 +225,125 @@ test("an alarm written down and never set, the object killed before it was, is s
   assert.ok(alarm("lapsed") !== null);
   await run("lapsed");
   assert.equal(git(["rev-parse", "main"], path), await shaOf("lapsed", more.at.id));
+});
+
+test("a busy answer to the advertisement after a lost answer keeps what was sent: the next run finds it landed", async () => {
+  const path = bare("adlost");
+  await nvPush("adlost", "main", [[["a.txt", "a\n"]]]);
+  await on("adlost");
+  answer = async (request, real) => {
+    const r = await real(request);
+    if (request.method === "POST") throw new Error("the connection was reset");
+    return r;
+  };
+  await run("adlost");
+  answer = async () => new Response("busy", { status: 503 });
+  await run("adlost");
+  answer = null;
+  await run("adlost");
+  assert.deepEqual((await state("adlost")).refs.main, { sent: git(["rev-parse", "main"], path), due: false, stopped: null });
+});
+
+test("Retry-After: 0 is no sooner than a second after the run", async () => {
+  bare("zero");
+  await nvPush("zero", "main", [[["a.txt", "a\n"]]]);
+  await on("zero");
+  answer = async () => new Response("busy", { status: 503, headers: { "retry-after": "0" } });
+  await run("zero");
+  answer = null;
+  assert.ok(alarm("zero")! >= ran("zero") + mirror.MIRROR_EVERY_MS, `${alarm("zero")} vs ${ran("zero")}`);
+});
+
+test("a push that lands while a run waits on a busy Artifacts does not hold the run to sooner than Retry-After", async () => {
+  bare("late");
+  const first = await nvPush("late", "main", [[["a.txt", "a\n"]]]);
+  await on("late");
+  answer = async () => {
+    await nvPush("late", "main", [[["b.txt", "b\n"]]], first.at);
+    return new Response("busy", { status: 503, headers: { "retry-after": "30" } });
+  };
+  const at = Date.now();
+  await run("late");
+  answer = null;
+  assert.ok(alarm("late")! >= at + 30_000, `${alarm("late")} is sooner than ${at + 30_000}`);
+});
+
+test("a ref named `all` is started again like any other", async () => {
+  const path = bare("refall");
+  await nvPush("refall", "all", [[["a.txt", "a\n"]]]);
+  await on("refall");
+  git(["update-ref", "refs/heads/all", git(["commit-tree", "4b825dc642cb6eb9a060e54bf8d69288fbee4904", "-m", "theirs"], path)], path);
+  await run("refall");
+  const found = (await state("refall")).refs.all!.stopped as { found: string };
+  assert.equal((await ask(`/o/refall/mirror/all?to=refall&found=${found.found}`, { method: "POST" })).status, 200);
+  assert.equal((await state("refall")).refs.all!.stopped, null);
+});
+
+test("a ref named `__proto__` is in the mirror's state like any other", async () => {
+  bare("proto");
+  await nvPush("proto", "__proto__", [[["a.txt", "a\n"]]]);
+  await on("proto");
+  assert.deepEqual(Object.keys((await state("proto")).refs), ["__proto__"]);
+});
+
+test("a mirror set elsewhere while a run talks to Artifacts: the run sends nothing more, and what it heard is not taken for the new one", async () => {
+  bare("from");
+  bare("to");
+  await nvPush("from", "main", [[["a.txt", "a\n"]]]);
+  await on("from");
+  // Retargeted while the advertisement is asked: no push is sent to the old one.
+  answer = async (request, real) => {
+    if (request.method === "GET") await ask(`/o/from/mirror/all?to=to`, { method: "PUT" });
+    return real(request);
+  };
+  let pushedBefore = posts();
+  await run("from");
+  assert.equal(posts() - pushedBefore, 0);
+  assert.deepEqual((await state("from")).refs.main, { sent: null, due: true, stopped: null });
+
+  // Retargeted while the push is answered: the answer is the old one's, not the new one's.
+  await ask(`/o/from/mirror/all?to=from`, { method: "PUT" });
+  answer = async (request, real) => {
+    const r = await real(request);
+    if (request.method === "POST") await ask(`/o/from/mirror/all?to=to`, { method: "PUT" });
+    return r;
+  };
+  pushedBefore = posts();
+  await run("from");
+  answer = null;
+  assert.equal(posts() - pushedBefore, 1);
+  assert.deepEqual((await state("from")).refs.main, { sent: null, due: true, stopped: null });
+
+  // Taken back while the advertisement is asked: nothing sent, nothing kept.
+  answer = async (request, real) => {
+    if (request.method === "GET") await ask(`/o/from/mirror/all`, { method: "DELETE" });
+    return real(request);
+  };
+  pushedBefore = posts();
+  await run("from");
+  answer = null;
+  assert.equal(posts() - pushedBefore, 0);
+  assert.equal((await ask(`/o/from/mirror/all`)).status, 404);
+});
+
+test("a push sent again after its answer was lost says the mirror stopped, and sets an alarm that was lost", async () => {
+  const path = bare("replay");
+  const first = await nvPush("replay", "main", [[["a.txt", "a\n"]]]);
+  await on("replay");
+  await run("replay");
+  git(["update-ref", "refs/heads/main", git(["commit-tree", "4b825dc642cb6eb9a060e54bf8d69288fbee4904", "-m", "theirs"], path)], path);
+  const second = await nvPush("replay", "main", [[["b.txt", "b\n"]]], first.at);
+  await run("replay");
+  assert.ok((await state("replay")).refs.main!.stopped);
+  const again = await nvPush("replay", "main", [[["b.txt", "b\n"]]], first.at);
+  assert.equal(again.answer.commit, second.answer.commit);
+  assert.ok((again.answer.mirror as { stopped: unknown } | undefined)?.stopped, JSON.stringify(again.answer));
+
+  // Started again, and the alarm lost: a push sent again sets it.
+  const found = (await state("replay")).refs.main!.stopped as { found: string };
+  assert.equal((await ask(`/o/replay/mirror/main?to=replay&found=${found.found}`, { method: "POST" })).status, 200);
+  sqlOf("replay").exec("UPDATE mirror SET alarm = ?", Date.now() - 2 * 60_000);
+  (object("replay") as unknown as { ctx: { storage: { alarm: number | null } } }).ctx.storage.alarm = null;
+  await nvPush("replay", "main", [[["b.txt", "b\n"]]], first.at);
+  assert.ok(alarm("replay") !== null);
 });

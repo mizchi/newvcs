@@ -84,7 +84,7 @@
 //
 //   PUT    /<owner>/<repo>/mirror/all?to=<name>   -> the mirror: every ref but `comm` due   (NV_ADMIN only)
 //   DELETE /<owner>/<repo>/mirror/all             -> 204 | 404                           (NV_ADMIN only)
-//   POST   /<owner>/<repo>/mirror/<ref>           -> the mirror: that stopped ref started again (NV_ADMIN only)
+//   POST   /<owner>/<repo>/mirror/<ref>?to=<name>[&found=<sha|none>] -> that stopped ref started again (NV_ADMIN only)
 //   GET    /<owner>/<repo>/mirror/all             -> { to, refs: { <ref>: { sent, due, stopped } } } | 404
 //
 // where the key may also come as the password of Basic, and its lack is a 401 that asks for one.
@@ -1649,9 +1649,16 @@ const worker = {
           return json(await repo.mirrorState());
         }
         if (arg === "all" && request.method === "DELETE") return (await repo.mirrorUnset()) ? new Response(null, { status: 204 }) : json({ error: "this repository is not mirrored" }, 404);
-        if (arg !== "all" && request.method === "POST") {
+        // Any ref, `all` too: POST is only ever the start of a ref again.
+        if (request.method === "POST") {
           if (!refOk(arg)) return json({ error: "that is not a name for a ref" }, 400);
-          return (await repo.mirrorResume(arg)) ? json(await repo.mirrorState()) : json({ error: `the mirror of \`${arg}\` has not stopped` }, 404);
+          const to = url.searchParams.get("to");
+          const found = url.searchParams.get("found");
+          if (to === null) return json({ error: "a ref's mirror is started again naming where it goes (`to`) and, where it was found moved, at what (`found`: an id, or `none`)" }, 400);
+          const started = await repo.mirrorResume(arg, to, found);
+          if (started === "not stopped") return json({ error: `the mirror of \`${arg}\` has not stopped` }, 404);
+          if (started === "another stop") return json({ error: `the mirror of \`${arg}\` stopped otherwise than \`to\` and \`found\` say: look at it again` }, 409);
+          return json(await repo.mirrorState());
         }
         return json({ error: "the mirror is `mirror/all` (GET, PUT ?to=, DELETE) and `mirror/<ref>` (POST, to start it again)" }, 405);
       }

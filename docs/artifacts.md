@@ -373,39 +373,51 @@ and decide the questions above before the mirror is turned on.
      `DELETE` of it stops the mirror and forgets what it knew. `POST
      /<o>/<r>/mirror/<ref>` starts a stopped ref again. All three take
      the server's own key alone. `GET /<o>/<r>/mirror/all`, by any key
-     that reads, gives each ref's `sent`, `due` and `stopped`.
+     that reads, gives each ref's `sent`, `due` and `stopped`. A ref is
+     started again naming the stop that was looked at: `to`, the
+     Artifacts repository, and for a diverged ref `found`, the commit it
+     was found at (or `none`). Another stop, of a repository the mirror
+     was set to since or at another commit, is a 409 and stays stopped.
+   - A mirror set to another repository, or taken back, ends the run
+     under way: each mirror has an epoch, and a run that finds it is no
+     longer the mirror's sends nothing more, cuts short a pack it is
+     sending, and writes nothing of what it heard. A pack sent whole
+     before may still land in the old repository.
    - The repository's object keeps `sent`, `sending` and `due` for each
      ref, and `stopped` with why. The push that lands a ref marks it due
      in the transaction that moves it. The object's alarm is set once
      that transaction is done, no sooner than a second after the last
      run, and not again while one is set: a push during a wait for
-     `Retry-After` does not bring the run forward.
+     `Retry-After` does not bring the run forward, and a run that has to
+     wait moves an alarm a push set while it ran.
    - A run pushes each due ref with the push client, at most eight
      pushes a run (`MIRROR_PUSHES_PER_RUN`); a history cut at a push's
      limits goes on in the next run. A ref that moved while it was
      pushed stays due.
    - A push whose answer was lost keeps `sending`, and the next run
      takes the ref as landed when the advertisement shows the commit
-     `sending` names, pushing nothing again. A ref found anywhere else,
+     `sending` names, pushing nothing again. A busy answer keeps
+     `sending` too: it may be the advertisement's, which says nothing of
+     the push before. A ref found anywhere else,
      an older commit of nv's included, is *diverged*. A commit past a
      push's limits by itself, and a refusal, stop the ref too. Each
      stop is an event (`mirror`, which `nv team events` prints with its
      reason), and the answer of each push to the ref says it
-     (`mirror.stopped`). Started again, a diverged ref goes on from
+     (`mirror.stopped`), and so does the answer to a push sent again
+     after its answer was lost. Started again, a diverged ref goes on from
      where it was found, which the push client holds to a fast-forward.
    - A busy, limited or timed-out Artifacts is asked again after
-     `Retry-After` (an hour at most), or after a wait that starts at a
-     second and doubles to ten minutes. An answer that says the push
-     was not taken lets `sending` go; no answer at all keeps it.
+     `Retry-After` (a second at least and an hour at most), or after a
+     wait that starts at a second and doubles to ten minutes.
    - The write token is minted through the binding for an hour, held in
      the object's memory alone, and minted again a minute before it
      expires.
    - An alarm written down and never set (the object killed between the
-     write and setting it) is set again by the next push once it is a
-     minute overdue.
+     write and setting it) is set again by the next push, or the same
+     push sent again, once it is a minute overdue.
    - What it costs a push, measured on node in this container (4 cores),
-     2026-12-22: the mirror's own step (`mirrorLanded`) is 11–14 µs
-     where the repository is not mirrored and 42–56 µs where it is, on
+     2026-12-22: the mirror's own step (`mirrorLanded`) is 10–17 µs
+     where the repository is not mirrored and 36–56 µs where it is, on
      pushes of one commit of one content that take 1.3–1.7 ms through
      the Worker (`server/test/mirror-bench.ts`), whose medians with the
      mirror on and off differ by less than their noise. Not measured on
