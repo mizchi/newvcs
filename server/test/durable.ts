@@ -74,6 +74,18 @@ export function storage() {
   return {
     db,
     sql,
+    /// When the object's alarm goes off, or null: set and taken back as the runtime's is. The
+    /// tests call `alarm()` themselves.
+    alarm: null as number | null,
+    async getAlarm(): Promise<number | null> {
+      return this.alarm;
+    },
+    async setAlarm(at: number | Date): Promise<void> {
+      this.alarm = typeof at === "number" ? at : at.getTime();
+    },
+    async deleteAlarm(): Promise<void> {
+      this.alarm = null;
+    },
     transactionSync<T>(fn: () => T): T {
       const name = `t${depth++}`;
       db.exec(`SAVEPOINT ${name}`);

@@ -45,6 +45,9 @@ export type PushOptions = {
   /// Told the old value and the commit the ref is about to be moved to, before the push is sent,
   /// and only if it is (`sending`, `docs/artifacts.md`).
   sending?: (old: string | null, to: string) => Promise<void>;
+  /// Asked before each part of the pack is sent: false ends the upload there, before its last
+  /// byte, so that Git takes none of it, and the push throws.
+  going?: () => boolean;
 };
 
 const ZEROS = "0".repeat(40);
@@ -234,6 +237,10 @@ export async function pushRef(r: Reading, to: Target, ref: string, old: string |
         if (!headSent) {
           headSent = true;
           return controller.enqueue(head);
+        }
+        if (options.going && !options.going()) {
+          await parts.return(undefined);
+          return controller.error(new Error("the push was stopped while its pack was sent"));
         }
         const { done, value } = await parts.next();
         if (done) controller.close();
