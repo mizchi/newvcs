@@ -18,7 +18,7 @@ import { cat, commitShas, Deriving, FLUSH, gitHash, pkt, type Reading } from "./
 import { advertisedRefs, type Target } from "./gitpush.ts";
 import { blobId } from "./hash.ts";
 import { type GitObject, PackRefusal, type reading as packReading } from "./packread.ts";
-import { PUSH_PATHS_MAX } from "./repo.ts";
+import { PUSH_PARTS_MAX, PUSH_PATHS_MAX } from "./repo.ts";
 import { TooManyChanges, treeChanges } from "./treediff.ts";
 import { MODE_DIR, MODE_GITLINK } from "./tree.ts";
 
@@ -29,10 +29,10 @@ export const FOLLOW_PACK_MAX = 32 << 20;
 /// read to its end, so the pack reader's own limit (256 MiB) is lowered here. With the pack (32 MiB)
 /// and the push made of it (32 MiB), that is what a Worker's 128 MB has room for, less what the
 /// reader takes to make a delta; the deployment check may lower it (`docs/artifacts.md`).
-/// And what the changes of its commits may come to: as many paths as a push may change, and
-/// entries of trees read on the way to them, so that a small pack of trees that name each other
+/// And what the changes of its commits may come to: as many paths as a push may change, with as
+/// many parts as a push's paths may have, and entries of trees read on the way to them, so that a small pack of trees that name each other
 /// many times over is refused while it is read, not once its millions of paths are listed.
-export const FOLLOW_LIMITS = { unpacked: 48 << 20, paths: PUSH_PATHS_MAX, entries: 4 * PUSH_PATHS_MAX };
+export const FOLLOW_LIMITS = { unpacked: 48 << 20, paths: PUSH_PATHS_MAX, parts: PUSH_PARTS_MAX, entries: 4 * PUSH_PATHS_MAX };
 /// How long one request to Artifacts, and the reading of its answer, is waited for.
 export const FOLLOW_WAIT_MS = 120_000;
 
@@ -191,14 +191,14 @@ export async function takeIn(r: Reading, objects: Map<string, GitObject>, sent: 
 
   const commits: Uint8Array[] = [];
   const contents = new Map<string, Uint8Array>();
-  const budget = { paths: FOLLOW_LIMITS.paths, entries: FOLLOW_LIMITS.entries };
+  const budget = { paths: FOLLOW_LIMITS.paths, parts: FOLLOW_LIMITS.parts, entries: FOLLOW_LIMITS.entries };
   let parentTree = hex(base.tree);
   let parent = on;
   let parentSha = sent;
   for (const { sha, commit } of line) {
     const raw = await treeChanges(treeOf, parentTree, commit.tree, budget).catch((error: unknown) => {
       if (error instanceof TooManyChanges) {
-        throw new NotFollowed(409, `the commits from ${sent} to ${found} change more than ${FOLLOW_LIMITS.paths.toLocaleString("en-US")} paths, or read more than ${FOLLOW_LIMITS.entries.toLocaleString("en-US")} entries of trees on the way to them: a history this large is not taken in at once`);
+        throw new NotFollowed(409, `the commits from ${sent} to ${found} change more than ${FOLLOW_LIMITS.paths.toLocaleString("en-US")} paths, of more than ${FOLLOW_LIMITS.parts.toLocaleString("en-US")} parts (each directory on the way and the file's name), or read more than ${FOLLOW_LIMITS.entries.toLocaleString("en-US")} entries of trees on the way to them: a history this large is not taken in at once`);
       }
       throw error instanceof NotFollowed ? error : new NotFollowed(409, `${sha}: ${(error as Error).message}`);
     });

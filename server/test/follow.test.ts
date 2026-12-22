@@ -350,3 +350,30 @@ test("a mirror run that looked before a follow landed does not stop the ref it f
   }
   assert.deepEqual((await state("race")).refs.main, { sent: gitTip, due: false, stopped: null });
 });
+
+test("paths deep enough to have more parts than a push may are refused while their changes are worked out", async () => {
+  const { path } = await mirrored("deep");
+  const before = await tipOf("deep");
+  const work = writer(path);
+  // Fifty files under thirty directories: few entries, and 1,550 parts to their paths.
+  const blob = execFileSync("git", ["hash-object", "-w", "--stdin"], { cwd: work, input: "x\n", encoding: "utf8", timeout: 60_000 }).trim();
+  const files = Array.from({ length: 50 }, (_, i) => `100644 blob ${blob}\tf${i}\n`).join("");
+  let tree = execFileSync("git", ["mktree"], { cwd: work, input: files, encoding: "utf8", timeout: 60_000 }).trim();
+  for (let level = 0; level < 30; level++) tree = execFileSync("git", ["mktree"], { cwd: work, input: `040000 tree ${tree}\td\n`, encoding: "utf8", timeout: 60_000 }).trim();
+  const listed = git(["ls-tree", "HEAD"], work);
+  const top = execFileSync("git", ["mktree"], { cwd: work, input: `${listed}\n040000 tree ${tree}\tdeep\n`, encoding: "utf8", timeout: 60_000 }).trim();
+  const made = execFileSync("git", ["commit-tree", top, "-p", "HEAD", "-m", "deep"], { cwd: work, env: GIT_ENV, encoding: "utf8", timeout: 60_000 }).trim();
+  git(["push", "-q", "origin", `${made}:main`], work);
+  const limits = follow_.FOLLOW_LIMITS;
+  const kept = limits.parts;
+  limits.parts = 1_000;
+  try {
+    const r = await follow("deep");
+    assert.equal(r.status, 409, await r.clone().text());
+    assert.match(((await r.json()) as { error: string }).error, /parts/);
+    assert.deepEqual(await tipOf("deep"), before);
+  } finally {
+    limits.parts = kept;
+  }
+  assert.equal((await follow("deep")).status, 200);
+});

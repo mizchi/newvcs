@@ -571,9 +571,10 @@ and decide the questions above before the mirror is turned on.
      each request two minutes at most) and reads it whole with the pack
      reader, held to 48 MiB unpacked here (`FOLLOW_LIMITS`), since every
      object is kept until the pack is read to its end. The changes of its
-     commits are held to what a push may change (100,000 paths), and the
-     entries of trees read on the way to them to four times that, both
-     counted as they are worked out: a pack of a few hundred bytes whose
+     commits are held to what a push may change (100,000 paths, of a
+     million parts: each directory on the way and the file's name), and
+     the entries of trees read on the way to them to 400,000, all counted
+     as they are worked out: a pack of a few hundred bytes whose
      trees name each other twice over at each of twenty levels names a
      million files, and is refused while it is read (409). Artifacts that
      cannot be reached, or does not answer in time, is 503. From the
@@ -651,7 +652,8 @@ and decide the questions above before the mirror is turned on.
        built for the writer who has one anyway, and handing them out is
        its own step.
      - A Git history past what one follow holds (a 32 MiB pack, 48 MiB
-       unpacked, 100,000 paths changed or 400,000 entries of trees read,
+       unpacked, 100,000 paths changed, a million parts of them, or
+       400,000 entries of trees read,
        a push of 32 MiB or of more commits than a push may have) is
        refused as too large, not taken in a part at a time.
      - A Git writer's file of mode 100664, or a tree in an order Git does
