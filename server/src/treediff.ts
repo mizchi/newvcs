@@ -63,10 +63,27 @@ const octal = (mode: number) => mode.toString(8).padStart(6, "0");
 /// What kind of thing an entry is, as Git tells a type change (`T`) from an edit (`M`).
 const kindOf = (mode: number) => (mode === LINK ? "link" : mode === GITLINK ? "gitlink" : mode === DIR ? "dir" : "file");
 
-/// The changes from the tree `from` (`null`: none, as for a commit with no parent) to `to`.
-export async function treeChanges(treeOf: TreeOf, from: string | null, to: string): Promise<RawChange[]> {
+/// More changes than the budget given has room for.
+export class TooManyChanges extends Error {}
+
+/// What working out changes may still take: paths changed, and entries of trees read. It is spent
+/// as the changes are worked out, and can be shared by the commits of one history.
+export type Budget = { paths: number; entries: number };
+
+/// The changes from the tree `from` (`null`: none, as for a commit with no parent) to `to`, within
+/// `budget`, where one is given: past it, `TooManyChanges` is thrown as soon as it is known.
+export async function treeChanges(treeOf: TreeOf, from: string | null, to: string, budget?: Budget): Promise<RawChange[]> {
   const out: RawChange[] = [];
-  const entries = async (id: string | null) => (id === null ? [] : entriesOf(await treeOf(id)));
+  const entries = async (id: string | null) => {
+    if (id === null) return [];
+    const read = entriesOf(await treeOf(id));
+    if (budget && (budget.entries -= Math.max(1, read.length)) < 0) throw new TooManyChanges("too many entries of trees read");
+    return read;
+  };
+  const push = (change: RawChange) => {
+    if (budget && --budget.paths < 0) throw new TooManyChanges("too many paths changed");
+    out.push(change);
+  };
   async function walk(a: string | null, b: string | null, prefix: string): Promise<void> {
     if (a === b) return;
     const [left, right] = [await entries(a), await entries(b)];
@@ -77,20 +94,20 @@ export async function treeChanges(treeOf: TreeOf, from: string | null, to: strin
       if (order < 0) {
         i++;
         if (l!.mode === DIR) await walk(l!.id, null, `${prefix}${l!.name}/`);
-        else out.push({ oldMode: octal(l!.mode), newMode: NOTHING_MODE, oldId: l!.id, newId: NOTHING_ID, status: "D", path: prefix + l!.name });
+        else push({ oldMode: octal(l!.mode), newMode: NOTHING_MODE, oldId: l!.id, newId: NOTHING_ID, status: "D", path: prefix + l!.name });
         continue;
       }
       if (order > 0) {
         j++;
         if (r!.mode === DIR) await walk(null, r!.id, `${prefix}${r!.name}/`);
-        else out.push({ oldMode: NOTHING_MODE, newMode: octal(r!.mode), oldId: NOTHING_ID, newId: r!.id, status: "A", path: prefix + r!.name });
+        else push({ oldMode: NOTHING_MODE, newMode: octal(r!.mode), oldId: NOTHING_ID, newId: r!.id, status: "A", path: prefix + r!.name });
         continue;
       }
       i++;
       j++;
       if (l!.id === r!.id && l!.mode === r!.mode) continue;
       if (l!.mode === DIR) await walk(l!.id, r!.id, `${prefix}${l!.name}/`);
-      else out.push({ oldMode: octal(l!.mode), newMode: octal(r!.mode), oldId: l!.id, newId: r!.id, status: kindOf(l!.mode) === kindOf(r!.mode) ? "M" : "T", path: prefix + l!.name });
+      else push({ oldMode: octal(l!.mode), newMode: octal(r!.mode), oldId: l!.id, newId: r!.id, status: kindOf(l!.mode) === kindOf(r!.mode) ? "M" : "T", path: prefix + l!.name });
     }
   }
   await walk(from, to, "");

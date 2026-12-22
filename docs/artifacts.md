@@ -570,7 +570,13 @@ and decide the questions above before the mirror is turned on.
      is past `sent` (`upload-pack` version 1, not thin, 32 MiB at most,
      each request two minutes at most) and reads it whole with the pack
      reader, held to 48 MiB unpacked here (`FOLLOW_LIMITS`), since every
-     object is kept until the pack is read to its end. From the
+     object is kept until the pack is read to its end. The changes of its
+     commits are held to what a push may change (100,000 paths), and the
+     entries of trees read on the way to them to four times that, both
+     counted as they are worked out: a pack of a few hundred bytes whose
+     trees name each other twice over at each of twenty levels names a
+     million files, and is refused while it is read (409). Artifacts that
+     cannot be reached, or does not answer in time, is 503. From the
      advertised tip back to `sent`, each commit has to be in the pack
      and have one parent: a merge is refused (409, "more than one
      parent"), and a line that does not reach `sent` (a history
@@ -606,7 +612,11 @@ and decide the questions above before the mirror is turned on.
    - **The mirror:** once landed, the ref's `sent` is Artifacts' tip, a
      stop of `diverged` is cleared, and the ref is due, so that the next
      run pushes on from there what nv's writers pushed after (a
-     fast-forward of the Git writer's tip). A ref that stopped for
+     fast-forward of the Git writer's tip). A run that read the ref
+     before a follow moved `sent`, and was waiting on Artifacts as it did,
+     writes nothing of what it was answered (it would have found the Git
+     writer's commit and stopped the ref as diverged): it looks again
+     from where the ref is now. A ref that stopped for
      another reason (too large, refused) is not followed until it is
      started again (409), and one with a push of the mirror's on its way
      is answered 503.
@@ -628,6 +638,10 @@ and decide the questions above before the mirror is turned on.
      derivation read each directory on the way to the file whole; not
      with the files elsewhere. Remembering a name's check, as a path's
      already was, took 100 commits on 10,000 files from 547 ms to 438.
+     Holding the changes to a budget, after, was measured in turns with
+     and without it, three times each: 441 to 539 ms with it, 452 to
+     469 ms without, a spread of the machine's rather than of the budget,
+     which is a subtraction for each tree read and each path changed.
    - Not done, and open:
      - Nothing asks on its own (above). A `pushed` event that comes
        twice, or a look that comes after a follow, finds the ref
@@ -637,8 +651,9 @@ and decide the questions above before the mirror is turned on.
        built for the writer who has one anyway, and handing them out is
        its own step.
      - A Git history past what one follow holds (a 32 MiB pack, 48 MiB
-       unpacked, a push of 32 MiB or of more commits than a push may
-       have) is refused as too large, not taken in a part at a time.
+       unpacked, 100,000 paths changed or 400,000 entries of trees read,
+       a push of 32 MiB or of more commits than a push may have) is
+       refused as too large, not taken in a part at a time.
      - A Git writer's file of mode 100664, or a tree in an order Git does
        not write today, is refused, as above.
      - Merges, and a ref both kinds of writer moved, are the next part.

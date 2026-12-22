@@ -1346,7 +1346,7 @@ const worker = {
     if (sendingSaid !== null && !/^[0-9a-f]{32}$/.test(sendingSaid)) return json({ error: "`sending` names a sending of a push: 32 lowercase hex digits" }, 400);
     const sending = sendingSaid === null ? null : unhex(sendingSaid);
     // A switch is on or off, and nothing else (round 32: `stated=yes` was taken for off).
-    for (const flag of ["z", "stated"]) {
+    for (const flag of ["z", "stated", "ff"]) {
       const value = url.searchParams.get(flag);
       if (value !== null && value !== "0" && value !== "1") return json({ error: `\`${flag}\` is 1 or 0` }, 400);
     }

@@ -250,6 +250,12 @@ test("a push with `ff=1` lands only on the tip, and is refused, unlanded, where 
   assert.equal(r.status, 409, await r.clone().text());
   assert.equal(((await r.json()) as { status: string }).status, "moved");
   assert.equal((await tipOf("ffonly")).seq, 2);
+  // A switch is 1 or 0: anything else is refused, not taken for a push that may be rebased.
+  for (const said of ["yes", "2", ""]) {
+    const bad = await ask(`/o/ffonly/push/main?after=${first.at.seq}&commits=1&ff=${said}`, { method: "POST", body: frame(late, text("c\n")) });
+    assert.equal(bad.status, 400, `ff=${said}: ${await bad.clone().text()}`);
+  }
+  assert.equal((await tipOf("ffonly")).seq, 2);
 });
 
 test("a pack that unpacks to more than following holds is refused, and nothing lands", async () => {
@@ -270,4 +276,77 @@ test("a pack that unpacks to more than following holds is refused, and nothing l
     follow_.FOLLOW_LIMITS.unpacked = kept;
   }
   assert.equal((await follow("large")).status, 200);
+});
+
+test("a tree that names more paths than a push may have is refused while its changes are worked out", async () => {
+  const { path } = await mirrored("wide");
+  const before = await tipOf("wide");
+  const work = writer(path);
+  // Twenty directories, each holding the one below twice: a pack of a few hundred bytes naming
+  // 2^20 files. Its changes are refused before they are all worked out.
+  const blob = execFileSync("git", ["hash-object", "-w", "--stdin"], { cwd: work, input: "x\n", encoding: "utf8", timeout: 60_000 }).trim();
+  let tree = execFileSync("git", ["mktree"], { cwd: work, input: `100644 blob ${blob}\tf\n`, encoding: "utf8", timeout: 60_000 }).trim();
+  for (let level = 0; level < 20; level++) {
+    tree = execFileSync("git", ["mktree"], { cwd: work, input: `040000 tree ${tree}\ta\n040000 tree ${tree}\tb\n`, encoding: "utf8", timeout: 60_000 }).trim();
+  }
+  const listed = git(["ls-tree", "HEAD"], work);
+  const top = execFileSync("git", ["mktree"], { cwd: work, input: `${listed}\n040000 tree ${tree}\twide\n`, encoding: "utf8", timeout: 60_000 }).trim();
+  const made = execFileSync("git", ["commit-tree", top, "-p", "HEAD", "-m", "wide"], { cwd: work, env: GIT_ENV, encoding: "utf8", timeout: 60_000 }).trim();
+  git(["push", "-q", "origin", `${made}:main`], work);
+  const started = performance.now();
+  const r = await follow("wide");
+  assert.equal(r.status, 409, await r.clone().text());
+  assert.match(((await r.json()) as { error: string }).error, /more than [\d,]+ paths/);
+  assert.ok(performance.now() - started < 20_000, `took ${performance.now() - started} ms`);
+  assert.deepEqual(await tipOf("wide"), before);
+});
+
+test("Artifacts that cannot be reached is answered as worth asking again", async () => {
+  await mirrored("unreached");
+  const kept = mirror.transport.fetch;
+  mirror.transport.fetch = async (request: Request) => {
+    if (new URL(request.url).searchParams.get("service") === "git-upload-pack") throw new TypeError("network connection lost");
+    return kept(request);
+  };
+  try {
+    const r = await follow("unreached");
+    assert.equal(r.status, 503, await r.clone().text());
+    assert.match(((await r.json()) as { error: string }).error, /network connection lost/);
+  } finally {
+    mirror.transport.fetch = kept;
+  }
+});
+
+test("a mirror run that looked before a follow landed does not stop the ref it followed", async () => {
+  const { path } = await mirrored("race");
+  const work = writer(path);
+  put(work, "g.txt", "g\n");
+  commitAll(work, "a Git writer's");
+  git(["push", "-q", "origin", "main"], work);
+  const gitTip = git(["rev-parse", "main"], path);
+  sqlOf("race").exec("UPDATE mirror_refs SET due = 1");
+  // The run's look at the refs is held until the follow has landed.
+  const kept = mirror.transport.fetch;
+  let release!: () => void;
+  const held = new Promise<void>((done) => (release = done));
+  let looked!: () => void;
+  const looking = new Promise<void>((done) => (looked = done));
+  mirror.transport.fetch = async (request: Request) => {
+    if (new URL(request.url).searchParams.get("service") === "git-receive-pack") {
+      looked();
+      await held;
+    }
+    return kept(request);
+  };
+  try {
+    const running = run("race");
+    await looking;
+    const r = await follow("race");
+    assert.equal(r.status, 200, await r.clone().text());
+    release();
+    await running;
+  } finally {
+    mirror.transport.fetch = kept;
+  }
+  assert.deepEqual((await state("race")).refs.main, { sent: gitTip, due: false, stopped: null });
 });

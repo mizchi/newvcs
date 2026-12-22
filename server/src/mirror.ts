@@ -320,18 +320,35 @@ async function pushOnce(
     told({ ref, stopped });
     return { pushed: false };
   };
+  // Whether what the run read of the ref is what it is now: a follow (`mirrorFollowed`) can move
+  // `sent` while the run waits on Artifacts, and an answer to a push from the old one is not the
+  // ref's any more. Each write below comes in the same turn as this check, with no wait between.
+  const stale = () => {
+    const now = sql.exec<{ sent: string | null; stopped: string | null }>("SELECT sent, stopped FROM mirror_refs WHERE ref = ?", ref).toArray()[0];
+    return !now || now.sent !== row.sent || now.stopped !== null;
+  };
   let sent = false;
-  const pushed: Pushed = await pushRef(r, target, ref, row.sent, new Uint8Array(at.tip), {
-    limits: transport.limits,
-    going,
-    sending: async (old, to) => {
-      if (!going()) throw new Stopping();
-      sql.exec("UPDATE mirror_refs SET sending_old = ?, sending_to = ? WHERE ref = ?", old, to, ref);
-      sent = true;
-    },
-  });
+  let pushed: Pushed;
+  try {
+    pushed = await pushRef(r, target, ref, row.sent, new Uint8Array(at.tip), {
+      limits: transport.limits,
+      going,
+      sending: async (old, to) => {
+        if (!going()) throw new Stopping();
+        if (stale()) throw new Stale();
+        sql.exec("UPDATE mirror_refs SET sending_old = ?, sending_to = ? WHERE ref = ?", old, to, ref);
+        sent = true;
+      },
+    });
+  } catch (error) {
+    if (error instanceof Stale) return { pushed: false, again: true };
+    throw error;
+  }
   // What this Artifacts repository answered is not the mirror's to write, once it is set elsewhere.
   if (!going()) throw new Stopping();
+  // Nor once the ref was followed meanwhile: the ref is pushed again from where it is now. (Then
+  // no push of this run's was sent: a follow is refused while one is on its way.)
+  if (stale()) return { pushed: false, again: true };
   switch (pushed.kind) {
     case "ok": {
       // Due no more only where the ref has not moved since the run looked.
@@ -358,6 +375,9 @@ async function pushOnce(
       return { pushed: sent, wait: pushed.retryAfter === null ? null : Math.min(MIRROR_RETRY_AFTER_MAX_MS, pushed.retryAfter * 1000) };
   }
 }
+
+/// A push of a ref whose mirror was followed while the push was planned.
+class Stale extends Error {}
 
 /// A run of a mirror that was set elsewhere or taken back while it ran.
 class Stopping extends Error {

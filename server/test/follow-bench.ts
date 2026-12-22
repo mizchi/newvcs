@@ -33,7 +33,8 @@ for (const commits of [1, 10, 100]) {
   const times: number[] = [];
   for (let round = 0; round < rounds; round++) {
     for (let c = 0; c < commits; c++) {
-      const file = join(work, `d${n % 40}`, `f${n % files}.txt`);
+      const i = n % files;
+      const file = join(work, `d${i % 40}`, `f${i}.txt`);
       mkdirSync(join(file, ".."), { recursive: true });
       writeFileSync(file, `edit ${n}\n`);
       execFileSync("git", ["commit", "-q", "-am", `edit ${n++}`], { cwd: work, env: GIT_ENV, timeout: 60_000 });

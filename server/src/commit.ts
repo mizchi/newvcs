@@ -399,7 +399,8 @@ export function dotName(name: string, long: string, short: string): boolean {
 
 /// Whether a name may be an entry of a tree, and is text.
 export function nameOk(name: Uint8Array): boolean {
-  if (name.length === 0 || name.includes(0)) return false;
+  // Past 255 bytes before it is decoded, so that a name refused is not kept as an answer.
+  if (name.length === 0 || name.length > 255 || name.includes(0)) return false;
   try {
     return partAllowed(utf8.decode(name));
   } catch {
