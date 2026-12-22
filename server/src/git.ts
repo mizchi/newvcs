@@ -140,7 +140,7 @@ const IDS_PER_CALL = 4096;
 
 type Named = { id: Uint8Array; sha: Uint8Array; kind: number; tree?: Uint8Array };
 
-class Deriving {
+export class Deriving {
   readonly r: Reading;
   /// Git trees by id, held or made here.
   private trees = new Map<string, Uint8Array>();
@@ -484,14 +484,15 @@ async function zlib(bytes: Uint8Array): Promise<Uint8Array> {
 
 /// What a fetch is sent: Git's ids of its commits (and nv's, to read them), of its trees, and the
 /// placed contents.
-type Planned = { commits: Uint8Array[]; trees: Uint8Array[]; blobs: Placed[]; blobShas: Uint8Array[] };
+export type Planned = { commits: Uint8Array[]; trees: Uint8Array[]; blobs: Placed[]; blobShas: Uint8Array[]; treeSizes: number[] };
 
-async function plan(d: Deriving, wants: Uint8Array[], haves: Uint8Array[]): Promise<Planned> {
+export async function plan(d: Deriving, wants: Uint8Array[], haves: Uint8Array[]): Promise<Planned> {
   const walk = await d.r.repo.gitWalk(wants, haves);
   const count = walk.ids.length / 32;
   const commits = Array.from({ length: count }, (_, i) => walk.ids.slice(32 * i, 32 * i + 32));
   const trees: Uint8Array[] = [];
   const treeSet = new Set<string>();
+  const treeSizes: number[] = [];
   // A tree is sent once, but looked through once for each tree it is compared with: what it has
   // that one does not, another may have, and the first look may have been the one that was spared.
   const looked = new Set<string>();
@@ -514,6 +515,7 @@ async function plan(d: Deriving, wants: Uint8Array[], haves: Uint8Array[]): Prom
       if (!treeSet.has(hex(a))) {
         treeSet.add(hex(a));
         trees.push(a);
+        treeSizes.push(d.tree(a).length);
       }
       const theirs = b ? parseGitTree(d.tree(b)) : new Map<string, GitEntry>();
       for (const [name, e] of parseGitTree(d.tree(a))) {
@@ -541,11 +543,11 @@ async function plan(d: Deriving, wants: Uint8Array[], haves: Uint8Array[]): Prom
   const blobs: Placed[] = [];
   for (let from = 0; from < ids.length; from += IDS_PER_CALL) blobs.push(...(await d.r.repo.where(ids.slice(from, from + IDS_PER_CALL))));
   if (blobs.length < ids.length) throw new Error("a content Git is to be sent is not in this repository");
-  return { commits, trees, blobs, blobShas };
+  return { commits, trees, blobs, blobShas, treeSizes };
 }
 
 /// The pack, a piece at a time, its SHA-1 last.
-async function* pack(d: Deriving, planned: Planned): AsyncGenerator<Uint8Array> {
+export async function* pack(d: Deriving, planned: Planned): AsyncGenerator<Uint8Array> {
   const sum = sha1.create();
   const out = (bytes: Uint8Array) => (sum.update(bytes), bytes);
   const head = new Uint8Array(12);
@@ -619,7 +621,7 @@ export function advertisement(): Uint8Array {
   return cat(pkt("# service=git-upload-pack\n"), FLUSH, pkt("version 2\n"), pkt(`${AGENT}\n`), pkt("ls-refs\n"), pkt("fetch\n"), pkt("object-format=sha1\n"), FLUSH);
 }
 
-function cat(...parts: Uint8Array[]): Uint8Array {
+export function cat(...parts: Uint8Array[]): Uint8Array {
   const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
   parts.reduce((at, p) => (out.set(p, at), at + p.length), 0);
   return out;
