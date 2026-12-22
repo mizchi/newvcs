@@ -764,3 +764,50 @@ a 4-core Linux VM:
 (The rows of 400 files and more were measured with the thread change
 alone.) `nv --version` takes 2.06 ms and `git --version` 2.02 ms on the
 same machine: most of what is left is starting a process.
+
+## Reading a Git pack in the Worker
+
+Following Git's writes to Artifacts (`docs/artifacts.md`, step 5) needs
+the Worker to read the packs Git sends, and a Worker has no Git to ask.
+A pack's format is Git's and nothing more, so the reader is gitoxide's
+decoding of pack data (`gix-pack` 0.78: its entries, zlib and both kinds
+of delta, not its store), compiled to WebAssembly in `server/packreader/`.
+The order objects are read in, and the sizes each is held to before it
+is unpacked, are nv's. Its `streaming-input` reads a pack from a file and
+does not build for wasm32, so the entries are walked one `entry()` after
+another. There was no reader on the server to compare against; what it
+gives is compared with `git cat-file --batch` instead, for packs Git made
+with deltas against offsets and against ids (`server/test/packread.test.ts`).
+
+Not taken: a reader in TypeScript. The Worker's `DecompressionStream`
+does not say where a zlib stream ends, and a pack does not either, so it
+would have needed an inflater and a delta of nv's own: a second
+implementation of Git's format.
+
+| | |
+| --- | --- |
+| `packreader.wasm` | 314,244 bytes (115,199 gzipped) |
+| Clean build, wasm32, release | 9.5 s |
+| Crates besides its own | 74 |
+
+Packs Git made (`pack-objects --revs --delta-base-offset`) of this
+repository's history, read in node 22's WebAssembly on a 4-core Linux VM
+(`node server/test/packread-bench.ts <repository> <ranges>`), the memory
+being what the reader's instance grew to:
+
+| Range | Pack | Objects | Unpacked | Time | Memory |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| the last commit | 0.3 MB | 31 | 1.4 MB | 21 ms | 3.0 MB |
+| the last 10 | 1.4 MB | 340 | 16.7 MB | 108 ms | 17.6 MB |
+| the last 40 | 4.7 MB | 3,573 | 254 MB, then refused | 1,188 ms | 37.4 MB |
+
+Objects come out one at a time, so memory follows the pack and the
+objects deltas still stand on, not what it unpacks to. The last row is
+refused at the 256 MiB a pack may unpack to (`PACK_LIMITS`,
+`server/src/packread.ts`). Natively, the same reader reads the whole
+history (4,949 objects, 318 MB) in 817 ms, where `git index-pack
+--threads=1` takes 1,087 ms.
+
+Not measured yet: what the module adds to the Worker's bundle and to
+`workerd`'s memory. The Worker does not import it until following takes
+packs in.

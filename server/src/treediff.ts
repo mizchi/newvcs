@@ -1,0 +1,93 @@
+// The changes of a Git commit, worked out in the Worker from its tree and its first parent's
+// (`docs/artifacts.md`, "Following Git's writes"): what `git diff-tree -r --raw --no-renames` says,
+// in its order. The client has them from Git itself; a Worker has no Git to ask.
+//
+// It goes only into directories whose ids differ on the two sides, so that it costs what changed
+// and not the tree. Trees are read through `treeOf`, from the pack that brought them or from what the
+// server worked out of its own commits: a borrowed tree diff (`gix-diff`) asks for objects as it
+// goes and cannot wait for either.
+//
+// An entry's name is held to what a tree may have (`nameOk`, `commit.ts`) as its tree is read; the
+// rest of what a tree is checked for is where a commit is taken in.
+
+import { nameOk } from "./commit.ts";
+
+/// A Git tree's bytes, by its id.
+export type TreeOf = (id: string) => Promise<Uint8Array>;
+
+/// One line of `git diff-tree --raw`: modes as six octal digits (`000000` for nothing), ids as hex
+/// (forty zeros for nothing), the path as a string of one character for each byte.
+export type RawChange = { oldMode: string; newMode: string; oldId: string; newId: string; status: "A" | "D" | "M" | "T"; path: string };
+
+/// What a tree may hold: a file, an executable, a link, a directory, a commit of another repository.
+const FILE = 0o100644;
+const EXEC = 0o100755;
+const LINK = 0o120000;
+const DIR = 0o40000;
+const GITLINK = 0o160000;
+const MODES = new Set([FILE, EXEC, LINK, DIR, GITLINK]);
+
+const NOTHING_MODE = "000000";
+const NOTHING_ID = "0".repeat(40);
+
+type Entry = { name: string; mode: number; id: string; key: string };
+
+/// A tree's entries in Git's order: by name, a directory's taken as if it ended in `/`.
+function entriesOf(bytes: Uint8Array): Entry[] {
+  const out: Entry[] = [];
+  for (let at = 0; at < bytes.length; ) {
+    const space = bytes.indexOf(0x20, at);
+    const nul = space < 0 ? -1 : bytes.indexOf(0, space);
+    if (space < 0 || nul < 0 || nul + 21 > bytes.length) throw new Error("a Git tree is cut short");
+    const mode = parseInt(String.fromCharCode(...bytes.subarray(at, space)), 8);
+    if (!MODES.has(mode)) throw new Error(`a Git tree has an entry of mode ${String.fromCharCode(...bytes.subarray(at, space))}`);
+    const raw = bytes.subarray(space + 1, nul);
+    if (!nameOk(raw)) throw new Error(`a Git tree has an entry whose name no tree may have: ${JSON.stringify(String.fromCharCode(...raw))}`);
+    let name = "";
+    for (const b of raw) name += String.fromCharCode(b);
+    let id = "";
+    for (const b of bytes.subarray(nul + 1, nul + 21)) id += b.toString(16).padStart(2, "0");
+    out.push({ name, mode, id, key: mode === DIR ? `${name}/` : name });
+    at = nul + 21;
+  }
+  out.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  return out;
+}
+
+const octal = (mode: number) => mode.toString(8).padStart(6, "0");
+/// What kind of thing an entry is, as Git tells a type change (`T`) from an edit (`M`).
+const kindOf = (mode: number) => (mode === LINK ? "link" : mode === GITLINK ? "gitlink" : mode === DIR ? "dir" : "file");
+
+/// The changes from the tree `from` (`null`: none, as for a commit with no parent) to `to`.
+export async function treeChanges(treeOf: TreeOf, from: string | null, to: string): Promise<RawChange[]> {
+  const out: RawChange[] = [];
+  const entries = async (id: string | null) => (id === null ? [] : entriesOf(await treeOf(id)));
+  async function walk(a: string | null, b: string | null, prefix: string): Promise<void> {
+    if (a === b) return;
+    const [left, right] = [await entries(a), await entries(b)];
+    for (let i = 0, j = 0; i < left.length || j < right.length; ) {
+      const l = left[i];
+      const r = right[j];
+      const order = !l ? 1 : !r ? -1 : l.key < r.key ? -1 : l.key > r.key ? 1 : 0;
+      if (order < 0) {
+        i++;
+        if (l!.mode === DIR) await walk(l!.id, null, `${prefix}${l!.name}/`);
+        else out.push({ oldMode: octal(l!.mode), newMode: NOTHING_MODE, oldId: l!.id, newId: NOTHING_ID, status: "D", path: prefix + l!.name });
+        continue;
+      }
+      if (order > 0) {
+        j++;
+        if (r!.mode === DIR) await walk(null, r!.id, `${prefix}${r!.name}/`);
+        else out.push({ oldMode: NOTHING_MODE, newMode: octal(r!.mode), oldId: NOTHING_ID, newId: r!.id, status: "A", path: prefix + r!.name });
+        continue;
+      }
+      i++;
+      j++;
+      if (l!.id === r!.id && l!.mode === r!.mode) continue;
+      if (l!.mode === DIR) await walk(l!.id, r!.id, `${prefix}${l!.name}/`);
+      else out.push({ oldMode: octal(l!.mode), newMode: octal(r!.mode), oldId: l!.id, newId: r!.id, status: kindOf(l!.mode) === kindOf(r!.mode) ? "M" : "T", path: prefix + l!.name });
+    }
+  }
+  await walk(from, to, "");
+  return out;
+}
