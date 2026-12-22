@@ -1434,11 +1434,10 @@ const worker = {
         if (request.method === "DELETE") {
           const taken = await repo.revoke(arg);
           await settle(was);
-          // Its tokens for Git's readers are revoked before this is answered (`docs/artifacts.md`),
-          // and also when it was taken back already: sent again after a revoke cut short, that is
-          // how the rest of them go.
+          if (!taken) return json({ error: "no key has that label" }, 404);
+          // Its tokens for Git's readers are revoked before this is answered (`docs/artifacts.md`).
+          // Set to be revoked as it was taken back, those of a request killed here are the alarm's.
           const unconfirmed = await repo.mirrorRevokeStale(arg);
-          if (!taken) return json({ error: "no key has that label", ...(unconfirmed > 0 ? { tokens: { unconfirmed } } : {}) }, 404);
           return unconfirmed > 0 ? json({ revoked: arg, tokens: { unconfirmed } }) : new Response(null, { status: 204 });
         }
         if (request.method !== "POST") return json({ error: "method not allowed" }, 405);

@@ -94,10 +94,11 @@ is a rule of who is given a write token, not something Artifacts holds:
   on an alarm, and is said in the answer. How soon Artifacts refuses a
   token after it is revoked is not in its documentation, and is one of
   the deployment checks below.
-- Only the server's own key can ask for a `write` token, until
+- No key is handed a `write` token, the server's own included, until
   following outside pushes is built ([Following Git's
   writes](#following-gits-writes)). Then a key that may write may have
-  one too, and its pushes are followed, not refused.
+  one, and its pushes are followed, not refused. The mirror mints its
+  own, below.
 - The token the mirror pushes with is minted by the Worker through the
   binding, held in the memory of the repository's object until a minute
   before it expires, and never written to its storage, a log, an answer
@@ -438,10 +439,16 @@ and decide the questions above before the mirror is turned on.
      repository, answers `{ remote, token, expires }` with
      `Cache-Control: no-store`: a `read` token of its Artifacts
      repository for an hour (`READ_TOKEN_TTL_S`; keys have no end of
-     their own to be shorter than). Git fetches with it as a bearer
-     (`git -c http.extraHeader="Authorization: Bearer $TOKEN" clone
-     $REMOTE`) or as the password of Basic. A write token is not handed
-     out: `token/write` is a 404, and the mirror's own stays in memory.
+     their own to be shorter than). Git fetches with it as a bearer, or
+     as the password of Basic. Given on Git's command line, a token is
+     in the process list for anyone on the machine to read; from the
+     environment it is not:
+     `NV_GIT_AUTH="Authorization: Bearer $TOKEN" git
+     --config-env=http.extraHeader=NV_GIT_AUTH clone $REMOTE` (Git
+     2.31 or later), or a credential helper that says the token as the
+     password. A write token is not handed out: `token/write` is a 404,
+     for the server's own key as for any other, and the mirror's own
+     stays in memory.
    - The object keeps each token's id, the label and hash of the key it
      went to, the Artifacts repository and when it expires; never the
      token. A token is stale when its key is no longer under its label
@@ -449,20 +456,26 @@ and decide the questions above before the mirror is turned on.
      itself, as another kind, it keeps its tokens, since every kind of
      key reads), or when its repository is not the mirror's (taken back
      or set elsewhere).
-   - Stale tokens are revoked through the binding before the change is
-     answered: `DELETE` of a key, a grant under its label, and `PUT` or
-     `DELETE` of the mirror. A `DELETE` of a key already taken back
-     revokes what is left of its tokens too, so that one sent again
-     after a revoke cut short finishes it. A token minted while its key
-     was taken back is revoked, and not handed out (403).
+   - A token is set to be revoked in the write that makes it stale
+     (`DELETE` of a key, a grant under its label, `PUT` or `DELETE` of
+     the mirror), with the alarm set to try it a second later; then it
+     is revoked through the binding before the change is answered. A
+     request killed between the two leaves it to the alarm, and nothing
+     has to be sent again. Once set, it is revoked whatever comes
+     after: the key granted again as itself, or the mirror set again to
+     the same repository, does not keep a token the answer said would
+     go. A token minted while its key was taken back is revoked, and not
+     handed out (403).
    - A revoke Artifacts does not confirm (a throw, or `false`) keeps
      the id, is said in the answer (`tokens: { unconfirmed }`; the
-     `DELETE` of a key answers 200 with it rather than 204), and is
-     tried again on the alarm after a wait that starts at a second and
+     `DELETE` of a key answers 200 with it rather than 204, and
+     `nv revoke` and `nv grant` say it on standard error), and is tried
+     again on the alarm after a wait that starts at a second and
      doubles to ten minutes. The object has one alarm: it is set for the
      soonest of the mirror's run and a revoke to try again, and a run
      whose time has not come waits when it goes off for a revoke.
-   - Tokens past their time are let go of without a revoke.
+   - Tokens past their time are let go of without a revoke, on the
+     alarm, and when a token is handed out.
    - Not done, and open:
      - A token handed to the server's own key is not revoked when
        `NV_ADMIN` is changed: it lives its hour.
@@ -470,6 +483,16 @@ and decide the questions above before the mirror is turned on.
        deployment check. Until then, "refused by the next request" holds
        of the stand-in, not of Artifacts.
      - No client command asks for a token yet: it is the request above.
+     - Nothing keeps two repositories from being mirrored to one
+       Artifacts repository, or to one that holds another's refs: a
+       reader of either is handed a token that reads both. The
+       mirror's target is the server's own key's to choose, and is
+       not checked.
+     - A token outlives a Worker rolled back to before this step: that
+       Worker neither revokes nor retries, and Artifacts takes the
+       token until it expires. Before going back, take back the keys
+       and the mirror, or wait an hour after the last token was
+       handed out.
 4. **The deployment check** above, by the deployer, and this document
    brought up to date with what it found.
 5. **Following Git's writes:** first a pack reader for the Worker and

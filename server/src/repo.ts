@@ -29,7 +29,7 @@ import { foldChanged, LIVE, refoldLive, spellChange, spellSets, type Sql, unspel
 import { TAKEN_BACK } from "./body.ts";
 import { RPC_MAX, unframed } from "./steps.ts";
 import { blobId, objectId } from "./hash.ts";
-import { type ArtifactsLike, type Held, MIRROR_SCHEMA, mirrorDue, mirrorLanded, mirrorResume, mirrorRevokeStale, mirrorRun, mirrorSeen, mirrorSet, mirrorState, type MirrorStorage, mirrorToken, mirrorUnset, nextWake, type Stopped } from "./mirror.ts";
+import { type ArtifactsLike, type Held, MIRROR_SCHEMA, mirrorDue, mirrorLanded, mirrorResume, mirrorRetire, mirrorRevokeStale, mirrorRun, mirrorSeen, mirrorSet, mirrorState, type MirrorStorage, mirrorToken, mirrorUnset, nextWake, type Stopped } from "./mirror.ts";
 import { readingOf } from "./bucket.ts";
 import { COMM, COMM_REF, commChange, commFile, commPath, type CommFiles, type CommItem, fold, mergeFile, ulidOf } from "./comm.ts";
 
@@ -410,6 +410,8 @@ export class Repo extends DurableObject<Env> {
       const [old] = sql.exec<{ hash: string }>("SELECT hash FROM keys WHERE label = ?", label).toArray();
       if (old && (old.hash !== hash || !enough(may, "write"))) this.letGoOf(label);
       sql.exec("INSERT OR REPLACE INTO keys (label, hash, may, made) VALUES (?, ?, ?, ?)", label, hash, may, Date.now());
+      // The old key's tokens for Git's readers set to be revoked in this write (`docs/artifacts.md`).
+      mirrorRetire(this.mirrorStore());
       return null;
     });
   }
@@ -615,6 +617,8 @@ export class Repo extends DurableObject<Env> {
       const sql = this.ctx.storage.sql;
       if (sql.exec("DELETE FROM keys WHERE label = ?", label).rowsWritten === 0) return false;
       this.letGoOf(label);
+      // Its tokens for Git's readers set to be revoked in this write (`docs/artifacts.md`).
+      mirrorRetire(this.mirrorStore());
       return true;
     });
   }

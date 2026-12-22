@@ -205,8 +205,9 @@ pub fn granted(url: &str) -> Result<Vec<(String, String, String)>> {
 /// Make a key of a repository under a label, which may `read` or `write` or is one of a team's
 /// kinds (`worker`, `checker`, `supervisor`): the key, which the
 /// server says this once and keeps only the hash of. Or, with `same_as`, give the key that has
-/// this label in another repository the same label here: nothing new to hand to anyone.
-pub fn grant(url: &str, label: &str, may: &str, same_as: Option<&str>) -> Result<Option<String>> {
+/// this label in another repository the same label here: nothing new to hand to anyone. And how
+/// many tokens of the key the label had before Artifacts did not confirm it revoked.
+pub fn grant(url: &str, label: &str, may: &str, same_as: Option<&str>) -> Result<(Option<String>, u64)> {
   let at = repository(url)?;
   label_ok(label)?;
   if !["read", "write", "commenter", "worker", "checker", "supervisor"].contains(&may) {
@@ -226,22 +227,35 @@ pub fn grant(url: &str, label: &str, may: &str, same_as: Option<&str>) -> Result
   if status != 200 {
     return Err(format!("the server made no key ({status}): {}", made["error"].as_str().unwrap_or_default()));
   }
+  let unconfirmed = unconfirmed(&answer);
   match same_as {
-    Some(_) => Ok(None),
-    None => Ok(Some(made["key"].as_str().ok_or("the server's answer has no key in it")?.to_string())),
+    Some(_) => Ok((None, unconfirmed)),
+    None => Ok((Some(made["key"].as_str().ok_or("the server's answer has no key in it")?.to_string()), unconfirmed)),
   }
 }
 
-/// Take a key back: whoever has it is refused from here on.
-pub fn revoke(url: &str, label: &str) -> Result<()> {
+/// Take a key back: whoever has it is refused from here on. How many of its tokens for Git's
+/// readers Artifacts did not confirm it revoked: the server tries again on its alarm.
+pub fn revoke(url: &str, label: &str) -> Result<u64> {
   let at = repository(url)?;
   label_ok(label)?;
   let (status, answer) = send(("DELETE", &format!("{at}/keys/{label}")), None)?;
+  taken_back(status, &answer).map_err(|e| if status == 404 { format!("{at} has no key labelled `{label}`") } else { e })
+}
+
+/// The answer to taking a key back: a 204, or a 200 that says how many of its tokens are not yet
+/// known to be revoked (`docs/artifacts.md`).
+fn taken_back(status: u16, answer: &[u8]) -> Result<u64> {
   match status {
-    204 => Ok(()),
-    404 => Err(format!("{at} has no key labelled `{label}`")),
-    _ => Err(format!("the server did not take the key back ({status}): {}", String::from_utf8_lossy(&answer))),
+    204 => Ok(0),
+    200 => Ok(unconfirmed(answer)),
+    _ => Err(format!("the server did not take the key back ({status}): {}", String::from_utf8_lossy(&answer[..answer.len().min(200)]))),
   }
+}
+
+/// How many tokens for Git's readers an answer says Artifacts did not confirm revoked.
+fn unconfirmed(answer: &[u8]) -> u64 {
+  serde_json::from_slice::<serde_json::Value>(answer).ok().and_then(|said| said["tokens"]["unconfirmed"].as_u64()).unwrap_or(0)
 }
 
 /// A push whose answer was no answer.
@@ -7031,5 +7045,18 @@ mod tests {
     assert_eq!(proxy_for("https://nv.example.com/a", &env(&[("HTTPS_PROXY", "http://p:1"), ("no_proxy", "*")])), None);
     assert_eq!(proxy_for("https://nv.example.com/a", &env(&[("HTTP_PROXY", "http://q:2")])), None);
     assert_eq!(proxy_for("https://nv.example.com/a", &env(&[("HTTPS_PROXY", " ")])), None);
+  }
+
+  /// A key taken back is taken back, though the server could not yet confirm that Artifacts
+  /// revoked its tokens for Git's readers (`docs/artifacts.md`): a 200 that says how many, beside
+  /// the 204 of a key whose tokens are all gone.
+  #[test]
+  fn a_key_taken_back_says_its_unconfirmed_tokens() {
+    assert_eq!(super::taken_back(204, b""), Ok(0));
+    assert_eq!(super::taken_back(200, br#"{"revoked":"r","tokens":{"unconfirmed":2}}"#), Ok(2));
+    assert!(super::taken_back(404, br#"{"error":"no key has that label"}"#).is_err());
+    assert!(super::taken_back(403, b"no").is_err());
+    assert_eq!(super::unconfirmed(br#"{"label":"r","tokens":{"unconfirmed":1}}"#), 1);
+    assert_eq!(super::unconfirmed(br#"{"label":"r"}"#), 0);
   }
 }

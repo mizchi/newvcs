@@ -201,13 +201,77 @@ test("a token past its time is let go of without a revoke", async () => {
   assert.ok(!everything("old").includes(id));
 });
 
-test("a key taken back again, after the revoke of its tokens was cut short, takes the rest of them", async () => {
+/// The object called as the route calls it, and the request killed there: nothing after it runs.
+const direct = (name: string) => object(name) as unknown as { revoke(label: string): boolean; mirrorUnset(): boolean; mirrorSet(name: string): void };
+const alarmAt = (name: string) => sqlOf(name).alarm;
+
+test("a key taken back by a request killed before its tokens were revoked: the alarm revokes them", async () => {
   await mirrored("cut");
   const { key: reader } = await key("cut", "reader");
   const handed = await token("cut", reader);
-  // Killed after the key was taken back, before its token was revoked.
-  sqlOf("cut").sql.exec("DELETE FROM keys WHERE label = 'reader'");
-  const r = await ask(`/o/cut/keys/reader`, { method: "DELETE" });
-  assert.equal(r.status, 404);
+  sqlOf("cut").alarm = null;
+  assert.equal(direct("cut").revoke("reader"), true);
+  await Promise.resolve();
+  assert.notEqual(alarmAt("cut"), null);
+  await alarm("cut");
   assert.equal((await fetchWith(handed)).status, 401);
+});
+
+test("a mirror taken back by a request killed before its tokens were revoked: the alarm revokes them", async () => {
+  await mirrored("cutm");
+  const { key: reader } = await key("cutm", "reader");
+  const handed = await token("cutm", reader);
+  sqlOf("cutm").alarm = null;
+  assert.equal(direct("cutm").mirrorUnset(), true);
+  await Promise.resolve();
+  assert.notEqual(alarmAt("cutm"), null);
+  await alarm("cutm");
+  assert.equal((await fetchWith(handed)).status, 401);
+});
+
+test("a revoke said to be unconfirmed is made, though the mirror is set to the same repository again before it", async () => {
+  await mirrored("again");
+  const { key: reader } = await key("again", "reader");
+  const handed = await token("again", reader);
+  kept.revoking = async () => false;
+  try {
+    const r = await ask(`/o/again/mirror/all`, { method: "DELETE" });
+    assert.equal(r.status, 200);
+    assert.equal(((await r.json()) as { tokens: { unconfirmed: number } }).tokens.unconfirmed, 1);
+    assert.equal((await ask(`/o/again/mirror/all?to=again`, { method: "PUT" })).status, 200);
+  } finally {
+    kept.revoking = undefined;
+  }
+  await alarm("again");
+  assert.equal((await fetchWith(handed)).status, 401);
+});
+
+test("a revoke said to be unconfirmed is made, though the key is granted again as itself before it, and the alarm is not set again for it", async () => {
+  bare("same");
+  await nvPush("same", "main", [[["a.txt", "a\n"]]]);
+  const { key: reader, hash } = await key("same", "reader");
+  // Not mirrored but for the token: the alarm is the revoke's alone.
+  assert.equal((await ask(`/o/same/mirror/all?to=same`, { method: "PUT" })).status, 200);
+  const handed = await token("same", reader);
+  kept.revoking = async () => false;
+  try {
+    const r = await ask(`/o/same/keys/reader`, { method: "DELETE" });
+    assert.equal(r.status, 200);
+    assert.equal((await ask(`/o/same/keys/reader?may=read&hash=${hash}`, { method: "POST" })).status, 200);
+  } finally {
+    kept.revoking = undefined;
+  }
+  sqlOf("same").sql.exec("UPDATE mirror SET alarm = NULL");
+  await alarm("same");
+  assert.equal((await fetchWith(handed)).status, 401);
+  assert.equal(sqlOf("same").sql.exec("SELECT count(*) AS n FROM mirror_tokens").toArray()[0]!.n, 0);
+});
+
+test("a token handed out lets go of those past their time", async () => {
+  await mirrored("prune");
+  const { key: reader } = await key("prune", "reader");
+  await token("prune", reader);
+  sqlOf("prune").sql.exec("UPDATE mirror_tokens SET expires = ?", Date.now() - 1);
+  await token("prune", reader);
+  assert.equal(sqlOf("prune").sql.exec("SELECT count(*) AS n FROM mirror_tokens").toArray()[0]!.n, 1);
 });

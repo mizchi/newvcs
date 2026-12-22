@@ -125,6 +125,7 @@ export function mirrorSet(s: MirrorStorage, name: string, refs: string[]): void 
   if (!was) s.sql.exec("INSERT INTO mirror (one, name, epoch, alarm, ran, wait) VALUES (1, ?, ?, NULL, 0, 0)", name, crypto.randomUUID());
   else if (was.name !== name) s.sql.exec("UPDATE mirror SET name = ?, epoch = ?, wait = 0", name, crypto.randomUUID());
   for (const ref of refs) markDue(s.sql, ref);
+  mirrorRetire(s);
   schedule(s);
 }
 
@@ -135,6 +136,7 @@ export function mirrorUnset(s: MirrorStorage): boolean {
   const was = configured(s.sql) !== null;
   s.sql.exec("DELETE FROM mirror");
   s.sql.exec("DELETE FROM mirror_refs");
+  mirrorRetire(s);
   return was;
 }
 
@@ -386,6 +388,7 @@ export async function mirrorToken(s: MirrorStorage, artifacts: ArtifactsLike | u
     repo[Symbol.dispose]?.();
   }
   const expires = Date.parse(minted.expiresAt);
+  s.sql.exec("DELETE FROM mirror_tokens WHERE expires <= ?", Date.now());
   s.sql.exec(
     "INSERT OR REPLACE INTO mirror_tokens (id, name, label, hash, expires, retry, wait) VALUES (?, ?, ?, ?, ?, NULL, 0)",
     minted.id,
@@ -403,29 +406,42 @@ export async function mirrorToken(s: MirrorStorage, artifacts: ArtifactsLike | u
   return { kind: "handed", remote, token: minted.plaintext, expires: minted.expiresAt };
 }
 
-/// Stale tokens revoked, and those past their time let go of: how many Artifacts did not confirm.
-/// Those are kept, and tried again on the alarm, after a wait that doubles. Asked for one `label`,
-/// only its tokens are looked at (a key taken back or replaced); `due`, only those whose time to be
-/// tried again has come (the alarm), so that an alarm that goes off every second for the mirror
-/// does not look at every token.
+/// Each token that is stale from now on set to be revoked: its key is no longer under its label
+/// (taken back, or the label given another key), or its repository is not the mirror's (taken back
+/// or set elsewhere). Called in the write that makes it so, so that a request killed before the
+/// revoke leaves it to the alarm; and once set, it is revoked whatever comes after (the key granted
+/// again as itself, the mirror set to its repository again), as the answer said it would be.
+export function mirrorRetire(s: MirrorStorage): void {
+  const set = s.sql
+    .exec(
+      `UPDATE mirror_tokens AS t SET retry = ?1, wait = 0
+       WHERE t.retry IS NULL
+         AND (t.name IS NOT (SELECT name FROM mirror) OR (t.label != ?2 AND NOT EXISTS (SELECT 1 FROM keys k WHERE k.label = t.label AND k.hash = t.hash)))
+       RETURNING id`,
+      Date.now() + MIRROR_WAIT_FIRST_MS,
+      SERVER,
+    )
+    .toArray();
+  if (set.length > 0) s.wake();
+}
+
+/// The tokens set to be revoked, revoked, and those past their time let go of: how many Artifacts
+/// did not confirm. Those are kept, and tried again on the alarm, after a wait that doubles. Asked
+/// for one `label`, only its tokens are tried (a key taken back or replaced); `due`, only those
+/// whose time to be tried again has come (the alarm).
 export async function mirrorRevokeStale(s: MirrorStorage, artifacts: ArtifactsLike | undefined, which: { label?: string; due?: boolean } = {}): Promise<number> {
   const sql = s.sql;
   const now = Date.now();
   sql.exec("DELETE FROM mirror_tokens WHERE expires <= ?", now);
-  const stale = sql
-    .exec<{ id: string; name: string; label: string; hash: string; retry: number | null; wait: number }>(
-      `SELECT id, name, label, hash, retry, wait FROM mirror_tokens t
-       WHERE (?1 IS NULL OR t.label = ?1) AND (?2 = 0 OR (t.retry IS NOT NULL AND t.retry <= ?3))
-         AND (t.name IS NOT (SELECT name FROM mirror) OR (t.label != ?4 AND NOT EXISTS (SELECT 1 FROM keys k WHERE k.label = t.label AND k.hash = t.hash)))
-       ORDER BY id`,
-      which.label ?? null,
-      which.due ? 1 : 0,
-      now,
-      SERVER,
-    )
-    .toArray();
+  mirrorRetire(s);
+  type Row = { id: string; name: string; wait: number };
+  const set: Row[] = which.due
+    ? sql.exec<Row>("SELECT id, name, wait FROM mirror_tokens WHERE retry IS NOT NULL AND retry <= ? ORDER BY retry", now).toArray()
+    : which.label !== undefined
+      ? sql.exec<Row>("SELECT id, name, wait FROM mirror_tokens WHERE label = ? AND retry IS NOT NULL ORDER BY id", which.label).toArray()
+      : sql.exec<Row>("SELECT id, name, wait FROM mirror_tokens WHERE retry IS NOT NULL ORDER BY id").toArray();
   let unconfirmed = 0;
-  for (const t of stale) {
+  for (const t of set) {
     let revoked = false;
     try {
       if (artifacts) {
@@ -443,9 +459,9 @@ export async function mirrorRevokeStale(s: MirrorStorage, artifacts: ArtifactsLi
       sql.exec("DELETE FROM mirror_tokens WHERE id = ?", t.id);
       continue;
     }
-    unconfirmed++;
+    // Gone meanwhile: revoked by the alarm, or by a request, while this one asked.
     const wait = Math.min(MIRROR_WAIT_MAX_MS, t.wait > 0 ? 2 * t.wait : MIRROR_WAIT_FIRST_MS);
-    sql.exec("UPDATE mirror_tokens SET retry = ?, wait = ? WHERE id = ?", Date.now() + wait, wait, t.id);
+    if (sql.exec("UPDATE mirror_tokens SET retry = ?, wait = ? WHERE id = ? RETURNING id", Date.now() + wait, wait, t.id).toArray().length > 0) unconfirmed++;
   }
   if (unconfirmed > 0) s.wake();
   return unconfirmed;
