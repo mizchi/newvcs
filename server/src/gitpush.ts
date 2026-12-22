@@ -166,8 +166,16 @@ export async function pushRef(r: Reading, to: Target, ref: string, old: string |
     const walk = await r.repo.gitWalk([tip], haves);
     const count = walk.ids.length / 32;
     // Oldest first.
-    const line = Array.from({ length: count }, (_, i) => ({ id: walk.ids.slice(32 * (count - 1 - i), 32 * (count - i)), sha: hex(walk.shas.slice(20 * (count - 1 - i), 20 * (count - i))) }));
-    if (count === 0) return { kind: "refused", said: `${tipSha} is not ahead of ${old}, where the ref is: only a fast-forward is pushed` };
+    let line = Array.from({ length: count }, (_, i) => ({ id: walk.ids.slice(32 * (count - 1 - i), 32 * (count - i)), sha: hex(walk.shas.slice(20 * (count - 1 - i), 20 * (count - i))) }));
+    // Two nv commits can be one Git commit (one sets a file to what it was, or a directory to
+    // what its files were), and Git's id names only the first worked out: where that one is off
+    // the tip's line, the walk went past the other, which the ref was left at, and goes on from it.
+    const twin = old === null ? -1 : line.findLastIndex((c) => c.sha === old);
+    if (twin >= 0) {
+      haves.splice(0, haves.length, line[twin]!.id);
+      line = line.slice(twin + 1);
+    }
+    if (line.length === 0) return { kind: "refused", said: `${tipSha} is not ahead of ${old}, where the ref is: only a fast-forward is pushed` };
     // The oldest stands on the old value, or on nothing where there was none: else the ref would
     // be moved off its line.
     const [oldest] = await r.repo.gitCommits([line[0]!.id]);

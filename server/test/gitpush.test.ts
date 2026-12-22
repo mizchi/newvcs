@@ -371,3 +371,20 @@ test("a long history is sized a part at a time, never planned whole", async () =
   // Eight commits' root trees and the one each stands on.
   assert.ok(most <= 16, `${most} trees were asked for at once`);
 });
+
+test("a ref left at a Git commit two nv commits give is pushed on from the one on the tip's line", async () => {
+  // Two nv commits on one parent, one of them setting a file to what it already was: one tree,
+  // one Git commit. The one Git's id is first worked out for is not on the line being pushed.
+  const base = await nvPush("twin", "main", [[["a.txt", "a\n"], ["b.txt", "b\n"]]]);
+  const twin = commit(base.at.id, [["a.txt", "x\n"], ["b.txt", "b\n"]], "commit 2");
+  assert.equal((await ask(`/o/twin/push/other?after=0&commits=1`, { method: "POST", body: frame(twin, text("x\n"), text("b\n")) })).status, 200);
+  const mine = await nvPush("twin", "main", [[["a.txt", "x\n"]], [["c.txt", "c\n"]]], base.at);
+  const shared = await shaOf("twin", idOf(twin));
+  assert.equal(await shaOf("twin", mine.at.id!, mine.ids[0]!), shared);
+  const path = bare("twin");
+  assert.equal((await pushRef(reading("twin"), target("twin", []), "main", null, mine.ids[0]!)).kind, "ok");
+  const pushed = await pushRef(reading("twin"), target("twin", []), "main", shared, mine.at.id!);
+  assert.deepEqual(pushed, { kind: "ok", sha: await shaOf("twin", mine.at.id!), tip: true });
+  assert.equal(git(["rev-list", "--count", "main"], path), "3");
+  assert.equal(git(["fsck", "--strict", "--no-dangling"], path), "");
+});

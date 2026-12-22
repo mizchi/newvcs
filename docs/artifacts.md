@@ -333,7 +333,10 @@ and decide the questions above before the mirror is turned on.
      answers `atomic transaction failed` and keeps the other writer's
      commit.
    - Only a fast-forward is pushed. A tip that is behind the ref, or on a
-     line of its own, is refused before anything is sent.
+     line of its own, is refused before anything is sent. Where two nv
+     commits are one Git commit (one sets a file to what it already
+     was), the ref's old value is found on the tip's own line, not
+     taken from the one nv commit Git's id was first worked out for.
    - The pack holds what the ref's line has past the old value. Its size
      is bounded before it is sent: each object's bytes, as zlib holds
      them at their worst. The commits are sized oldest first, 64 at a
@@ -350,6 +353,11 @@ and decide the questions above before the mirror is turned on.
    - Each request and the reading of its answer is waited for for two
      minutes at most (`PUSH_WAIT_MS`).
    - The token is sent as a bearer on both requests.
+   - Not done: a Git tree of more than 16 MiB (a directory of some
+     hundreds of thousands of entries) is more than one answer from the
+     repository's object holds, as for a fetch ([comm](comm.md)). A push
+     that needs one fails with an error, rather than going as far as the
+     commit before it.
 2. **The mirror in the repository's object:** `sent` and `due`, the
    alarm, the run, and each way it is killed, refused or finds the ref
    moved (a lost `ok`, and a ref another writer moved back to an older
