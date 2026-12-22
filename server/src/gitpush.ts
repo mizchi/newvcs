@@ -39,7 +39,7 @@ export const PUSH_WAIT_MS = 120_000;
 
 export type PushOptions = {
   limits?: Limits;
-  /// How many commits are planned at once, at most (`PLAN_COMMITS`).
+  /// How many commits are planned at once, at most: fewer than `PLAN_COMMITS`, never more.
   chunk?: number;
   wait?: number;
   /// Told the old value and the commit the ref is about to be moved to, before the push is sent,
@@ -188,7 +188,7 @@ export async function pushRef(r: Reading, to: Target, ref: string, old: string |
     const chosen: Planned = { commits: [], trees: [], blobs: [], blobShas: [], treeSizes: [] };
     const seen = new Set<string>();
     let [objects, bytes] = [0, PACK_FRAME];
-    const most = Math.max(1, options.chunk ?? PLAN_COMMITS);
+    const most = Math.min(PLAN_COMMITS, Math.max(1, options.chunk ?? PLAN_COMMITS));
     let n = most;
     let from = 0;
     while (from < line.length) {

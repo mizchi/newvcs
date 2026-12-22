@@ -17,7 +17,7 @@ const index = await import("../src/index.ts");
 const worker = index.default;
 const { readingOf } = index;
 const { commitShas } = await import("../src/git.ts");
-const { pushRef } = await import("../src/gitpush.ts");
+const { pushRef, PLAN_COMMITS } = await import("../src/gitpush.ts");
 
 const ADMIN = "a-key-of-the-tests-own-not-a-secret";
 const objects = new Map<string, object>();
@@ -387,4 +387,25 @@ test("a ref left at a Git commit two nv commits give is pushed on from the one o
   assert.deepEqual(pushed, { kind: "ok", sha: await shaOf("twin", mine.at.id!), tip: true });
   assert.equal(git(["rev-list", "--count", "main"], path), "3");
   assert.equal(git(["fsck", "--strict", "--no-dangling"], path), "");
+});
+
+test("a part asked to be larger than PLAN_COMMITS is planned as PLAN_COMMITS", async () => {
+  const steps: Change[][] = Array.from({ length: 80 }, (_, i) => [[`f${i}.txt`, `${i}\n`]]);
+  const { at } = await nvPush("capped", "main", steps);
+  bare("capped");
+  const repo = env.REPO.get("o/capped") as Record<string, unknown>;
+  let most = 0;
+  let sending = false;
+  const watched = new Proxy(repo, {
+    get(o, key) {
+      const value = o[key as string];
+      if (key === "gitTrees") return (shas: Uint8Array[]) => ((most = sending ? most : Math.max(most, shas.length)), (value as (s: Uint8Array[]) => unknown).call(o, shas));
+      return typeof value === "function" ? value.bind(o) : value;
+    },
+  });
+  const r = { ...reading("capped"), repo: watched as never };
+  const pushed = await pushRef(r, target("capped", [], (request) => void (sending ||= request.method === "POST")), "main", null, at.id!, { chunk: 1024 });
+  assert.deepEqual(pushed, { kind: "ok", sha: await shaOf("capped", at.id!), tip: true });
+  // Sixty-four commits' root trees, and the one the oldest of them stands on.
+  assert.ok(most <= PLAN_COMMITS + 1, `${most} trees were asked for at once`);
 });
