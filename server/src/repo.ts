@@ -29,6 +29,8 @@ import { foldChanged, LIVE, refoldLive, spellChange, spellSets, type Sql, unspel
 import { TAKEN_BACK } from "./body.ts";
 import { RPC_MAX, unframed } from "./steps.ts";
 import { blobId, objectId } from "./hash.ts";
+import { type ArtifactsLike, type Held, MIRROR_SCHEMA, mirrorLanded, mirrorResume, mirrorRun, mirrorSet, mirrorState, type MirrorStorage, mirrorUnset, type Stopped } from "./mirror.ts";
+import { readingOf } from "./bucket.ts";
 import { COMM, COMM_REF, commChange, commFile, commPath, type CommFiles, type CommItem, fold, mergeFile, ulidOf } from "./comm.ts";
 
 /// A commit's id, by the compiled BLAKE3: the JavaScript one is a twentieth of the speed, and a
@@ -188,6 +190,9 @@ export type Landed = {
   theirs?: true;
   /// Paths the push changed that another key's live declaration holds (`scope`): said, not refused.
   scoped?: Scoped[];
+  /// Why the mirror of the ref to Artifacts stopped, where it did (`src/mirror.ts`): the push
+  /// landed all the same.
+  mirror?: { stopped: Stopped };
 };
 /// A path a push changed, the key whose declaration holds it, and the path declared.
 export type Scoped = { path: string; by: string; held: string };
@@ -354,6 +359,7 @@ export class Repo extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS git_of (id BLOB PRIMARY KEY, sha BLOB NOT NULL, kind INTEGER NOT NULL, tree BLOB) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS git_named (sha BLOB PRIMARY KEY, id BLOB NOT NULL, kind INTEGER NOT NULL) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS git_trees (sha BLOB NOT NULL, n INTEGER NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY (sha, n)) WITHOUT ROWID;
+      ${MIRROR_SCHEMA}
     `);
     // Made by an older build, once: the labels its issues have now are the ones known, and an
     // item's times are those of its files, as they landed (the reason of a close is not read).
@@ -1196,10 +1202,12 @@ export class Repo extends DurableObject<Env> {
     if (from?.comm) this.commFold(ref, commLanded, from.comm, sender());
     const last = ids[ids.length - 1]!;
     sql.exec("INSERT INTO refs (name, tip, seq) VALUES (?, ?, ?) ON CONFLICT (name) DO UPDATE SET tip = excluded.tip, seq = excluded.seq", ref, last, seq);
+    // Due to be mirrored, in this write: the push waits on nothing more of the mirror.
+    const mirrorStopped = mirrorLanded(this.mirrorStore(), ref);
     sql.exec("INSERT OR REPLACE INTO landed (ref, sent, landed, moved) VALUES (?, ?, ?, ?)", ref, sent, last, status === "rebased" ? 1 : 0);
     const said = scoped ? this.scopedBy(ref, sender(), touched) : [];
     if (said.length > 0) sql.exec("INSERT OR REPLACE INTO landed_scoped (ref, sent, said) VALUES (?, ?, ?)", ref, sent, JSON.stringify(said));
-    return { status, commit: hex(last), commits: ids.map(hex), seq, behind, since: since(), ...(said.length > 0 ? { scoped: said } : {}) };
+    return { status, commit: hex(last), commits: ids.map(hex), seq, behind, since: since(), ...(said.length > 0 ? { scoped: said } : {}), ...(mirrorStopped ? { mirror: { stopped: mirrorStopped } } : {}) };
   }
 
   /// Take out what `ref` holds set whole at `path` and below it: two statements, each answered by
@@ -2711,6 +2719,55 @@ export class Repo extends DurableObject<Env> {
   private labelOf(asker: string | null): string {
     if (asker === null) return "server";
     return this.ctx.storage.sql.exec<{ label: string }>("SELECT label FROM keys WHERE hash = ?", asker).toArray()[0]?.label ?? "?";
+  }
+
+  // --- The mirror to Artifacts (`src/mirror.ts`) ------------------------------------------------
+
+  /// Where the mirror pushes, and the token it pushes with: in memory alone.
+  private mirrorHeld: { target: Held } = { target: null };
+
+  /// The mirror's tables, and its alarm: set once the write that asks for it is done, as a push
+  /// marks its ref due inside the transaction that lands it. An alarm set for a write that was
+  /// rolled back finds nothing due, and does nothing.
+  private mirrorStore(): MirrorStorage {
+    return {
+      sql: this.ctx.storage.sql as unknown as Sql,
+      setAlarm: (at) => {
+        queueMicrotask(() => void this.ctx.storage.setAlarm(at));
+        return Promise.resolve();
+      },
+    };
+  }
+
+  /// The repository mirrored to the Artifacts repository `name`: each of its refs due.
+  mirrorSet(name: string): void {
+    this.schema();
+    const refs = this.ctx.storage.sql.exec<{ name: string }>("SELECT name FROM refs ORDER BY name").toArray().map((r) => r.name);
+    mirrorSet(this.mirrorStore(), name, refs);
+    this.mirrorHeld.target = null;
+  }
+
+  mirrorUnset(): boolean {
+    this.schema();
+    this.mirrorHeld.target = null;
+    return mirrorUnset(this.mirrorStore());
+  }
+
+  mirrorState(): ReturnType<typeof mirrorState> {
+    this.schema();
+    return mirrorState(this.ctx.storage.sql as unknown as Sql);
+  }
+
+  mirrorResume(ref: string): boolean {
+    this.schema();
+    return mirrorResume(this.mirrorStore(), ref);
+  }
+
+  /// The alarm: the mirror's run, the only thing it is set for.
+  async alarm(): Promise<void> {
+    this.schema();
+    const reading = readingOf(this.env, this as unknown as DurableObjectStub<Repo>);
+    await mirrorRun(this.mirrorStore(), reading, (this.env as { ARTIFACTS?: ArtifactsLike }).ARTIFACTS, this.mirrorHeld, (body) => void this.event("mirror", body));
   }
 
   /// An event, numbered in the order the repository took it: what a worker reads from its cursor.

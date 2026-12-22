@@ -1,10 +1,13 @@
 # Git through Cloudflare Artifacts (design)
 
 This is the design, written before the tests, as [comm](comm.md) was.
-Of it, only the first step of the order of work is built: the push
-client (`server/src/gitpush.ts`). Nothing pushes with it yet. It names the property in `AGENTS.md` each part
-leans on, what it gives up, and what has to be measured before it is
-believed.
+It names the property in `AGENTS.md` each part leans on, what it gives
+up, and what has to be measured before it is believed. Of it, the first
+two steps of the order of work are built: the push client
+(`server/src/gitpush.ts`) and the mirror (`server/src/mirror.ts`). No
+deployment mirrors anything yet: the mirror needs the `ARTIFACTS`
+binding, which `server/cloudflare.config.ts` does not declare, and the
+deployment check comes first.
 
 ## What it is for
 
@@ -364,6 +367,57 @@ and decide the questions above before the mirror is turned on.
    commit of nv's, which is diverged), and a commit past a push's
    limits, each with a test that fails first. A push to the nv server is
    timed with the mirror on and off, against the 4–6 ms in `AGENTS.md`.
+   *Built* (`server/src/mirror.ts`, `server/test/mirror.test.ts`):
+   - `PUT /<o>/<r>/mirror/all?to=<name>` mirrors a repository to the
+     Artifacts repository `name`, every ref but `comm` due at once, and
+     `DELETE` of it stops the mirror and forgets what it knew. `POST
+     /<o>/<r>/mirror/<ref>` starts a stopped ref again. All three take
+     the server's own key alone. `GET /<o>/<r>/mirror/all`, by any key
+     that reads, gives each ref's `sent`, `due` and `stopped`.
+   - The repository's object keeps `sent`, `sending` and `due` for each
+     ref, and `stopped` with why. The push that lands a ref marks it due
+     in the transaction that moves it. The object's alarm is set once
+     that transaction is done, no sooner than a second after the last
+     run, and not again while one is set: a push during a wait for
+     `Retry-After` does not bring the run forward.
+   - A run pushes each due ref with the push client, at most eight
+     pushes a run (`MIRROR_PUSHES_PER_RUN`); a history cut at a push's
+     limits goes on in the next run. A ref that moved while it was
+     pushed stays due.
+   - A push whose answer was lost keeps `sending`, and the next run
+     takes the ref as landed when the advertisement shows the commit
+     `sending` names, pushing nothing again. A ref found anywhere else,
+     an older commit of nv's included, is *diverged*. A commit past a
+     push's limits by itself, and a refusal, stop the ref too. Each
+     stop is an event (`mirror`, which `nv team events` prints with its
+     reason), and the answer of each push to the ref says it
+     (`mirror.stopped`). Started again, a diverged ref goes on from
+     where it was found, which the push client holds to a fast-forward.
+   - A busy, limited or timed-out Artifacts is asked again after
+     `Retry-After` (an hour at most), or after a wait that starts at a
+     second and doubles to ten minutes. An answer that says the push
+     was not taken lets `sending` go; no answer at all keeps it.
+   - The write token is minted through the binding for an hour, held in
+     the object's memory alone, and minted again a minute before it
+     expires.
+   - An alarm written down and never set (the object killed between the
+     write and setting it) is set again by the next push once it is a
+     minute overdue.
+   - What it costs a push, measured on node in this container (4 cores),
+     2026-12-22: the mirror's own step (`mirrorLanded`) is 11–14 µs
+     where the repository is not mirrored and 42–56 µs where it is, on
+     pushes of one commit of one content that take 1.3–1.7 ms through
+     the Worker (`server/test/mirror-bench.ts`), whose medians with the
+     mirror on and off differ by less than their noise. Not measured on
+     workerd.
+   - Not done, and open:
+     - The run is in the repository's object: building and hashing a
+       pack of up to 64 MiB there is work on the thread every push to
+       the repository shares, between the waits on Artifacts. How long
+       a push waits behind a run is item 7 of the deployment check.
+     - A file over 32 MiB is pushed, and Artifacts' refusal stops the
+       ref, rather than the run stopping at the commit before sending.
+     - `listRefs()` on an alarm, for following Git's writes, is step 5.
 3. **Tokens for Git's readers**, minted for a key that may read, and
    revoked when it is taken back or replaced: tests first that a fetch
    with the token is refused after either.

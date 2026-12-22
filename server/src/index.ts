@@ -79,6 +79,14 @@
 //                                     -> ls-refs: refs/heads/<ref> and HEAD; fetch: a pack, no deltas
 //   POST /<owner>/<repo>/git-receive-pack, and info/refs of it  -> 403: push with nv
 //
+// and the mirror of a repository's refs to Cloudflare Artifacts, for Git to read there
+// (docs/artifacts.md, "The mirror"):
+//
+//   PUT    /<owner>/<repo>/mirror/all?to=<name>   -> the mirror: every ref but `comm` due   (NV_ADMIN only)
+//   DELETE /<owner>/<repo>/mirror/all             -> 204 | 404                           (NV_ADMIN only)
+//   POST   /<owner>/<repo>/mirror/<ref>           -> the mirror: that stopped ref started again (NV_ADMIN only)
+//   GET    /<owner>/<repo>/mirror/all             -> { to, refs: { <ref>: { sent, due, stopped } } } | 404
+//
 // where the key may also come as the password of Basic, and its lack is a 401 that asks for one.
 //
 // A frame is a little-endian u32 length and that many bytes. One push is one
@@ -108,8 +116,9 @@ import { blobHasher, blobId, hash, hasher, objectId } from "./hash.ts";
 import { MERGE_PUSH_LINES, mergeBytes, mergeLines, merging } from "./merger.ts";
 import compiledMerger from "./merger.wasm";
 import { ADOPT_NOTES, type Answer, type Attested, COMM_FORBIDDEN, COMM_PAGE, COMM_REFUSED, enough, EVENTS_PAGE, KINDS, type Landed, type May, type Need, PROMOTED, PROMOTED_ONLY, promotedOnly, PUSH_COMMITS_MAX, PUSH_PARTS_MAX, PUSH_PATHS_MAX, partsOf, SAY_MAX, SCOPE_PATHS, SCOPE_TTL, SCOPE_TTL_MAX, LOG_PAGE, Repo, type Placed, placedOf, type Spots, type Stated, type Step } from "./repo.ts";
-import { PACKED_MAX, asKept, unpacking } from "./unpack.ts";
-import compiledUnpacker from "./unpacker.wasm";
+import { PACKED_MAX, asKept } from "./unpack.ts";
+import { MIRROR_NAME } from "./mirror.ts";
+import { contentOf, read, readingOf, type Run, runsOf, SPAN_MAX, unpack } from "./bucket.ts";
 import { dirsOf, KIND_TREE, knownTree, MAX_FILES, MODE_DIR, MODE_GITLINK, scanTree, type Tree } from "./tree.ts";
 import { contentSaid, dotfile, pathSaid } from "./fsck.ts";
 import { advertisement, command, fetchPack, GitRefusal, lsRefs, type Reading, refusal } from "./git.ts";
@@ -117,6 +126,7 @@ import { ghAnswer } from "./gh.ts";
 
 
 export { Repo };
+export { readingOf };
 import { COMM, commChange, commFile, type CommFiles, commPath, commTooBig } from "./comm.ts";
 
 /// A commit's id, by the compiled BLAKE3 (round 32: the JavaScript one, at a twentieth of the speed,
@@ -754,40 +764,6 @@ async function commitsAnswer(
 /// and held the whole answer before a byte of it went, 60 MB for each id named).
 const READ_AHEAD = 16 << 20;
 const READS_AT_ONCE = 8;
-const SPAN_MAX = 8 << 20;
-
-/// One read of the bucket: the bytes of a pack from `from` to `to`, and the contents in them.
-type Run = { pack: string; from: number; to: number; contents: Placed[] };
-
-/// The reads that bring these contents, those of each pack in the order they are kept in it.
-/// Contents kept by themselves (no pack) are not among them: they are fetched each by itself.
-function runsOf(found: Placed[]): Run[] {
-  const packs = new Map<string, Placed[]>();
-  for (const c of found) {
-    if (!c.pack) continue;
-    const key = hex(c.pack);
-    const wanted = packs.get(key);
-    if (wanted) wanted.push(c);
-    else packs.set(key, [c]);
-  }
-  const runs: Run[] = [];
-  for (const [pack, wanted] of packs) {
-    wanted.sort((a, b) => a.at - b.at);
-    let run: Run | null = null;
-    for (const c of wanted) {
-      const end = c.at + c.length;
-      if (run && end - run.from <= SPAN_MAX) {
-        run.to = Math.max(run.to, end);
-        run.contents.push(c);
-      } else {
-        run = { pack, from: c.at, to: end, contents: [c] };
-        runs.push(run);
-      }
-    }
-  }
-  return runs;
-}
-
 /// Contents kept in packs, read from the bucket a span of a pack at a time, a few reads ahead, and
 /// handed on one at a time: as id and bytes in turn. To a client that takes frames (`z`), a
 /// content kept as one goes as it is kept, and how many bytes it holds after its id; to any other,
@@ -970,15 +946,7 @@ async function inlined(
 }
 
 const merger = merging(compiledMerger);
-const unpack = unpacking(compiledUnpacker);
 
-/// The content these bytes of the bucket are: themselves, or what the frame they are holds.
-function contentOf(c: Placed, stored: Uint8Array): Uint8Array {
-  if (c.raw === undefined) return stored;
-  const bytes = unpack(asKept(stored), c.raw);
-  if (!bytes) throw new Error(`content ${hex(c.id)} is not in the bucket as it was kept`);
-  return bytes;
-}
 
 /// A content as a push with `z` sends it: a byte that says how, and the content as it is (0) or
 /// as a zstd frame after how many bytes it holds (1). The name is worked out here from what the
@@ -1034,31 +1002,6 @@ function statement(bytes: Uint8Array): Attested | null {
 const MERGE_LIMIT = 256 * 1024;
 const MERGE_ATTEMPTS = 16;
 const MERGE_PUSH_LIMIT = 1024 * 1024;
-
-/// The contents of these placed ids, from the bucket: those of a pack a span of it at a time, as a
-/// fetch reads them (fifty-seventh round: one read for each content of a merge of 1,000 paths).
-async function read(env: Env, placed: Placed[]): Promise<Map<string, Uint8Array>> {
-  const out = new Map<string, Uint8Array>();
-  const span = async (run: Run) => {
-    // Nothing to read of empty contents: a range of no bytes is one the bucket refuses.
-    if (run.to === run.from) {
-      for (const c of run.contents) out.set(hex(c.id), contentOf(c, new Uint8Array()));
-      return;
-    }
-    const object = await env.OBJECTS.get(`packs/${run.pack}`, { range: { offset: run.from, length: run.to - run.from } });
-    if (!object) throw new Error(`pack ${run.pack} is not in the bucket`);
-    const bytes = new Uint8Array(await object.arrayBuffer());
-    for (const c of run.contents) out.set(hex(c.id), contentOf(c, bytes.slice(c.at - run.from, c.at - run.from + c.length)));
-  };
-  const alone = async (c: Placed) => {
-    if (c.length === 0) return void out.set(hex(c.id), new Uint8Array());
-    const object = await env.OBJECTS.get(`objects/${hex(c.id)}`);
-    if (!object) throw new Error(`content ${hex(c.id)} is not in the bucket`);
-    out.set(hex(c.id), contentOf(c, new Uint8Array(await object.arrayBuffer())));
-  };
-  await Promise.all([...runsOf(placed).map(span), ...placed.filter((c) => !c.pack).map(alone)]);
-  return out;
-}
 
 /// A push refused for clashing only on paths `.gitattributes` merges by union, merged here as a
 /// sync would merge it: each such path of each commit of the chain, on what the one before it
@@ -1268,19 +1211,6 @@ async function gitAnswer(request: Request, env: Env, repo: DurableObjectStub<Rep
     if (error instanceof GitRefusal) return new Response(refusal(error.message), { headers: result });
     throw error;
   }
-}
-
-/// What `src/git.ts` reads a repository by: its object, and the bucket's contents.
-export function readingOf(env: Env, repo: DurableObjectStub<Repo>): Reading {
-  return {
-    repo,
-    read: (placed) => read(env, placed),
-    direct: async (c) => {
-      const object = await env.OBJECTS.get(`objects/${hex(c.id)}`);
-      if (!object) throw new Error(`content ${hex(c.id)} is not in the bucket`);
-      return object.body;
-    },
-  };
 }
 
 async function gunzip(bytes: Uint8Array, max: number): Promise<Uint8Array> {
@@ -1702,6 +1632,28 @@ const worker = {
           if (said) return json({ error: said }, 400);
         }
         return answered(await repo.scope(who.admin ? null : who.hash, arg, paths, ttl));
+      }
+      if (what === "mirror") {
+        // What the mirror to Artifacts has sent, for whoever may read; set, taken back and started
+        // again with the server's own key alone (`docs/artifacts.md`, "The mirror").
+        if (request.method === "GET" && arg === "all") {
+          if (!(await reading(repo))) return json({ error: "this key may not read this repository" }, 403);
+          const state = await repo.mirrorState();
+          return state ? json(state) : json({ error: "this repository is not mirrored" }, 404);
+        }
+        if (!who.admin) return json({ error: "a mirror is set, taken back and started again with the server's own key" }, 403);
+        if (arg === "all" && request.method === "PUT") {
+          const to = url.searchParams.get("to") ?? "";
+          if (!MIRROR_NAME.test(to)) return json({ error: "`to` names an Artifacts repository: 1 to 100 letters, digits, `.`, `-` and `_`" }, 400);
+          await repo.mirrorSet(to);
+          return json(await repo.mirrorState());
+        }
+        if (arg === "all" && request.method === "DELETE") return (await repo.mirrorUnset()) ? new Response(null, { status: 204 }) : json({ error: "this repository is not mirrored" }, 404);
+        if (arg !== "all" && request.method === "POST") {
+          if (!refOk(arg)) return json({ error: "that is not a name for a ref" }, 400);
+          return (await repo.mirrorResume(arg)) ? json(await repo.mirrorState()) : json({ error: `the mirror of \`${arg}\` has not stopped` }, 404);
+        }
+        return json({ error: "the mirror is `mirror/all` (GET, PUT ?to=, DELETE) and `mirror/<ref>` (POST, to start it again)" }, 405);
       }
       if (what === "events" && request.method === "GET") {
         if (arg !== "all") return json({ error: "events are read as /events/all?after=<seq>" }, 404);

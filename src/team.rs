@@ -439,6 +439,21 @@ pub fn line(event: &serde_json::Value) -> String {
       let text: String = s("text").chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
       if n.is_empty() { format!("to {}: {text}", s("to")) } else { format!("to {} of candidate {n}: {text}", s("to")) }
     }
+    "mirror" => {
+      let stopped = &event["stopped"];
+      let t =
+        |name: &str| stopped[name].as_str().unwrap_or_default().chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>();
+      let why = match t("kind").as_str() {
+        "diverged" if stopped["found"].is_null() => "the ref there was taken away".to_string(),
+        "diverged" => format!("somebody else moved the ref there, to {}", t("found").chars().take(12).collect::<String>()),
+        "too large" => {
+          format!("commit {} alone is past a push's limit of {}", t("commit").chars().take(12).collect::<String>(), t("limit"))
+        }
+        "refused" => format!("Artifacts refused it: {}", t("said")),
+        other => other.to_string(),
+      };
+      format!("the mirror of `{}` to Artifacts stopped: {why}", s("ref"))
+    }
     other => other.to_string(),
   };
   format!("#{seq} {said}")
@@ -523,4 +538,19 @@ pub fn forward(root: &Path, url: &str, label: Option<&str>) -> Result<(usize, u6
     }
   }
   Ok((told, after))
+}
+
+#[cfg(test)]
+mod tests {
+  use super::line;
+
+  #[test]
+  fn a_mirror_that_stopped_says_why() {
+    let diverged = serde_json::json!({ "seq": 7, "kind": "mirror", "ref": "main", "stopped": { "kind": "diverged", "found": "0123456789abcdef0123456789abcdef01234567" } });
+    assert_eq!(line(&diverged), "#7 the mirror of `main` to Artifacts stopped: somebody else moved the ref there, to 0123456789ab");
+    let large = serde_json::json!({ "seq": 8, "kind": "mirror", "ref": "main", "stopped": { "kind": "too large", "commit": "89abcdef0123456789abcdef0123456789abcdef", "limit": "objects" } });
+    assert_eq!(line(&large), "#8 the mirror of `main` to Artifacts stopped: commit 89abcdef0123 alone is past a push's limit of objects");
+    let refused = serde_json::json!({ "seq": 9, "kind": "mirror", "ref": "main", "stopped": { "kind": "refused", "said": "pre-receive\nhook declined" } });
+    assert_eq!(line(&refused), "#9 the mirror of `main` to Artifacts stopped: Artifacts refused it: pre-receive hook declined");
+  }
 }
