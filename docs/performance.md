@@ -786,7 +786,7 @@ implementation of Git's format.
 
 | | |
 | --- | --- |
-| `packreader.wasm` | 314,244 bytes (115,199 gzipped) |
+| `packreader.wasm` | 314,295 bytes (115,230 gzipped) |
 | Clean build, wasm32, release | 9.5 s |
 | Crates besides its own | 74 |
 
@@ -798,8 +798,8 @@ being what the reader's instance grew to:
 | Range | Pack | Objects | Unpacked | Time | Memory |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | the last commit | 0.3 MB | 31 | 1.4 MB | 21 ms | 3.0 MB |
-| the last 10 | 1.4 MB | 340 | 16.7 MB | 108 ms | 17.6 MB |
-| the last 40 | 4.7 MB | 3,573 | 254 MB, then refused | 1,188 ms | 37.4 MB |
+| the last 10 | 1.4 MB | 340 | 16.7 MB | 105 ms | 17.6 MB |
+| the last 40 | 4.7 MB | 3,573 | 254 MB, then refused | 1,170 ms | 38.0 MB |
 
 Objects come out one at a time, so memory follows the pack and the
 objects deltas still stand on, not what it unpacks to. The last row is

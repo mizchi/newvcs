@@ -21,6 +21,7 @@ const git = (dir: string, args: string[], input?: string | Uint8Array) =>
   execFileSync("git", ["-C", dir, ...args], {
     input,
     maxBuffer: 1 << 30,
+    timeout: 60_000,
     env: { ...process.env, GIT_AUTHOR_NAME: "a", GIT_AUTHOR_EMAIL: "a@a", GIT_COMMITTER_NAME: "a", GIT_COMMITTER_EMAIL: "a@a", GIT_AUTHOR_DATE: "1700000000 +0000", GIT_COMMITTER_DATE: "1700000000 +0000" },
   });
 
@@ -154,6 +155,17 @@ test("an object larger than an object may be is refused before it is unpacked, a
   assert.ok(deltasIn(grows) > 0, "the file is kept as deltas");
   assert.equal(all(grows, { object: 3400 }).length, 6);
   refused(() => all(grows, { object: 3399 }), /larger than/);
+  // Making a delta takes its chain's largest object twice and the chain's instructions: a limit of
+  // its own, said as that, not as an object too large.
+  assert.equal(all(grows, { chain: 3 * 3400 }).length, 6);
+  refused(() => all(grows, { chain: 2 * 3400 }), /chain/);
+});
+
+test("a limit is a whole number no larger than the one a pack is held to", () => {
+  const pack = packOf(repo, [], "main\n");
+  for (const limits of [{ objects: -1 }, { object: Infinity }, { unpacked: 0.5 }, { object: NaN }, { chain: (48 << 20) + 1 }, { objects: 200_001 }]) {
+    assert.throws(() => readPack(pack, limits).next(), /limit/, JSON.stringify(limits));
+  }
 });
 
 /// Every object of a pack, and what it unpacked.

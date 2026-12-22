@@ -18,6 +18,10 @@ pub struct Limits {
   pub object: u64,
   pub unpacked: u64,
   pub objects: u32,
+  /// What making one delta may take: its chain's largest object twice, and every delta of the
+  /// chain inflated (`gix-pack`'s `resolve_deltas`). Its own limit, not the object's times a
+  /// number: a chain of deltas each near the size it makes needs more than three objects.
+  pub chain: u64,
 }
 
 /// One object of the pack, as Git has it.
@@ -93,9 +97,9 @@ impl<'a> Reading<'a> {
     }
     let file = data::File::from_data(pack, std::path::PathBuf::new(), HASH)
       .map_err(|e| format!("not a pack Git reads: {e}"))?
-      // Making a delta takes the largest object of its chain twice and the chain's deltas
-      // (`gix-pack`'s `resolve_deltas`); each object is held to its size before, below.
-      .with_alloc_limit_bytes(usize::try_from(limits.object.saturating_mul(3)).ok());
+      // Each object is held to its size before it is made, below; what is left to refuse here is
+      // a chain that needs more to make than it may.
+      .with_alloc_limit_bytes(usize::try_from(limits.chain).ok());
     if file.num_objects() > limits.objects {
       return Err(format!("a pack of {} objects, where {} are taken", file.num_objects(), limits.objects));
     }
@@ -206,7 +210,10 @@ impl<'a> Reading<'a> {
     let outcome = file.decode_entry(entry, &mut out, &mut self.inflate, &resolve, &mut self.cache).map_err(|e| {
       let said = e.to_string();
       if said.contains("limit") || said.contains("too large") || said.contains("exhaust") {
-        format!("a delta at {at} makes an object larger than {} that an object may be", self.limits.object)
+        format!(
+          "a delta at {at} needs more than the {} bytes making a delta may take: its chain's largest object twice, and its chain's deltas",
+          self.limits.chain
+        )
       } else {
         format!("a delta at {at} of the pack: {said}")
       }
@@ -285,12 +292,12 @@ fn say(bytes: Vec<u8>) {
 /// # Safety
 /// `at` and `len` are what `alloc` gave and was given, and are not used by the host again.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn open(at: *mut u8, len: usize, object: f64, unpacked: f64, objects: u32) -> i32 {
+pub unsafe extern "C" fn open(at: *mut u8, len: usize, object: f64, unpacked: f64, objects: u32, chain: f64) -> i32 {
   unsafe {
     *std::ptr::addr_of_mut!(READING) = None;
     *std::ptr::addr_of_mut!(PACK) = Vec::from_raw_parts(at, len, len.max(1));
     let pack: &'static [u8] = &*std::ptr::addr_of!(PACK);
-    match Reading::open(pack, Limits { object: object as u64, unpacked: unpacked as u64, objects }) {
+    match Reading::open(pack, Limits { object: object as u64, unpacked: unpacked as u64, objects, chain: chain as u64 }) {
       Ok(r) => {
         *std::ptr::addr_of_mut!(READING) = Some(r);
         0

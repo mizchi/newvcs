@@ -16,7 +16,7 @@ const readPack = reading(new Module(readFileSync(join(import.meta.dirname, "../s
 const scratch = mkdtempSync(join(tmpdir(), "treediff-"));
 after(() => rmSync(scratch, { recursive: true, force: true }));
 const env = { ...process.env, GIT_AUTHOR_NAME: "a", GIT_AUTHOR_EMAIL: "a@a", GIT_COMMITTER_NAME: "a", GIT_COMMITTER_EMAIL: "a@a" };
-const git = (dir: string, args: string[], input?: string) => execFileSync("git", ["-C", dir, ...args], { input, env, maxBuffer: 1 << 30 });
+const git = (dir: string, args: string[], input?: string) => execFileSync("git", ["-C", dir, ...args], { input, env, maxBuffer: 1 << 30, timeout: 60_000 });
 
 const repo = mkdtempSync(join(scratch, "repo-"));
 git(repo, ["init", "-q", "-b", "main"]);
@@ -97,6 +97,7 @@ function gitSays(commit: string): string[] {
   for (let i = 0; i + 1 < parts.length; i += 2) lines.push(`${parts[i]}\t${parts[i + 1]}`);
   return lines;
 }
+const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const asLine = (c: RawChange) => `:${c.oldMode} ${c.newMode} ${c.oldId} ${c.newId} ${c.status}\t${c.path}`;
 
 const commits = git(repo, ["rev-list", "--reverse", "main"]).toString().trim().split("\n");
@@ -137,5 +138,32 @@ test("a path a tree may not have is refused, not walked", async () => {
     const bad = entry("100644", name, blob);
     const trees = new Map([["bad", bad]]);
     await assert.rejects(treeChanges(async (id) => trees.get(id)!, null, "bad"), /name/, JSON.stringify(name));
+  }
+});
+
+test("a file of mode 100664 is a file of 100644, as Git reads a tree", async () => {
+  const blob = git(repo, ["hash-object", "-w", "--stdin"], "one\n").toString().trim();
+  const other = git(repo, ["hash-object", "-w", "--stdin"], "two\n").toString().trim();
+  const tree = (...entries: [string, string, string][]) => {
+    const parts = entries.map(([mode, name, id]) => Buffer.concat([Buffer.from(`${mode} ${name}\0`), Buffer.from(id, "hex")]));
+    const bytes = Buffer.concat(parts);
+    const id = execFileSync("git", ["-C", repo, "hash-object", "-w", "-t", "tree", "--literally", "--stdin"], { input: bytes, timeout: 60_000 }).toString().trim();
+    return [id, new Uint8Array(bytes)] as const;
+  };
+  const trees = new Map<string, Uint8Array>();
+  const made = (...entries: [string, string, string][]) => {
+    const [id, bytes] = tree(...entries);
+    trees.set(id, bytes);
+    return id;
+  };
+  const a = made(["100664", "f", blob], ["100644", "g", blob]);
+  const b = made(["100644", "f", blob], ["100664", "g", other]);
+  const c = made(["100755", "f", blob], ["100664", "g", other]);
+  for (const [from, to] of [[null, a], [a, b], [b, c], [c, a]] as const) {
+    const said = git(repo, ["diff-tree", "-r", "--raw", "--no-renames", "--no-abbrev", "-z", from ?? EMPTY_TREE, to]);
+    const parts = said.toString("latin1").split("\0");
+    const lines: string[] = [];
+    for (let i = 0; i + 1 < parts.length; i += 2) lines.push(`${parts[i]}\t${parts[i + 1]}`);
+    assert.deepEqual((await treeChanges(async (id) => trees.get(id)!, from, to)).map(asLine), lines, `${from} ${to}`);
   }
 });

@@ -513,7 +513,11 @@ and decide the questions above before the mirror is turned on.
    - What a pack is held to (`PACK_LIMITS`): its checksum, before
      anything of it is read. 200,000 objects at most, before anything
      is read. Each object is 16 MiB at most, as a content of a push is;
-     a delta is held to the size it says it makes before it is made.
+     a delta is held to the size it says it makes before it is made,
+     and making one to 48 MiB: twice its chain's largest object, and
+     the chain's deltas. A chain that needs more (its deltas each near
+     the size they make) is refused as that, though each object of it
+     is within its limit.
      All of it may unpack to 256 MiB at most, counting every object and
      every delta inflated. Refused too: a delta that stands on an
      object the pack does not have (a thin pack: the follower does not
@@ -529,7 +533,8 @@ and decide the questions above before the mirror is turned on.
      change modes, turn a file into a link, a file into a directory and
      back, remove a directory whole, and add, move and remove a
      submodule. Only directories whose ids differ on the two sides are
-     read. The tree diff is not borrowed: `gix-diff` asks for objects as
+     read. A file of mode 100664, which the server takes, is read as
+     Git reads it: as 100644. The tree diff is not borrowed: `gix-diff` asks for objects as
      it goes, and here a tree may be one the server works out of its own
      commits, from the bucket. An entry's name is held to `nameOk`, the
      one check of a name; the rest of what a tree is checked for is
@@ -537,7 +542,7 @@ and decide the questions above before the mirror is turned on.
    - Not done, and open:
      - A pack is read in memory, and its worst case nears a Worker's
        128 MB: 32 MiB of pack (a request's body), 48 MiB to make a
-       delta of a chain of 16 MiB objects, 16 MiB of objects kept for
+       delta, 16 MiB of objects kept for
        deltas, the object handed out, and the ids of 200,000 objects.
        What the deployment check finds of `workerd` may lower the
        limits.

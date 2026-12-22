@@ -10,7 +10,7 @@
 // An entry's name is held to what a tree may have (`nameOk`, `commit.ts`) as its tree is read; the
 // rest of what a tree is checked for is where a commit is taken in.
 
-import { nameOk } from "./commit.ts";
+import { canonMode, MODES, nameOk } from "./commit.ts";
 
 /// A Git tree's bytes, by its id.
 export type TreeOf = (id: string) => Promise<Uint8Array>;
@@ -19,13 +19,9 @@ export type TreeOf = (id: string) => Promise<Uint8Array>;
 /// (forty zeros for nothing), the path as a string of one character for each byte.
 export type RawChange = { oldMode: string; newMode: string; oldId: string; newId: string; status: "A" | "D" | "M" | "T"; path: string };
 
-/// What a tree may hold: a file, an executable, a link, a directory, a commit of another repository.
-const FILE = 0o100644;
-const EXEC = 0o100755;
 const LINK = 0o120000;
 const DIR = 0o40000;
 const GITLINK = 0o160000;
-const MODES = new Set([FILE, EXEC, LINK, DIR, GITLINK]);
 
 const NOTHING_MODE = "000000";
 const NOTHING_ID = "0".repeat(40);
@@ -39,14 +35,16 @@ function entriesOf(bytes: Uint8Array): Entry[] {
     const space = bytes.indexOf(0x20, at);
     const nul = space < 0 ? -1 : bytes.indexOf(0, space);
     if (space < 0 || nul < 0 || nul + 21 > bytes.length) throw new Error("a Git tree is cut short");
-    const mode = parseInt(String.fromCharCode(...bytes.subarray(at, space)), 8);
-    if (!MODES.has(mode)) throw new Error(`a Git tree has an entry of mode ${String.fromCharCode(...bytes.subarray(at, space))}`);
+    // What the server takes in a tree (`MODES`), read as Git reads it: 100664 is 100644.
+    const written = parseInt(String.fromCharCode(...bytes.subarray(at, space)), 8);
+    if (!MODES.includes(written)) throw new Error(`a Git tree has an entry of mode ${String.fromCharCode(...bytes.subarray(at, space))}`);
     const raw = bytes.subarray(space + 1, nul);
     if (!nameOk(raw)) throw new Error(`a Git tree has an entry whose name no tree may have: ${JSON.stringify(String.fromCharCode(...raw))}`);
     let name = "";
     for (const b of raw) name += String.fromCharCode(b);
     let id = "";
     for (const b of bytes.subarray(nul + 1, nul + 21)) id += b.toString(16).padStart(2, "0");
+    const mode = canonMode(written);
     out.push({ name, mode, id, key: mode === DIR ? `${name}/` : name });
     at = nul + 21;
   }
