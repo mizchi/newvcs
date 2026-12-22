@@ -13,7 +13,7 @@ The [README](../README.md) says what nv is, and [CONTRIBUTING](../CONTRIBUTING.m
 | [nv and Jujutsu](jj.md) | following changes without being told, many writers, conflicts and sharing a directory with Git, side by side |
 | [The server](server.md) | pushing at once, who may read and write, where contents are kept |
 | [Issues and pull requests (`comm`)](comm.md) | issues and pull requests as files on a ref of their own, every write a new file; `nv issue`, `nv pr`, Git clones and `gh` speaking to the server |
-| [Git through Cloudflare Artifacts](artifacts.md) | the design, its push client and mirror built, turned on nowhere yet: the nv server mirrors its refs into an Artifacts repository for Git, and follows what Git pushes there |
+| [Git through Cloudflare Artifacts](artifacts.md) | the design, its push client, mirror and read tokens built, turned on nowhere yet: the nv server mirrors its refs into an Artifacts repository for Git, and follows what Git pushes there |
 | [Kills, crashes and waits](safety.md) | how long nv waits, what a machine that goes down keeps, the models checked against nv |
 | [Not done](limitations.md) | what is missing or known to differ |
 | [What reviewers found](review-history.md) | every round of independent review, and what was fixed |

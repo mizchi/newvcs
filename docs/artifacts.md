@@ -3,9 +3,9 @@
 This is the design, written before the tests, as [comm](comm.md) was.
 It names the property in `AGENTS.md` each part leans on, what it gives
 up, and what has to be measured before it is believed. Of it, the first
-two steps of the order of work are built: the push client
-(`server/src/gitpush.ts`) and the mirror (`server/src/mirror.ts`). No
-deployment mirrors anything yet: the mirror needs the `ARTIFACTS`
+three steps of the order of work are built: the push client
+(`server/src/gitpush.ts`), the mirror and the tokens for Git's readers
+(`server/src/mirror.ts`). No deployment mirrors anything yet: the mirror needs the `ARTIFACTS`
 binding, which `server/cloudflare.config.ts` does not declare, and the
 deployment check comes first.
 
@@ -433,6 +433,43 @@ and decide the questions above before the mirror is turned on.
 3. **Tokens for Git's readers**, minted for a key that may read, and
    revoked when it is taken back or replaced: tests first that a fetch
    with the token is refused after either.
+   *Built* (`server/src/mirror.ts`, `server/test/tokens.test.ts`):
+   - `POST /<o>/<r>/token/read`, by any key that may read a mirrored
+     repository, answers `{ remote, token, expires }` with
+     `Cache-Control: no-store`: a `read` token of its Artifacts
+     repository for an hour (`READ_TOKEN_TTL_S`; keys have no end of
+     their own to be shorter than). Git fetches with it as a bearer
+     (`git -c http.extraHeader="Authorization: Bearer $TOKEN" clone
+     $REMOTE`) or as the password of Basic. A write token is not handed
+     out: `token/write` is a 404, and the mirror's own stays in memory.
+   - The object keeps each token's id, the label and hash of the key it
+     went to, the Artifacts repository and when it expires; never the
+     token. A token is stale when its key is no longer under its label
+     (taken back, or the label given another key; granted again as
+     itself, as another kind, it keeps its tokens, since every kind of
+     key reads), or when its repository is not the mirror's (taken back
+     or set elsewhere).
+   - Stale tokens are revoked through the binding before the change is
+     answered: `DELETE` of a key, a grant under its label, and `PUT` or
+     `DELETE` of the mirror. A `DELETE` of a key already taken back
+     revokes what is left of its tokens too, so that one sent again
+     after a revoke cut short finishes it. A token minted while its key
+     was taken back is revoked, and not handed out (403).
+   - A revoke Artifacts does not confirm (a throw, or `false`) keeps
+     the id, is said in the answer (`tokens: { unconfirmed }`; the
+     `DELETE` of a key answers 200 with it rather than 204), and is
+     tried again on the alarm after a wait that starts at a second and
+     doubles to ten minutes. The object has one alarm: it is set for the
+     soonest of the mirror's run and a revoke to try again, and a run
+     whose time has not come waits when it goes off for a revoke.
+   - Tokens past their time are let go of without a revoke.
+   - Not done, and open:
+     - A token handed to the server's own key is not revoked when
+       `NV_ADMIN` is changed: it lives its hour.
+     - How soon Artifacts refuses a revoked token is item 6 of the
+       deployment check. Until then, "refused by the next request" holds
+       of the stand-in, not of Artifacts.
+     - No client command asks for a token yet: it is the request above.
 4. **The deployment check** above, by the deployer, and this document
    brought up to date with what it found.
 5. **Following Git's writes:** first a pack reader for the Worker and

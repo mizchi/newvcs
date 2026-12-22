@@ -13,7 +13,14 @@ import { bucket, crossing, registerWorkerd, storage, stub } from "./durable.ts";
 registerWorkerd();
 // What is held, told from what is only not collected yet.
 setFlagsFromString("--expose-gc");
-const gc = runInNewContext("gc") as () => void;
+const collect = runInNewContext("gc") as () => void;
+/// Garbage collected, and the memory of the array buffers it freed given back. V8 gives that back
+/// on a thread of its own after a collection, and `arrayBuffers` counts it until then; the next
+/// collection waits for it first. Collected once, a machine whose cores were busy with other tests
+/// counted buffers already freed as held, 21 to 30 MB of them: 3 of 6 runs of these tests alone,
+/// beside six busy processes, failed; none of 8 with `--single-threaded-gc`, none of 10 collected
+/// twice.
+const gc = () => (collect(), collect());
 const { Repo } = await import("../src/repo.ts");
 const worker = (await import("../src/index.ts")).default;
 

@@ -29,7 +29,7 @@ import { foldChanged, LIVE, refoldLive, spellChange, spellSets, type Sql, unspel
 import { TAKEN_BACK } from "./body.ts";
 import { RPC_MAX, unframed } from "./steps.ts";
 import { blobId, objectId } from "./hash.ts";
-import { type ArtifactsLike, type Held, MIRROR_SCHEMA, mirrorLanded, mirrorResume, mirrorRun, mirrorSeen, mirrorSet, mirrorState, type MirrorStorage, mirrorUnset, type Stopped } from "./mirror.ts";
+import { type ArtifactsLike, type Held, MIRROR_SCHEMA, mirrorDue, mirrorLanded, mirrorResume, mirrorRevokeStale, mirrorRun, mirrorSeen, mirrorSet, mirrorState, type MirrorStorage, mirrorToken, mirrorUnset, nextWake, type Stopped } from "./mirror.ts";
 import { readingOf } from "./bucket.ts";
 import { COMM, COMM_REF, commChange, commFile, commPath, type CommFiles, type CommItem, fold, mergeFile, ulidOf } from "./comm.ts";
 
@@ -2732,16 +2732,36 @@ export class Repo extends DurableObject<Env> {
   private mirrorHeld: { target: Held } = { target: null };
 
   /// The mirror's tables, and its alarm: set once the write that asks for it is done, as a push
-  /// marks its ref due inside the transaction that lands it. An alarm set for a write that was
-  /// rolled back finds nothing due, and does nothing.
+  /// marks its ref due inside the transaction that lands it, for the soonest of what is waited for.
+  /// An alarm set for a write that was rolled back finds nothing due, and does nothing.
   private mirrorStore(): MirrorStorage {
+    const sql = this.ctx.storage.sql as unknown as Sql;
     return {
-      sql: this.ctx.storage.sql as unknown as Sql,
-      setAlarm: (at) => {
-        queueMicrotask(() => void this.ctx.storage.setAlarm(at));
-        return Promise.resolve();
-      },
+      sql,
+      wake: () =>
+        queueMicrotask(() => {
+          const at = nextWake(sql);
+          if (at !== null) void this.ctx.storage.setAlarm(at);
+        }),
     };
+  }
+
+  private get artifacts(): ArtifactsLike | undefined {
+    return (this.env as { ARTIFACTS?: ArtifactsLike }).ARTIFACTS;
+  }
+
+  /// A read token of the mirror's Artifacts repository for the key of `hash`, or for the server's
+  /// own key (null).
+  mirrorToken(hash: string | null): ReturnType<typeof mirrorToken> {
+    this.schema();
+    return mirrorToken(this.mirrorStore(), this.artifacts, hash);
+  }
+
+  /// The tokens of keys taken back or replaced, and of a mirror taken back or set elsewhere,
+  /// revoked: how many Artifacts did not confirm.
+  mirrorRevokeStale(label?: string): Promise<number> {
+    this.schema();
+    return mirrorRevokeStale(this.mirrorStore(), this.artifacts, { label });
   }
 
   /// The repository mirrored to the Artifacts repository `name`: each of its refs due.
@@ -2768,11 +2788,17 @@ export class Repo extends DurableObject<Env> {
     return mirrorResume(this.mirrorStore(), ref, to, found);
   }
 
-  /// The alarm: the mirror's run, the only thing it is set for.
+  /// The alarm: revokes to try again, and the mirror's run once its time has come. Set for the
+  /// soonest of them, it goes off for one before the other's time, which then waits.
   async alarm(): Promise<void> {
     this.schema();
-    const reading = readingOf(this.env, this as unknown as DurableObjectStub<Repo>);
-    await mirrorRun(this.mirrorStore(), reading, (this.env as { ARTIFACTS?: ArtifactsLike }).ARTIFACTS, this.mirrorHeld, (body) => void this.event("mirror", body));
+    const store = this.mirrorStore();
+    await mirrorRevokeStale(store, this.artifacts, { due: true });
+    if (mirrorDue(store.sql)) {
+      const reading = readingOf(this.env, this as unknown as DurableObjectStub<Repo>);
+      await mirrorRun(store, reading, this.artifacts, this.mirrorHeld, (body) => void this.event("mirror", body));
+    }
+    store.wake();
   }
 
   /// An event, numbered in the order the repository took it: what a worker reads from its cursor.
