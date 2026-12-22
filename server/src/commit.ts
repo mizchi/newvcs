@@ -297,6 +297,10 @@ export function gitlinkOk(mode: number, id: Uint8Array): boolean {
 }
 
 export const MODES = [0o100644, 0o100755, 0o100664, 0o120000, 0o40000, 0o160000];
+/// A mode as Git reads it from a tree (`canon_mode`): a regular file's is 100644 or 100755 by
+/// whether it may be run, whatever else a tree says of it (hundred and first round: a tree's
+/// 100664 was shown, and a change of 100644 to it alone was a change Git does not see).
+export const canonMode = (mode: number) => ((mode & 0o170000) === 0o100000 ? (mode & 0o100 ? 0o100755 : 0o100644) : mode);
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 /// A name as text, every character of it: a `TextDecoder` drops a leading U+FEFF unless told not
 /// to, and `\uFEFFfoo` read as `foo` was taken for `foo` itself, beside it, as what a removal

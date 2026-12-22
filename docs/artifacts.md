@@ -5,7 +5,8 @@ It names the property in `AGENTS.md` each part leans on, what it gives
 up, and what has to be measured before it is believed. Of it, the first
 three steps of the order of work are built: the push client
 (`server/src/gitpush.ts`), the mirror and the tokens for Git's readers
-(`server/src/mirror.ts`). No deployment mirrors anything yet: the mirror needs the `ARTIFACTS`
+(`server/src/mirror.ts`); of the fifth, the pack reader and the changes
+of a commit worked out from its trees. No deployment mirrors anything yet: the mirror needs the `ARTIFACTS`
 binding, which `server/cloudflare.config.ts` does not declare, and the
 deployment check comes first.
 
@@ -500,6 +501,54 @@ and decide the questions above before the mirror is turned on.
    measured as above; then fast-forwards of one line taken
    in; then merges, with the server's changes for commits of more than
    one parent listed above.
+   *Built, its first part* (`server/src/packread.ts` with
+   `server/packreader/`, `server/src/treediff.ts`, and their tests);
+   nothing calls them yet:
+   - **The pack reader** is `gix-pack`'s decoding of pack data, compiled
+     to WebAssembly (`src/packreader.wasm`, 314 KB). Each object comes
+     out as Git has it, named by the SHA-1 of what it is, the same as
+     `git cat-file --batch` gives for packs with deltas against offsets
+     and against ids. Its choice and numbers are in
+     [performance](performance.md#reading-a-git-pack-in-the-worker).
+   - What a pack is held to (`PACK_LIMITS`): its checksum, before
+     anything of it is read. 200,000 objects at most, before anything
+     is read. Each object is 16 MiB at most, as a content of a push is;
+     a delta is held to the size it says it makes before it is made,
+     and making one to 48 MiB: twice its chain's largest object, and
+     the chain's deltas. A chain that needs more (its deltas each near
+     the size they make) is refused as that, though each object of it
+     is within its limit.
+     All of it may unpack to 256 MiB at most, counting every object and
+     every delta inflated. Refused too: a delta that stands on an
+     object the pack does not have (a thin pack: the follower does not
+     ask for one), and bytes past the last object.
+   - Objects come out one at a time. What is held while a pack is read
+     is the pack, the object being made, and the objects the deltas
+     still to come stand on: 16 MiB of them, and twice the largest of a
+     chain while it is made. A pack can be refused after objects of it
+     came out, so nothing is taken from one until it is read to its end.
+   - **The changes of a commit** come from its tree and its first
+     parent's (`treeChanges`). They are what `git diff-tree -r --raw
+     --no-renames` says, in its order, for twelve commits that edit,
+     change modes, turn a file into a link, a file into a directory and
+     back, remove a directory whole, and add, move and remove a
+     submodule. Only directories whose ids differ on the two sides are
+     read. A file of mode 100664, which the server takes, is read as
+     Git reads it: as 100644. The tree diff is not borrowed: `gix-diff` asks for objects as
+     it goes, and here a tree may be one the server works out of its own
+     commits, from the bucket. An entry's name is held to `nameOk`, the
+     one check of a name; the rest of what a tree is checked for is
+     where a commit is taken in, the next part.
+   - Not done, and open:
+     - A pack is read in memory, and its worst case nears a Worker's
+       128 MB: 32 MiB of pack (a request's body), 48 MiB to make a
+       delta, 16 MiB of objects kept for
+       deltas, the object handed out, and the ids of 200,000 objects.
+       What the deployment check finds of `workerd` may lower the
+       limits.
+     - A history that unpacks to more than 256 MiB, such as this
+       repository's whole history, is more than one pack. It is fetched
+       a part at a time, when following asks for it.
 6. **The Worker taking Git's push**, if it is still needed.
 
 ## Given up, and open

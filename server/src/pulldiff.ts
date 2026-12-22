@@ -4,7 +4,7 @@
 // contents read and held to their ids, and each file diffed with nv's own line diff
 // (`src/textdiff.rs`, compiled into the merger), so that what `gh pr diff` prints is what `git
 // diff` and `nv git diff` print of the same history.
-import { hex, unhex } from "./commit.ts";
+import { canonMode, hex, unhex } from "./commit.ts";
 import { blobId, objectId } from "./hash.ts";
 import { eachEntry, KIND_TREE, MODE_DIR, MODE_GITLINK } from "./tree.ts";
 import type { Merger } from "./merger.ts";
@@ -50,10 +50,6 @@ const encoder = new TextEncoder();
 const kind = (mode: number) => mode & 0o170000;
 const KIND_REGULAR = 0o100000;
 const sidesBinary = (old: Side | null, now: Side | null) => (old?.binary ?? false) || (now?.binary ?? false);
-/// A mode as Git reads it from a tree (`canon_mode`): a regular file's is 100644 or 100755 by
-/// whether it may be run, whatever else a tree says of it (hundred and first round: a tree's
-/// 100664 was shown, and a change of 100644 to it alone was a change Git does not see).
-export const canonMode = (mode: number) => (kind(mode) === 0o100000 ? (mode & 0o100 ? 0o100755 : 0o100644) : mode);
 const same = (a: Entry | null, b: Entry | null) => (a === null ? b === null : b !== null && a.mode === b.mode && a.id === b.id);
 /// Paths in the order Git writes them: by their bytes.
 const byBytes = (a: string, b: string) => {

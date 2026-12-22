@@ -1,0 +1,29 @@
+[package]
+name = "newvcs-packreader"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Reading a pack Git sends, for the Worker: gitoxide's decoding of pack data (gix-pack), compiled to WebAssembly"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+# gix-pack's decoding of pack data and not its store: entries, zlib and both kinds of delta. Its
+# `streaming-input` reads a pack from a file and does not build for wasm32; the entries are walked
+# here instead, one `entry()` after another.
+[dependencies]
+gix-error = "0.5"
+gix-hash = { version = "0.29", features = ["sha1"] }
+gix-object = "0.67"
+gix-pack = { version = "=0.78.0", default-features = false, features = ["sha1", "pack-cache-lru-dynamic"] }
+gix-zlib = "0.4"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+
+# Not part of the nv package above it.
+[workspace]
