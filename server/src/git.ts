@@ -484,7 +484,7 @@ async function zlib(bytes: Uint8Array): Promise<Uint8Array> {
 
 /// What a fetch is sent: Git's ids of its commits (and nv's, to read them), of its trees, and the
 /// placed contents.
-export type Planned = { commits: Uint8Array[]; trees: Uint8Array[]; blobs: Placed[]; blobShas: Uint8Array[]; treeBytes: number };
+export type Planned = { commits: Uint8Array[]; trees: Uint8Array[]; blobs: Placed[]; blobShas: Uint8Array[]; treeSizes: number[] };
 
 export async function plan(d: Deriving, wants: Uint8Array[], haves: Uint8Array[]): Promise<Planned> {
   const walk = await d.r.repo.gitWalk(wants, haves);
@@ -492,7 +492,7 @@ export async function plan(d: Deriving, wants: Uint8Array[], haves: Uint8Array[]
   const commits = Array.from({ length: count }, (_, i) => walk.ids.slice(32 * i, 32 * i + 32));
   const trees: Uint8Array[] = [];
   const treeSet = new Set<string>();
-  let treeBytes = 0;
+  const treeSizes: number[] = [];
   // A tree is sent once, but looked through once for each tree it is compared with: what it has
   // that one does not, another may have, and the first look may have been the one that was spared.
   const looked = new Set<string>();
@@ -515,7 +515,7 @@ export async function plan(d: Deriving, wants: Uint8Array[], haves: Uint8Array[]
       if (!treeSet.has(hex(a))) {
         treeSet.add(hex(a));
         trees.push(a);
-        treeBytes += d.tree(a).length;
+        treeSizes.push(d.tree(a).length);
       }
       const theirs = b ? parseGitTree(d.tree(b)) : new Map<string, GitEntry>();
       for (const [name, e] of parseGitTree(d.tree(a))) {
@@ -543,7 +543,7 @@ export async function plan(d: Deriving, wants: Uint8Array[], haves: Uint8Array[]
   const blobs: Placed[] = [];
   for (let from = 0; from < ids.length; from += IDS_PER_CALL) blobs.push(...(await d.r.repo.where(ids.slice(from, from + IDS_PER_CALL))));
   if (blobs.length < ids.length) throw new Error("a content Git is to be sent is not in this repository");
-  return { commits, trees, blobs, blobShas, treeBytes };
+  return { commits, trees, blobs, blobShas, treeSizes };
 }
 
 /// The pack, a piece at a time, its SHA-1 last.

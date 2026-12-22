@@ -39,6 +39,8 @@ export const PUSH_WAIT_MS = 120_000;
 
 export type PushOptions = {
   limits?: Limits;
+  /// How many commits are planned at once, at most (`PLAN_COMMITS`).
+  chunk?: number;
   wait?: number;
   /// Told the old value and the commit the ref is about to be moved to, before the push is sent,
   /// and only if it is (`sending`, `docs/artifacts.md`).
@@ -101,15 +103,15 @@ function advertised(bytes: Uint8Array): Advertised {
   return { refs, capabilities };
 }
 
-/// The most a pack of these may come to: each object's head and its bytes as zlib holds them,
-/// stored or deflated, at their worst.
-function packBound(planned: Planned, commitBytes: number[]): number {
-  const entry = (n: number) => 10 + n + 5 * Math.ceil(Math.max(n, 1) / 16384) + 16;
-  let bound = 12 + 20 + planned.treeBytes + planned.trees.length * entry(0);
-  for (const n of commitBytes) bound += entry(n);
-  for (const c of planned.blobs) bound += entry(c.raw ?? c.length);
-  return bound;
-}
+/// The most one object may come to in a pack: its head and its bytes as zlib holds them, stored
+/// or deflated, at their worst.
+const entryBound = (n: number) => 10 + n + 5 * Math.ceil(Math.max(n, 1) / 16384) + 16;
+/// A pack's head and its SHA-1.
+const PACK_FRAME = 12 + 20;
+
+/// How many commits are planned at once, at most, to size a push: what is planned is held, and a
+/// history of thousands of commits planned whole would not fit in a Worker.
+export const PLAN_COMMITS = 64;
 
 /// Pushes `tip`, a commit of the nv repository `r` reads, to `refs/heads/<ref>` of `to`, from
 /// `old` (Git's id of the commit the ref was left at, or null where there was none). A push past
@@ -165,40 +167,59 @@ export async function pushRef(r: Reading, to: Target, ref: string, old: string |
     const count = walk.ids.length / 32;
     // Oldest first.
     const line = Array.from({ length: count }, (_, i) => ({ id: walk.ids.slice(32 * (count - 1 - i), 32 * (count - i)), sha: hex(walk.shas.slice(20 * (count - 1 - i), 20 * (count - i))) }));
-    const sized = async (k: number) => {
-      const planned = await plan(d, [line[k]!.id], haves);
-      const objects = planned.commits.length + planned.trees.length + planned.blobs.length;
-      const commitBytes: number[] = [];
-      for (let from = 0; from < planned.commits.length; ) {
-        const got = await r.repo.gitCommits(planned.commits.slice(from));
-        commitBytes.push(...got.map((b) => b.length));
-        from += got.length;
+    if (count === 0) return { kind: "refused", said: `${tipSha} is not ahead of ${old}, where the ref is: only a fast-forward is pushed` };
+    // The oldest stands on the old value, or on nothing where there was none: else the ref would
+    // be moved off its line.
+    const [oldest] = await r.repo.gitCommits([line[0]!.id]);
+    const parent = /^tree [0-9a-f]{40}\n(?:parent ([0-9a-f]{40})\n)?/.exec(decoder.decode(oldest!.subarray(0, 120)))?.[1] ?? null;
+    if (parent !== old) return { kind: "refused", said: `${tipSha} is not ahead of ${old ?? "nothing"}, where the ref is: only a fast-forward is pushed` };
+
+    // The commits that fit, oldest first, a part at a time: a part that does not fit is halved
+    // until one commit is left, and one commit that does not is where the push stops. What each
+    // part adds is counted once: a tree or a content the parts before it have is not.
+    const chosen: Planned = { commits: [], trees: [], blobs: [], blobShas: [], treeSizes: [] };
+    const seen = new Set<string>();
+    let [objects, bytes] = [0, PACK_FRAME];
+    const most = Math.max(1, options.chunk ?? PLAN_COMMITS);
+    let n = most;
+    let from = 0;
+    while (from < line.length) {
+      n = Math.min(n, line.length - from);
+      const part = await plan(d, [line[from + n - 1]!.id], from === 0 ? haves : [line[from - 1]!.id]);
+      const trees = part.trees.flatMap((t, i) => (seen.has(`t${hex(t)}`) ? [] : [{ t, size: part.treeSizes[i]! }]));
+      const blobs = part.blobs.filter((c) => !seen.has(`b${hex(c.id)}`));
+      let added = 0;
+      for (let at = 0; at < part.commits.length; ) {
+        const got = await r.repo.gitCommits(part.commits.slice(at));
+        for (const b of got) added += entryBound(b.length);
+        at += got.length;
       }
-      const bytes = packBound(planned, commitBytes);
-      return { planned, over: objects > limits.objects ? ("objects" as const) : bytes > limits.bytes ? ("bytes" as const) : null };
-    };
-    let at = line.length - 1;
-    let chosen = await sized(at);
-    if (chosen.over) {
-      // The last that fits, if the first does: each takes in all before it.
-      const first = await sized(0);
-      if (first.over) return { kind: "too large", commit: line[0]!.sha, limit: first.over };
-      let [lo, hi] = [0, line.length - 1];
-      chosen = first;
-      while (hi - lo > 1) {
-        const mid = (lo + hi) >> 1;
-        const tried = await sized(mid);
-        if (tried.over) hi = mid;
-        else [lo, chosen] = [mid, tried];
+      for (const { size } of trees) added += entryBound(size);
+      for (const c of blobs) added += entryBound(c.raw ?? c.length);
+      const more = part.commits.length + trees.length + blobs.length;
+      const over = objects + more > limits.objects ? ("objects" as const) : bytes + added > limits.bytes ? ("bytes" as const) : null;
+      if (over) {
+        if (n > 1) {
+          n >>= 1;
+          continue;
+        }
+        if (from === 0) return { kind: "too large", commit: line[0]!.sha, limit: over };
+        break;
       }
-      at = lo;
+      chosen.commits.push(...part.commits);
+      for (const { t, size } of trees) (seen.add(`t${hex(t)}`), chosen.trees.push(t), chosen.treeSizes.push(size));
+      for (const c of blobs) (seen.add(`b${hex(c.id)}`), chosen.blobs.push(c));
+      [objects, bytes] = [objects + more, bytes + added];
+      from += n;
+      n = Math.min(most, 2 * n);
     }
+    const at = from - 1;
     const target = line[at]!.sha;
     await options.sending?.(old, target);
 
     const asked = [...["report-status", "atomic", "object-format=sha1"].filter((c) => capabilities.has(c)), AGENT];
     const head = cat(pkt(`${old ?? ZEROS} ${target} ${name}\0${asked.join(" ")}\n`), FLUSH);
-    const parts = pack(d, chosen.planned);
+    const parts = pack(d, chosen);
     let headSent = false;
     const body = new ReadableStream<Uint8Array>({
       async pull(controller) {

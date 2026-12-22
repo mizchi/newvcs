@@ -325,3 +325,49 @@ test("a server that does not answer is waited for within a limit, and said to be
   assert.deepEqual(pushed, { kind: "unavailable", status: 0, retryAfter: null, said: "no answer within 200 ms" });
   assert.ok(Date.now() - started < 5_000);
 });
+
+test("a tip behind the ref, or off its line, is not pushed: only a fast-forward is", async () => {
+  const { ids, at } = await nvPush("behind", "main", [[["a.txt", "a\n"]], [["a.txt", "b\n"]]]);
+  const path = bare("behind");
+  await pushRef(reading("behind"), target("behind", []), "main", null, at.id!);
+  const tip = await shaOf("behind", at.id!);
+  const asked: Asked[] = [];
+  const back = await pushRef(reading("behind"), target("behind", asked), "main", tip, ids[0]!);
+  assert.equal(back.kind, "refused", JSON.stringify(back));
+  assert.match((back as { said: string }).said, /not ahead/);
+  // A line of its own, from no parent, is not ahead of the ref either.
+  const other = await nvPush("behind", "other", [[["z.txt", "z\n"]]]);
+  const off = await pushRef(reading("behind"), target("behind", asked), "main", tip, other.at.id!);
+  assert.equal(off.kind, "refused", JSON.stringify(off));
+  assert.match((off as { said: string }).said, /not ahead/);
+  assert.deepEqual(asked.map((a) => a.method), ["GET", "GET"]);
+  assert.equal(git(["rev-parse", "main"], path), tip);
+});
+
+test("a long history is sized a part at a time, never planned whole", async () => {
+  const steps: Change[][] = Array.from({ length: 40 }, (_, i) => [[`f${i}.txt`, `${i}\n`]]);
+  const { ids, at } = await nvPush("long", "main", steps);
+  const path = bare("long");
+  const repo = env.REPO.get("o/long") as Record<string, unknown>;
+  // What the planning asks for at once; the pack, sent once the push is, reads what it holds.
+  let most = 0;
+  let sending = false;
+  const watched = new Proxy(repo, {
+    get(o, key) {
+      const value = o[key as string];
+      if (key === "gitTrees") return (shas: Uint8Array[]) => ((most = sending ? most : Math.max(most, shas.length)), (value as (s: Uint8Array[]) => unknown).call(o, shas));
+      return typeof value === "function" ? value.bind(o) : value;
+    },
+  });
+  const r = { ...reading("long"), repo: watched as never };
+  const pushed = await pushRef(r, target("long", [], (request) => void (sending ||= request.method === "POST")), "main", null, at.id!, {
+    limits: { objects: 50, bytes: 64 << 20 },
+    chunk: 8,
+  });
+  // Sixteen commits of three objects each fit in fifty.
+  assert.deepEqual(pushed, { kind: "ok", sha: await shaOf("long", at.id!, ids[15]!), tip: false });
+  assert.equal(git(["rev-list", "--count", "main"], path), "16");
+  assert.equal(git(["fsck", "--strict", "--no-dangling"], path), "");
+  // Eight commits' root trees and the one each stands on.
+  assert.ok(most <= 16, `${most} trees were asked for at once`);
+});

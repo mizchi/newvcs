@@ -332,12 +332,16 @@ and decide the questions above before the mirror is turned on.
      that look and the push is refused by Git itself: `git http-backend`
      answers `atomic transaction failed` and keeps the other writer's
      commit.
+   - Only a fast-forward is pushed. A tip that is behind the ref, or on a
+     line of its own, is refused before anything is sent.
    - The pack holds what the ref's line has past the old value. Its size
      is bounded before it is sent: each object's bytes, as zlib holds
-     them at their worst. Past a limit, the push goes to the last commit
-     that fits (`tip: false`), found by halving, and the caller pushes on
-     from there. A commit past a limit by itself is not sent at all
-     (`too large`, naming the commit and the limit).
+     them at their worst. The commits are sized oldest first, 64 at a
+     time at most (`PLAN_COMMITS`), so that a long history is never
+     planned whole. A part that does not fit is halved. Past a limit, the
+     push goes to the last commit that fits (`tip: false`), and the
+     caller pushes on from there. A commit past a limit by itself is not
+     sent at all (`too large`, naming the commit and the limit).
    - `sending` is told the old value and the commit before the pack is
      sent, and only if it is.
    - An answer of 408, 429 or 5xx is `unavailable`, with `Retry-After`
