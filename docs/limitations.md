@@ -552,10 +552,10 @@
   nv's conflict is `merge-file`'s and not `git merge`'s with either diff
   (twenty-seventh round, a base and a side without a newline at the
   end).
-- `nv git reset --hard` and `switch` cost 10 to 15 ms more than Git's on
-  a tree of 4,000 files on a loaded 4-core VM (1.8 to 2.1 times Git's, a
-  cost per command rather than per file: at 20,000 files they are even
-  with Git or ahead). Measured by the twentieth round's reviewer.
+- `nv git reset --hard` and `switch` that write many files take 2.6 to 2.8
+  times what Git's do (90 to 100 ms for 2,000 files on a 4-core VM): each
+  file is exchanged with what is at its path and both are read, so that an
+  edit saved meanwhile is kept ([Performance](performance.md)).
 - Beside Git, restoring a state after `git reset --hard` to an older
   commit brings back, as changes on the commit Git is on, files the
   commits reset away had, as `git checkout <state> -- .` does there; if

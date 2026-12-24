@@ -250,9 +250,18 @@ pub fn modules_link(name: &[u8], mode: u32) -> bool {
 /// A name as a file system may take it: past a `\\`, before a `:`, without what HFS+ ignores,
 /// folded as Unicode folds case, and without the dots and spaces NTFS drops from the end.
 pub(crate) fn dot_folded(name: &[u8]) -> String {
-  use unicode_normalization::UnicodeNormalization;
   let part = name.rsplit(|&b| b == b'\\').next().unwrap_or(name);
   let stem = part.split(|&b| b == b':').next().unwrap_or(part);
+  // As in `reserved`: folding leaves ASCII as it is but for its case.
+  match std::str::from_utf8(stem) {
+    Ok(text) if text.is_ascii() => text.trim_end_matches(['.', ' ']).to_ascii_lowercase(),
+    _ => dot_folded_in_full(stem),
+  }
+}
+
+/// `dot_folded`, for any stem: folded as Unicode folds it.
+fn dot_folded_in_full(stem: &[u8]) -> String {
+  use unicode_normalization::UnicodeNormalization;
   let folded: String = String::from_utf8_lossy(stem)
     .chars()
     .filter(|c| !hfs_ignorable(*c))
@@ -335,35 +344,35 @@ pub fn encode(dir: &Dir) -> Vec<u8> {
 /// A tree, from its bytes. It is checked as a commit is: a tree may have come from a server, and
 /// whatever its names say is where its files are written.
 pub fn decode(mut bytes: &[u8]) -> Result<Dir> {
-  let mut dir = Dir::new();
-  let mut last: Option<Vec<u8>> = None;
+  let mut entries: Vec<(Vec<u8>, Entry)> = Vec::with_capacity(bytes.len() / 56);
+  let mut last: Option<&[u8]> = None;
   while !bytes.is_empty() {
     let bad = || "a tree object is cut short".to_string();
     let mode = u32::from_le_bytes(bytes.get(..4).ok_or_else(bad)?.try_into().unwrap());
     let len = u32::from_le_bytes(bytes.get(4..8).ok_or_else(bad)?.try_into().unwrap()) as usize;
-    let name = bytes.get(8..8usize.saturating_add(len)).ok_or_else(bad)?.to_vec();
+    let name = bytes.get(8..8usize.saturating_add(len)).ok_or_else(bad)?;
     let id: Id = bytes.get(8 + len..8 + len + 32).ok_or_else(bad)?.try_into().unwrap();
-    if !name_ok(&name) {
-      return Err(format!("a tree names an entry `{}`, which no tree may have", String::from_utf8_lossy(&name)));
+    if !name_ok(name) {
+      return Err(format!("a tree names an entry `{}`, which no tree may have", String::from_utf8_lossy(name)));
     }
     if !mode_ok(mode) {
-      return Err(format!("a tree gives `{}` a mode no file has", String::from_utf8_lossy(&name)));
+      return Err(format!("a tree gives `{}` a mode no file has", String::from_utf8_lossy(name)));
     }
     if !gitlink_ok(mode, &id) {
-      return Err(format!("a tree names another repository's commit at `{}` by more than its Git id", String::from_utf8_lossy(&name)));
+      return Err(format!("a tree names another repository's commit at `{}` by more than its Git id", String::from_utf8_lossy(name)));
     }
-    if let Some(said) = crate::fsck::entry_said(&name, &name, mode) {
+    if let Some(said) = crate::fsck::entry_said(name, name, mode) {
       return Err(format!("a tree has an entry no tree may have: {said}"));
     }
     // In order and once each, as every tree is written.
-    if last.as_ref().is_some_and(|last| *last >= name) {
-      return Err(format!("a tree has `{}` out of order, or twice", String::from_utf8_lossy(&name)));
+    if last.is_some_and(|last| last >= name) {
+      return Err(format!("a tree has `{}` out of order, or twice", String::from_utf8_lossy(name)));
     }
-    last = Some(name.clone());
-    dir.insert(name, Entry { mode, id });
+    last = Some(name);
+    entries.push((name.to_vec(), Entry { mode, id }));
     bytes = &bytes[8 + len + 32..];
   }
-  Ok(dir)
+  Ok(entries.into_iter().collect())
 }
 
 pub fn load(store: &mut Store, id: &Id) -> Result<Dir> {
@@ -601,6 +610,40 @@ mod tests {
 
   fn file(n: u8) -> Option<Entry> {
     Some(Entry { mode: 0o100644, id: [n; 32] })
+  }
+
+  /// Nor is one rewritten to see whether it is `.gitmodules` or `.gitattributes`: the answer is
+  /// the one folding in full gives, for a name with anything before it, after it or changed in it.
+  #[test]
+  fn an_ascii_name_is_a_dotfile_exactly_when_folding_says_so() {
+    let in_full = |name: &[u8]| {
+      let part = name.rsplit(|&b| b == b'\\').next().unwrap();
+      let folded = dot_folded_in_full(part.split(|&b| b == b':').next().unwrap());
+      let is = |long: &[u8], short: &[u8]| is_dot(folded.as_bytes(), long, short);
+      is(b"gitmodules", b"gi7eba") || is(b"gitattributes", b"gi7d29")
+    };
+    let bases: [&[u8]; 9] =
+      [b".gitmodules", b".GitAttributes", b"GITMOD~1", b"gitatt~4", b"gi7eba~1", b"GI7D29~9", b"gi7e~123", b"a.txt", b"gitmodules"];
+    let ends: [&[u8]; 9] = [b"", b".", b" ", b"\\", b":", b"a", b"~", b"x\\", b":$DATA"];
+    let mut seen = 0;
+    for base in bases {
+      for before in ends {
+        for after in ends {
+          for changed in 0..=base.len() {
+            for letter in b".~\\:0a " {
+              let mut name = [before, base, after].concat();
+              if changed < base.len() {
+                name[before.len() + changed] = *letter;
+              }
+              let said = crate::fsck::dotfile(&name).is_some();
+              assert_eq!(said, in_full(&name), "{}", String::from_utf8_lossy(&name));
+              seen += said as usize;
+            }
+          }
+        }
+      }
+    }
+    assert!(seen > 100, "{seen}");
   }
 
   /// An ASCII name is asked whether it is `.git` or `.nv` without being folded. Every name of up

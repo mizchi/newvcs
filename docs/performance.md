@@ -593,6 +593,50 @@ objects. A store that recorded that many rewrites the table on closing, so
 the reading is bounded; reading none would mean rewriting a table on every
 append.
 
+Measured again on 2026-12-24, on the same kind of VM (4 cores, tmpfs, Git
+2.43), 15 to 41 runs interleaved, medians:
+
+| | before | after | Git |
+| --- | ---: | ---: | ---: |
+| `ls-tree -r HEAD`, 17,850 files in 850 directories | 21.8 ms | 15.6 ms | 11.9 ms |
+| `status` of the same, a `.gitignore` in every directory | 18.6 ms | 18.1 ms | 25.5 ms |
+| `commit --recorded` of one path beside Git | 50.8 ms | 51.7 ms | 26.6 ms |
+| `switch other`, 2,000 files written of 5,000 | 101 ms | 102 ms | 37 ms |
+| `reset --hard other`, 2,000 files written of 5,000 | 90 ms | 89 ms | 34 ms |
+
+`ls-tree -r` had lost what is told above: each name of each tree read is
+asked whether it is `.gitmodules` or `.gitattributes`, and was folded as
+Unicode folds it to be asked. A name of ASCII letters is now asked as it is
+(a test holds the answer to the folded one's), and a tree is read without a
+second copy of each name.
+
+`switch` and `reset --hard` are 2.6 to 2.8 times Git's where they write
+2,000 files, not the 1.1 to 1.4 of the first table, which is older than the
+rounds told below ("Going back over many files"). They put each file in place as a
+restore does: its directory opened one name at a time, the file exchanged
+with what is at the path, what came out read and compared with what was
+looked at, and what was put there read back. That is some 40 system calls a
+file, and it is what keeps an edit saved while the command runs. Where
+nothing is written they cost what `status` does.
+
+## A log that only repeats itself
+
+`.nv/index.log` has what changed in the index since it was last written whole.
+It was merged into the index once it named a quarter as many paths, and only
+then: the same paths set again and again made it longer without end, and
+every command reads it whole. After 60 switches to and fro between two
+commits 2,000 files apart it was 44 MB beside an index of 1.6 MB, and a switch
+took 750 to 1,000 ms; 130 to 180 ms with the log short, on the tree of 17,850 files.
+It is now written again, the last record of each path, once it is longer than
+16 KiB and than twice what those records come to. One file edited, recorded
+and snapshotted 3,000 times in a workspace of 300, on the same VM (both binaries running at
+once), medians of the last 100:
+
+| after | log before | log now | `snapshot --recorded` before | now |
+| ---: | ---: | ---: | ---: | ---: |
+| 600 edits | 46 KB | 13 KB | 4.0 ms | 3.8 ms |
+| 3,000 edits | 231 KB | 0 to 16 KB | 5.0 ms | 4.2 ms |
+
 ## Going back over many files
 
 A restore makes every file it wrote durable before it lets go of the note

@@ -17,6 +17,12 @@ pub enum Dotfile {
 /// Whether `name` is one of the two, to a file system: in any case, with the characters HFS+
 /// ignores, with what NTFS drops from the end or after a `:`, or as one of NTFS's short names.
 pub fn dotfile(name: &[u8]) -> Option<Dotfile> {
+  // Every name of every tree read is asked. In ASCII alone, one of the two begins with its dot (or
+  // has a `\\` before it) or has the `~` of a short name: nearly every name does neither, and is
+  // not rewritten to see.
+  if name.is_ascii() && name.first() != Some(&b'.') && !name.iter().any(|&b| b == b'\\' || b == b'~') {
+    return None;
+  }
   let trimmed = crate::manifest::dot_folded(name);
   let trimmed = trimmed.as_bytes();
   [(Dotfile::Modules, &b"gitmodules"[..], &b"gi7eba"[..]), (Dotfile::Attributes, b"gitattributes", b"gi7d29")]

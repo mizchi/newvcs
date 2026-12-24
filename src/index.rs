@@ -12,7 +12,9 @@
 //! A command opens the map, replays the log (a handful of records) and, if
 //! it changes anything, appends to the log. Recording one edited file in a
 //! workspace of a hundred thousand costs one record. When the log has grown
-//! to a fraction of the index the two are merged into a new `index`.
+//! to a fraction of the index the two are merged into a new `index`; when it
+//! has grown only by saying the same paths again, it is written again with
+//! the last record of each.
 
 use crate::manifest::Entry;
 use crate::{Id, Result};
@@ -52,6 +54,9 @@ const SET: u8 = 2;
 /// log of as many (the thirty-second round's practicality evaluation: the first look after a
 /// commit of 129 files noted each of them in the log, and every `status` after read it into a map).
 const MERGE_AT: usize = 16;
+/// The log is written again, the last record of each path and no other, once it is longer than
+/// this and than twice what those come to: every command reads it whole.
+const LOG_KEPT: usize = 16 << 10;
 
 fn put_fixed(out: &mut Vec<u8>, i: &Indexed) {
   out.extend_from_slice(&i.entry.mode.to_le_bytes());
@@ -59,6 +64,16 @@ fn put_fixed(out: &mut Vec<u8>, i: &Indexed) {
   out.extend_from_slice(&i.size.to_le_bytes());
   out.extend_from_slice(&i.mtime.to_le_bytes());
   out.extend_from_slice(&i.ctime.to_le_bytes());
+}
+
+/// A record of the log: a path, and what it is set to (`None`: removed).
+fn put_record(out: &mut Vec<u8>, path: &[u8], value: Option<&Indexed>) {
+  out.push(if value.is_some() { SET } else { REMOVED });
+  out.extend_from_slice(&(path.len() as u32).to_le_bytes());
+  out.extend_from_slice(path);
+  if let Some(indexed) = value {
+    put_fixed(out, indexed);
+  }
 }
 
 fn fixed(f: &[u8]) -> Indexed {
@@ -298,10 +313,7 @@ impl Index {
   }
 
   pub fn insert(&mut self, path: Vec<u8>, indexed: Indexed) {
-    self.pending.push(SET);
-    self.pending.extend_from_slice(&(path.len() as u32).to_le_bytes());
-    self.pending.extend_from_slice(&path);
-    put_fixed(&mut self.pending, &indexed);
+    put_record(&mut self.pending, &path, Some(&indexed));
     self.overlay.insert(path, Some(indexed));
   }
 
@@ -327,9 +339,7 @@ impl Index {
   }
 
   pub fn remove(&mut self, path: &[u8]) {
-    self.pending.push(REMOVED);
-    self.pending.extend_from_slice(&(path.len() as u32).to_le_bytes());
-    self.pending.extend_from_slice(path);
+    put_record(&mut self.pending, path, None);
     self.overlay.insert(path.to_vec(), None);
   }
 
@@ -445,13 +455,15 @@ impl Index {
     // After the last whole record: what follows it is what a write that failed or was killed
     // left of one, and the next record written after that would be read as its end (twenty-ninth
     // round: a path nobody had, or every record after it not read at all). Only this, which
-    // appends, cuts it; whoever only reads stops at it.
-    let start = if len > self.log_end {
-      let mut tail = vec![0u8; (len - self.log_end) as usize];
-      log.read_exact_at(&mut tail, self.log_end).map_err(fail)?;
-      self.log_end + records(&tail, |_, _| {}) as u64
-    } else {
+    // appends, cuts it; whoever only reads stops at it. Where the log is not as long as it was read
+    // to be, it is read from its start: it may be another, written again or begun anew since.
+    let as_read = len == self.log_end;
+    let start = if as_read {
       len
+    } else {
+      let mut whole = vec![0u8; len as usize];
+      log.read_exact_at(&mut whole, 0).map_err(fail)?;
+      records(&whole, |_, _| {}) as u64
     };
     if start < len {
       log.set_len(start).map_err(|e| format!("cannot cut the workspace index's torn end: {e}"))?;
@@ -463,6 +475,20 @@ impl Index {
     }
     self.log_end = start + self.pending.len() as u64;
     self.pending.clear();
+    // What this process has over the index is all the log says, unless another wrote to it.
+    if as_read && self.log_end > LOG_KEPT as u64 {
+      let kept: usize = self.overlay.iter().map(|(path, value)| 5 + path.len() + value.map_or(0, |_| FIXED)).sum();
+      if self.log_end > 2 * kept as u64 {
+        let mut again = Vec::with_capacity(kept);
+        for (path, value) in &self.overlay {
+          put_record(&mut again, path, value.as_ref());
+        }
+        // What there was to save is saved: a log that could not be written shorter stays as it is.
+        if crate::write_whole(&self.dir.join("index.log"), &again).is_ok() {
+          self.log_end = again.len() as u64;
+        }
+      }
+    }
     Ok(())
   }
 }
@@ -529,6 +555,55 @@ mod tests {
     assert_eq!(index.get(b"b"), Some(file(2)));
     assert_eq!(index.get(b"a").unwrap().mtime, 0);
     assert_eq!(index.get(b"a").unwrap().entry, file(1).entry);
+  }
+
+  /// A log says the last of each path and little more, however often one was set: only how many
+  /// paths it had was looked at, and a file edited all day, or a switch to and fro, made it grow
+  /// without end, read whole by every command (44 MB beside an index of 1.6 MB, where a switch
+  /// took nine times what it takes).
+  #[test]
+  fn a_log_of_the_same_paths_over_and_over_stays_small() {
+    let d = dir("over-and-over");
+    Index::create(&d, (0..1_000).map(|n| (format!("dir/f{n}").into_bytes(), file(1))).collect()).unwrap();
+    let whole = std::fs::read(d.join("index")).unwrap();
+    for n in 0..5_000u32 {
+      let mut index = Index::open(&d);
+      index.insert(format!("dir/f{}", n % 7).into_bytes(), file((n % 250) as u8));
+      if n % 3 == 0 {
+        index.remove(b"dir/f500")
+      } else {
+        index.insert(b"dir/f500".to_vec(), file(9))
+      };
+      index.save().unwrap();
+      assert!(std::fs::metadata(d.join("index.log")).unwrap().len() <= 2 * LOG_KEPT as u64);
+    }
+    assert_eq!(std::fs::read(d.join("index")).unwrap(), whole, "and the index is not written again for it");
+    let index = Index::open(&d);
+    for n in 4_993..5_000u32 {
+      assert_eq!(index.get(format!("dir/f{}", n % 7).as_bytes()), Some(file((n % 250) as u8)));
+    }
+    assert_eq!((index.get(b"dir/f500"), index.get(b"dir/f501")), (Some(file(9)), Some(file(1))));
+  }
+
+  /// A log written again since it was read is appended to at its own end: the place noted before
+  /// is one of another file, in the middle of a record of this one.
+  #[test]
+  fn a_log_written_again_since_it_was_read_keeps_its_records() {
+    let d = dir("written-again");
+    Index::create(&d, (0..100).map(|n| (format!("f{n}").into_bytes(), file(1))).collect()).unwrap();
+    let mut first = Index::open(&d);
+    first.insert(b"f1".to_vec(), file(2));
+    first.save().unwrap();
+    let mut late = Index::open(&d);
+    std::fs::remove_file(d.join("index.log")).unwrap();
+    let mut other = Index::open(&d);
+    other.insert(b"a longer name than the one before".to_vec(), file(3));
+    other.insert(b"f2".to_vec(), file(3));
+    other.save().unwrap();
+    late.insert(b"f3".to_vec(), file(4));
+    late.save().unwrap();
+    let index = Index::open(&d);
+    assert_eq!((index.get(b"f2"), index.get(b"f3")), (Some(file(3)), Some(file(4))));
   }
 
   /// Twenty-third round: a log begun where there was no index said no boot, and the next open

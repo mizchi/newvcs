@@ -9574,7 +9574,8 @@ fn checkout(mut repo: Repo, args: &[&str], create_flag: &str, command: &str) -> 
     if quiet(args) {
       return Ok(());
     }
-    for (path, state) in repo.states()? {
+    // Of what is tracked alone: what is not is not named, and is not looked for.
+    for (path, state) in repo.states_of_tracked()? {
       // As the last commit and the files differ, the index between them: a file that is now a
       // link, or a link now a file, is a change of type. Named from the top, as Git names them
       // there (sixteenth round: from where the command was run, and no `T`).

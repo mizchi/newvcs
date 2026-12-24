@@ -9259,3 +9259,9 @@ the first four below in its first eight seeds, and nothing in the 13 seeds of 40
   `ls-tree` says what Git says of what is not there (mizchi/newvcs#58); a Git with a prefix of its own
   has its system files read (mizchi/newvcs#65); and where names fold, `add` passes over a name in
   other letters, as Git does (mizchi/newvcs#64, checked by a test that runs on macOS).
+- **The index's log grew without end where the same paths changed** (found measuring
+  mizchi/newvcs#57 again): 44 MB beside an index of 1.6 MB, read whole by every command. It is
+  written again once it is mostly repetition (see [Performance](performance.md)). And a log written
+  again since a process read it is appended to at its own end, not at the place noted before.
+- **`ls-tree -r` took twice what Git takes** since every name read was folded to be compared with
+  `.gitmodules`: 21.8 ms, now 15.6.

@@ -828,13 +828,11 @@ binary; each item gets a failing test or Git case before its fix.
 
 ### Differs from Git (`nv git`)
 
-- [ ] Speed, on 5,000 files and 43 commits (`docs/performance.md`, "`nv git` against Git on the
-  same commands", tmpfs, 4-core Linux VM): `ls-tree -r` 5.5 ms against Git's 4.3, `switch` that
-  writes 2,000 files 44.6 against 39.2, `reset --hard` 41.6 against 29.5, `show --stat` 3.2
-  against 2.7. What is left of the writes is what Git does not do: each cached copy read and
-  hashed before it is cloned, each file made under another name and renamed, a look after the
-  rename for the index, and the check for untracked files before anything is written; of
-  `ls-tree`, reading each directory, hashing it and checking each name.
+- [ ] Speed (`docs/performance.md`, "`nv git` against Git on the same commands", tmpfs, 4-core
+  Linux VM): `switch` that writes 2,000 files 102 ms against Git's 37, `reset --hard` 89 against
+  34, `ls-tree -r` of 17,850 files 15.6 against 11.9. What is left of the writes is what keeps an
+  edit saved meanwhile: each file exchanged with what is at its path, both read, its directory
+  opened a name at a time. They are made one after another; several at once has not been tried.
 
 - [ ] On a file system that folds case, a `.GIT` that names a repository Git can open has not been
   compared (one that names none is passed over by both, checked by a test that runs on macOS).
@@ -850,13 +848,6 @@ binary; each item gets a failing test or Git case before its fix.
 
 ### From the fourth pass
 
-- [ ] Seen once in a run of every test at once, as one user, and not again in 15 runs of that
-  suite and 150 of the test under load: `nv commit` beside Git ended without success after
-  saying only that it had taken in Git's commits, with no error
-  (`a_file_rewritten_in_the_second_gits_index_recorded_it_is_committed`). Every way out of that
-  command that is not a signal says why; the tests now say how a command that failed ended.
-- [ ] Seen once, not made again (seed 316): `.nv/settling` named files as held out of the commit
-  that already were as HEAD has them, and nothing could complete or undo the stop.
 - [ ] `merge -m ''` of a branch that is only ahead is refused (Git moves the files and the index
   and not the branch, exit 0: looked at again, and left refused).
 
@@ -869,12 +860,7 @@ scripts against the binary; each item gets a failing test or Git case before its
 ### Slower than Git
 
 - [ ] A history with one commit of 20,000 files: a full `nv git log` takes 3.6–3.8 ms against
-  Git's 2.3–2.4, which is what starting nv takes over starting Git. `ls-tree -r HEAD` 10.3 ms
-  against 8.7 on 19,600 files in 1,400 directories (16.0 before mizchi/newvcs#57).
-- [ ] `nv git status` against `git status` on a generated tree of 17,000 files in 850
-  directories, 4 cores: 15.6–20.4 ms against Git's 21.5–22.4 (`docs/performance.md`, "Status on
-  a generated tree"), 45 million instructions against Git's 37. To be measured again on quiet
-  hardware, and on oxc, before the claim in "What must hold" is called held there.
+  Git's 2.3–2.4, which is what starting nv takes over starting Git.
 
 ### Seen, not reproduced
 
