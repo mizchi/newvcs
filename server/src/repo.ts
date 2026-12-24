@@ -176,8 +176,7 @@ export function placedOf(spots: Spots, from = 0, to = spots.ids.length / 32): Pl
   return out;
 }
 /// A push that landed: `merged` names the paths the server merged by union, if it did.
-/// `again`: the commits were on the ref before this push, which the ref may have gone on past; the
-/// Worker does not hand it on.
+/// `again`: the commits were on the ref before this push, which the ref may have gone on past.
 export type Landed = {
   status: "updated" | "rebased";
   commit: string;

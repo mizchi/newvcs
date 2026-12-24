@@ -38,7 +38,10 @@ const server = createServer(async (req, res) => {
       if (value === undefined || ["connection", "keep-alive", "transfer-encoding", "host"].includes(key)) continue;
       for (const v of Array.isArray(value) ? value : [value]) headers.append(key, v);
     }
-    const body = req.method === "GET" || req.method === "HEAD" ? undefined : (Readable.toWeb(req) as unknown as ReadableStream<Uint8Array>);
+    // A request that says neither how long its body is nor that it comes in chunks has none (RFC
+    // 9112, 6.3), as workerd gives it to the Worker.
+    const bodied = req.headers["content-length"] !== undefined || req.headers["transfer-encoding"] !== undefined;
+    const body = req.method === "GET" || req.method === "HEAD" || !bodied ? undefined : (Readable.toWeb(req) as unknown as ReadableStream<Uint8Array>);
     const request = new Request(`http://${req.headers.host ?? "localhost"}${req.url}`, { method: req.method, headers, body, duplex: "half" } as RequestInit);
     const response = await worker.fetch(request as never, env as never);
     res.writeHead(response.status, Object.fromEntries(response.headers));

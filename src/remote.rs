@@ -136,6 +136,10 @@ fn send_untimed((method, url): (&str, &str), payload: Option<&[u8]>) -> Result<(
   };
   let sent = match payload {
     Some(bytes) => request.send_bytes(bytes),
+    // A POST with nothing in it says so by its length (RFC 9110, 8.6): with none said, a server or
+    // a proxy may take it for one whose body is still to come (`tools/stops.py`: a withdrawal was
+    // refused as having one).
+    None if method != "GET" => request.send_bytes(&[]),
     None => request.call(),
   };
   let (status, answer) = match sent {
@@ -314,11 +318,65 @@ fn went_no_further(finished: bool, e: String) -> String {
   if finished { format!("{FINISHED_THEN_STOPPED} {e}") } else { e }
 }
 
+/// Beside Git, files settled to what the ref has leave the commit they were held out of with
+/// nothing in it, which Git will neither amend nor commit again: what drops it, as Git's rebase
+/// drops a commit left empty (thirty-fourth round, F1: the amend advised was refused, and only
+/// undoing the sync was left). `None` where they leave something in it, or Git is not here.
+fn left_with_nothing(store: &mut Store, ws: &Workspace, waiting: &[String], undo: &str) -> Result<Option<String>> {
+  if !crate::colocated::shared(&ws.root) {
+    return Ok(None);
+  }
+  let Some(empty) = workspace::settled_to_nothing(store, ws)? else { return Ok(None) };
+  let git = crate::git::git_id_of(store, &empty).map(|oid| hex(&oid)[..12].to_string())?;
+  let subject = Commit::load(store, &empty).ok().map(|c| {
+    let said = String::from_utf8_lossy(&c.rest).into_owned();
+    said.split_once("\n\n").and_then(|(_, m)| m.lines().next()).unwrap_or_default().to_string()
+  });
+  Ok(Some(format!(
+    "these were settled to what the ref has: {}. That leaves {git} ({}), the commit the last sync held them out of, with nothing in it, and Git amends or commits nothing empty: `git rebase --onto {git}~1 {git} --autostash` drops it, as a rebase drops a commit left empty; then `nv push`{undo}.",
+    waiting.join(", "),
+    subject.unwrap_or_default()
+  )))
+}
+
+/// What `nv commit` with no message says beside Git where the settling left Git nothing to commit:
+/// the way a push and a sync name, or that there is nothing left to do but push. `None` where there
+/// is something for Git to commit (mizchi/newvcs#52: the amend or the commit named was one Git
+/// refuses as empty).
+pub fn nothing_to_settle(store: &mut Store, ws: &Workspace) -> Result<Option<String>> {
+  let waiting = workspace::settled_uncommitted(store, ws)?;
+  if waiting.is_empty() {
+    return Ok(Some(
+      "the files the last sync left with both versions are settled to what your commits have already: there is nothing to commit, and `nv push` goes on. Nothing was touched."
+        .to_string(),
+    ));
+  }
+  left_with_nothing(store, ws, &waiting, undo_offered(ws))
+}
+
+/// The undoing of the last sync, offered only where there is a catching-up to undo: markers a
+/// push's own catching-up left have none, and `before-sync` refused what it was offered for
+/// (twenty-third round).
+fn undo_offered(ws: &Workspace) -> &'static str {
+  if workspace::Standing::kept(ws).is_some() { "; or `nv restore <dir> before-sync` undoes that sync" } else { "" }
+}
+
+/// `settled`, for a command that goes to the server: where it refuses, a push not heard back from
+/// whose commits the sync has made again since is asked after first, and withdrawn where it did not
+/// land. Undoing the sync is refused until that push is heard back from, and a push and a sync are
+/// what hears back: refused before they asked, each way out named the other (mizchi/newvcs#52).
+/// What stopped the command is said first, and then why the asking came to nothing, if it did.
+fn settled_or_heard(store: &mut Store, ws: &mut Workspace, url: &str, name: &str) -> Result<()> {
+  let Err(stopped) = settled(store, ws) else { return Ok(()) };
+  match withdraw_taken_back(store, ws, url, name, "`nv restore <dir> before-sync` can undo the last sync") {
+    Ok(()) => Err(stopped),
+    Err(why) => Err(format!("{stopped}\nThe last push from here, not heard back from, was asked after, to no end: {why}")),
+  }
+}
+
 fn settled(store: &mut Store, ws: &Workspace) -> Result<()> {
   let left = workspace::unsettled(ws);
-  // Offered only where there is a catching-up to undo: markers a push's own catching-up left
-  // have none, and `before-sync` refused what it was offered for (twenty-third round).
-  let undo = if workspace::Standing::kept(ws).is_some() { "; or `nv restore <dir> before-sync` undoes that sync" } else { "" };
+  let undo = undo_offered(ws);
   if left.is_empty() {
     // Settled and not yet in the commit the sync held them out of: a push would carry that commit
     // without them, and a sync would put it on the tip so (thirteenth round).
@@ -328,22 +386,8 @@ fn settled(store: &mut Store, ws: &Workspace) -> Result<()> {
     }
     // Beside Git, settling is Git's: no rebase is in progress there, and the commit Git is on is
     // amended where it is the one the files were held out of (dogfooding).
-    // Settled to what the ref has, they leave that commit with nothing in it, which Git will
-    // neither amend nor commit again: it is dropped, as Git's rebase drops a commit left empty
-    // (thirty-fourth round, F1: the amend advised was refused, and only undoing the sync was left).
-    if crate::colocated::shared(&ws.root)
-      && let Some(empty) = workspace::settled_to_nothing(store, ws)?
-    {
-      let git = crate::git::git_id_of(store, &empty).map(|oid| hex(&oid)[..12].to_string())?;
-      let subject = Commit::load(store, &empty).ok().map(|c| {
-        let said = String::from_utf8_lossy(&c.rest).into_owned();
-        said.split_once("\n\n").and_then(|(_, m)| m.lines().next()).unwrap_or_default().to_string()
-      });
-      return Err(format!(
-        "these were settled to what the ref has: {}. That leaves {git} ({}), the commit the last sync held them out of, with nothing in it, and Git amends or commits nothing empty: `git rebase --onto {git}~1 {git}` drops it, as a rebase drops a commit left empty; then `nv push`{undo}.",
-        waiting.join(", "),
-        subject.unwrap_or_default()
-      ));
+    if let Some(said) = left_with_nothing(store, ws, &waiting, undo)? {
+      return Err(said);
     }
     let how = if crate::colocated::shared(&ws.root) {
       let amend = ws.base.is_some() && ws.base == workspace::settles_into(&ws.root);
@@ -1469,7 +1513,7 @@ fn push_on(
     done.synced = Synced::default().after(finished.take());
     return Ok(done);
   }
-  settled(store, ws).map_err(|e| went_no_further(finished.is_some(), e))?;
+  settled_or_heard(store, ws, &url, &name).map_err(|e| went_no_further(finished.is_some(), e))?;
   not_left_empty(store, ws)?;
   // The last push was not heard back from, and may have landed: where the workspace stands is
   // asked for, not taken from what it last heard, so that what landed is not sent again (the
@@ -1998,7 +2042,7 @@ fn push_on(
     }
     done.merged_with.reverse();
   }
-  let tip = match furthest.filter(|_| found_again) {
+  let tip = match furthest.filter(|_| gone_past(&answer)) {
     Some((seq, id)) => Some(Tip { id, seq }),
     None => Some(Tip { id: landed, seq: answer["seq"].as_u64().unwrap_or(0) }),
   };
@@ -2226,11 +2270,16 @@ fn furthest_step(answer: &serde_json::Value) -> Option<(u64, Id)> {
     .max_by_key(|(seq, _)| *seq)
 }
 
-/// Whether an answer to a push is the one a push of the same commits got before: the ref has gone
-/// on past where they landed. A push that lands now lands on the tip, nothing after it.
+/// Whether an answer to a push is the one a push of the same commits got before: it says so
+/// (`again`), or, from a server that does not say it, the ref has gone on past where they landed.
+/// A push that lands now lands on the tip, nothing after it.
 fn given_again(answer: &serde_json::Value) -> bool {
-  matches!(answer["status"].as_str(), Some("updated" | "rebased"))
-    && furthest_step(answer).is_some_and(|(seq, _)| seq > answer["seq"].as_u64().unwrap_or(u64::MAX))
+  matches!(answer["status"].as_str(), Some("updated" | "rebased")) && (answer["again"].as_bool() == Some(true) || gone_past(answer))
+}
+
+/// Whether the ref has gone on past where a push landed, as the answer to it has the ref.
+fn gone_past(answer: &serde_json::Value) -> bool {
+  furthest_step(answer).is_some_and(|(seq, _)| seq > answer["seq"].as_u64().unwrap_or(u64::MAX))
 }
 
 /// Whether the repository at `url` has the commit `id`: one a ref may begin on, unless it is a push
@@ -2963,7 +3012,7 @@ fn sync_on(store: &mut Store, ws: &mut Workspace, author: &str, finished: &mut O
     done.ref_ahead = ref_ahead_said(ws, &url, &name);
     return Ok(Synced::default());
   }
-  settled(store, ws).map_err(|e| went_no_further(finished.is_some(), e))?;
+  settled_or_heard(store, ws, &url, &name).map_err(|e| went_no_further(finished.is_some(), e))?;
   // Where the workspace last saw the ref, as written down: a push refused before this sync may
   // already work from a place found below it.
   let (knew, knew_seq) = ws.place_kept();
@@ -4017,7 +4066,7 @@ fn keep_aside_after_a_crash(store: &mut Store, ws: &Workspace, author: &str) -> 
 fn write_again_what_arrived(store: &mut Store, ws: &Workspace, author: &str) -> Result<()> {
   let differing: Vec<_> = arrived(ws)
     .into_iter()
-    .filter(|(path, entry)| match (workspace::content_at(&ws.root, path), entry) {
+    .filter(|(path, entry)| match (workspace::stored_at(ws, path), entry) {
       (Ok(Some((mode, bytes))), Some((want_mode, want))) => !(mode == *want_mode && crate::store::object_id(Kind::Blob, &bytes) == *want),
       (Ok(None), None) => false,
       (Ok(_), _) => true,
@@ -4553,7 +4602,7 @@ fn untouched_since_cut(
       }
       continue;
     }
-    let on_disk = match workspace::content_at(&ws.root, &path) {
+    let on_disk = match workspace::stored_at(ws, &path) {
       Ok(Some((mode, bytes))) => Some(Entry { mode, id: crate::store::object_id(Kind::Blob, &bytes) }),
       Ok(None) => None,
       Err(_) => continue,
@@ -4613,7 +4662,7 @@ fn dir_on_disk_as(store: &mut Store, ws: &Workspace, root: Option<Id>, path: &[u
       Some(root) => crate::manifest::lookup(store, root, file)?,
       None => None,
     };
-    let disk = match workspace::content_at(&ws.root, file) {
+    let disk = match workspace::stored_at(ws, file) {
       Ok(Some((mode, bytes))) => Some(Entry { mode, id: crate::store::object_id(Kind::Blob, &bytes) }),
       Ok(None)
         if std::fs::symlink_metadata(ws.root.join(workspace::to_path(file))).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
@@ -5521,7 +5570,7 @@ fn arrive_from(
     if unpublished.iter().any(|(other, _)| other == path) {
       return None;
     }
-    let (disk_mode, bytes) = workspace::content_at(&ws.root, path).ok()??;
+    let (disk_mode, bytes) = workspace::stored_at(ws, path).ok()??;
     (disk_mode == mode && crate::store::object_id(Kind::Blob, &bytes) == id).then_some((mode, bytes))
   };
   // The length of the markers of each file left with both versions: asked of the attributes
@@ -5729,7 +5778,7 @@ fn arrive_from(
         if workspace::link_on_the_way(&ws.root, path).is_some() {
           continue;
         }
-        if let Ok(Some((mode, bytes))) = workspace::content_at(&ws.root, path)
+        if let Ok(Some((mode, bytes))) = workspace::stored_at(ws, path)
           && mode != crate::manifest::MODE_LINK
         {
           let had = at(store, head_root, path)?.filter(|e| !e.is_dir());
@@ -5887,7 +5936,7 @@ fn arrive_from(
       // A directory where the workspace stood is no file that was there (round 20).
       let on_disk = at(store, head_root, path)?.filter(|e| !e.is_dir());
       let was = (on_disk.map_or(0, |e| e.mode), on_disk.map(|e| e.id));
-      let Ok(disk) = workspace::content_at(&ws.root, path) else { continue };
+      let Ok(disk) = workspace::stored_at(ws, path) else { continue };
       // Only a file of text is worked out again: one removed, made a directory or a link since
       // stands as the writer's, on top of what arrives (seventh pass: worked out again, it could
       // not be merged as text, and the workspace could not be moved again).
@@ -6222,7 +6271,7 @@ fn arrive_from(
         Some(Outcome::Both(..)) => commits_clash(store, ws, &path, merge_base, base_root, tip_root)?.then_some(merge_base),
         _ => None,
       };
-      let disk = workspace::content_at(&ws.root, &path);
+      let disk = workspace::stored_at(ws, &path);
       if resuming && let Ok(disk) = &disk {
         resumed_look = Some(disk.as_ref().map(|(mode, bytes)| Entry { mode: *mode, id: crate::store::object_id(Kind::Blob, bytes) }));
       }
@@ -6626,7 +6675,7 @@ fn arrive_from(
         .pop()
         .is_some_and(|(_, entry)| entry.is_none())
     {
-      let ours = match workspace::content_at(&ws.root, &path) {
+      let ours = match workspace::stored_at(ws, &path) {
         Ok(Some((mode, bytes))) => Some(Entry { mode, id: store.put(Kind::Blob, &bytes, on_disk.map(|e| e.id))? }),
         Ok(None) => None,
         Err(_) => {
@@ -6793,6 +6842,8 @@ fn arrive_from(
               on_the_tip += 1;
               continue;
             }
+            // A rename taken apart is in every commit's order again.
+            let changes = crate::manifest::in_order(changes);
             let id = Commit { parents: vec![prev], rest: c.rest.clone(), changes }.store(store)?;
             root_of(store, &id)?;
             if owner == Some(i) {
@@ -6844,7 +6895,8 @@ compared
             done.superseded += still_mine - named;
             done.folded = named;
           }
-          let id = Commit { parents: vec![tip], rest, changes: published.clone() }.store(store)?;
+          let changes = crate::manifest::in_order(published.clone());
+          let id = Commit { parents: vec![tip], rest, changes }.store(store)?;
           root_of(store, &id)?;
           // A commit of this workspace's own, like the one it stands for: logged once it is stored.
           ws.log_commits(store, &[id])?;

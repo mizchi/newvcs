@@ -1246,3 +1246,39 @@ fn a_first_push_with_history_that_landed_unheard_counts_only_its_own_commits() {
   assert_eq!(code, 0, "{said}");
   assert!(said.contains("1 commit already on the ref"), "{said}");
 }
+
+/// mizchi/newvcs#52: a push that never arrived, then a sync that stopped at a file both sides
+/// changed. The sync's undoing was refused for the push not heard back from, naming `nv push` as
+/// what hears back, and the push was refused for the file still to be settled, naming the undoing.
+/// The push asks after the one not heard back from before it refuses, and so does a sync: what the
+/// sync made again on the tip is withdrawn, and the sync can be undone.
+#[test]
+fn a_stopped_sync_after_a_push_that_never_arrived_can_be_undone() {
+  for hears in ["push", "sync"] {
+    let Some((dir, real)) = setup(&format!("stopped-unheard-{hears}")) else { return };
+    let lie = Arc::new(Mutex::new(honest()));
+    let through = lying(real.split("/t/").next().unwrap().to_string(), lie.clone());
+    let repo = real.split("/t/").nth(1).unwrap().to_string();
+    let url = format!("{through}/t/{repo}");
+    workspace(&dir, "a", &url);
+    ok(&dir, "echo base > a/f && $NV commit a f >/dev/null && $NV push a >/dev/null");
+    workspace(&dir, "b", &real);
+    ok(&dir, "$NV sync b >/dev/null && echo theirs > b/f && $NV commit b theirs >/dev/null && $NV push b >/dev/null");
+    ok(&dir, "echo mine > a/f && $NV commit a mine >/dev/null");
+    UNSENT.lock().unwrap().push((format!("POST /t/{repo}/push/"), 503));
+    let (code, said) = code_of(&dir, "$NV push a 2>&1");
+    assert_ne!(code, 0, "{said}");
+    let (code, said) = code_of(&dir, "$NV sync a 2>&1");
+    assert_eq!(code, 1, "{said}");
+    let (code, said) = code_of(&dir, &format!("$NV {hears} a 2>&1"));
+    assert_eq!(code, 2, "{said}");
+    assert!(said.contains("still hold both versions") && said.contains("it is withdrawn, and never lands"), "{said}");
+    let (code, said) = code_of(&dir, "$NV restore a before-sync 2>&1");
+    assert_eq!(code, 0, "{said}");
+    assert_eq!(ok(&dir, "cat a/f"), "mine", "{said}");
+    // And on from there: the same stop, settled, and pushed.
+    assert_eq!(code_of(&dir, "$NV sync a 2>&1").0, 1);
+    ok(&dir, "echo both > a/f && $NV commit a >/dev/null && $NV push a >/dev/null && $NV sync b >/dev/null");
+    assert_eq!(ok(&dir, "cat b/f"), "both");
+  }
+}

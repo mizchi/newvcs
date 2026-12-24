@@ -433,6 +433,14 @@ fn apply_dir(store: &mut Store, id: Option<Id>, changes: &[(&[u8], Option<Entry>
   store.put(Kind::Tree, &encode(&dir), id).map(Some)
 }
 
+/// Changes in the order every commit nv makes has them: by path, name by name, as a walk of the
+/// trees finds them (`a/x` before `a.txt`). The same changes in another order are another commit
+/// (mizchi/newvcs#67), so what lists them otherwise puts them in it.
+pub fn in_order(mut changes: Vec<Change>) -> Vec<Change> {
+  changes.sort_by(|(a, _), (b, _)| a.split(|&b| b == b'/').cmp(b.split(|&b| b == b'/')));
+  changes
+}
+
 /// The changes that turn tree `a` into tree `b`. Subtrees with the same id
 /// are the same subtree and are not opened.
 pub fn diff(store: &mut Store, a: Option<Id>, b: Option<Id>) -> Result<Vec<Change>> {

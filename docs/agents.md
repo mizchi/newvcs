@@ -298,7 +298,13 @@ is known from what the file system says of each tracked file (size,
 inode, both times), and from every state a hook or the watcher recorded
 meanwhile. Then nothing is named and nothing is kept, and the runner goes
 again. The workspace is held only to record and to name, never while a
-condition runs. Two limits follow: a condition that rewrites a tracked
+condition runs. What a condition itself writes is a file like any other:
+one the ignore rules leave out (a build directory, a cache, a log) is
+neither recorded nor looked at, and does not disturb the run; one they do
+not is a new file of the workspace, recorded with the next state, and a
+run that writes one proves nothing, as it did not end on the state it
+began on. A condition that leaves such a file with new bytes each time
+never passes: add it to `.gitignore`. Two limits follow: a condition that rewrites a tracked
 file, even with the same bytes, makes every run of it prove nothing (the
 runner gives up after its twenty rounds); and a file that was not tracked,
 made and removed again during a run with nothing reporting either, is not
@@ -342,8 +348,13 @@ again before anyone else sees them:
   on disk is committed or did not pass. With no watcher, nothing has
   recorded what is on disk: it looks at the files, as `nv status` does,
   and where they are not what is recorded it says so, naming them, and
-  not that anything is committed. While writes keep coming it does
-  not say that: it gives up a little before `NV_TIMEOUT` and says why.
+  not that anything is committed. "What is on disk", in what it says, is
+  always the files themselves, never only what is recorded of them: with a
+  watcher that has caught up the two are the same, and without one it has
+  just looked. While writes keep coming it says none of this: it gives up
+  a little before `NV_TIMEOUT`, says why, and exits 2. Settled, it exits 0
+  whatever it found, a state that did not pass included: the last line
+  says which.
 - `nv rebuild <dir> <commit> <message> [<commit> <message>...]` makes them
   again as fewer commits: each new one ends at a `<commit>` (its number, or
   the start of either id) and holds everything since the one before,

@@ -105,7 +105,7 @@ nv: an experiment in keeping Git's object ids without Git's storage
         passed, and its paths. With --wait, first wait until nothing more is
         coming: the watcher has recorded every write, no run of the
         conditions is under way, and what is on disk is committed or did not
-        pass; the last line says which
+        pass; the last line says which. Exit 2 where it gave up waiting
   nv rebuild <dir> <commit> <message> [<commit> <message>]...
         Make the commits not pushed again, as fewer: one new commit for each
         pair, of what the commits up to and including <commit> changed since
@@ -1284,6 +1284,9 @@ fn run(args: &[String]) -> Result<()> {
         && config.as_ref().is_none_or(|c| c.message.is_none())
         && let Some((short, paths)) = workspace::incomplete(&mut store, &ws)?
       {
+        if let Some(said) = newvcs::remote::nothing_to_settle(&mut store, &ws)? {
+          return Err(said);
+        }
         let names = paths.iter().map(|p| String::from_utf8_lossy(p).into_owned()).collect::<Vec<_>>().join(" ");
         let commit = newvcs::commit::Commit::load(&mut store, &short)?;
         let said = String::from_utf8_lossy(&commit.rest).into_owned();

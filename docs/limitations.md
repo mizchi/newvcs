@@ -463,14 +463,17 @@
   (hundred and first round: one sentence for all of them, naming none).
 - Changes in another order, or a removal of a path the parent does not
   have, make a commit another nv id for the same Git commit; neither the
-  server nor the client refuses them (seventeenth round). The order
-  cannot be required without breaking what exists: nv writes a link's
-  commit with the directory before `nv.links` (`vendor/lib`, then
-  `nv.links`), out of the order of paths, and refs hold such commits. A
-  removal of a path the parent lacks is a question of the parent's tree,
-  which the server does not keep for every commit. Two such commits are
-  never on one ref (both are children of one parent, and a ref is one
-  line), so the harm is a Git id that names two nv commits of two refs.
+  server nor the client refuses them (seventeenth round). nv makes every
+  commit in the order of a walk of the trees (mizchi/newvcs#67: a link's
+  had the directory before `nv.links`, `vendor/lib` and then
+  `nv.links`), but refs hold
+  such commits from before, and one moved onto another tip keeps the
+  order it was sent in, so the order cannot be required without making
+  those histories unreadable. A removal of a path the parent lacks is a
+  question of the parent's tree, which the server does not keep for every
+  commit. Two such commits are never on one ref (both are children of one
+  parent, and a ref is one line), so the harm is a Git id that names two
+  nv commits of two refs.
 - Handing a directory over (`adopt/trees`) costs about 10 ms for each
   content the repository lacks, with no limit on how many but the one on
   files: a directory handed over holds at most 4,194,304 files below it
@@ -1359,15 +1362,6 @@
   - A `fetch/trees` answers with 4,096 directories or 8 MiB at most, and
     a client that wants a directory of more asks again for what it
     lacks: a linked directory of 5,000 directories is two requests.
-
-- A fork that pushes what the workspace it was forked from has already
-  pushed is answered as that push was, since the server answers a push
-  sent again with the answer it gave: where the server had moved the
-  commits onto a newer tip, the fork is told "pushed 1 commit: 0 as they
-  were, 1 put on a newer tip", though nothing new landed. The server
-  knows it gave the answer before and does not say so; the client cannot
-  tell from the answer (thirtieth round). What landed, and where the ref
-  is, are said rightly.
 
 - A fork holding a commit its parent then pushed, where the server moved
   that commit onto a newer tip, has its own push refused as a clash on

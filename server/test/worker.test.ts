@@ -968,10 +968,12 @@ test("a push not heard back from is withdrawn: landed, it says so, and not lande
       status: string;
       commit: string;
       theirs?: boolean;
+      again?: boolean;
     };
   const [own, twin] = [await pushedAgain(sending(4)), await pushedAgain(sending(6))];
-  assert.deepEqual([own.status, own.commit, own.theirs], ["updated", hex(idOf(end)), undefined]);
-  assert.deepEqual([twin.status, twin.commit, twin.theirs], ["updated", hex(idOf(end)), true]);
+  // And to both that they were there already (mizchi/newvcs#85).
+  assert.deepEqual([own.status, own.commit, own.theirs, own.again], ["updated", hex(idOf(end)), undefined, true]);
+  assert.deepEqual([twin.status, twin.commit, twin.theirs, twin.again], ["updated", hex(idOf(end)), true, true]);
   assert.equal(againSaid.commit && (againSaid as { theirs?: boolean }).theirs, undefined, "a sending's own push again is its own");
   // Landed with no sending named (a client before sendings): landed, whoever asks.
   const [y1] = [text("y1\n")];

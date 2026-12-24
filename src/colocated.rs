@@ -1064,7 +1064,7 @@ pub fn refuse_revert_pending(store: &mut Store, ws: &Workspace) -> Result<()> {
     if committed == want {
       continue;
     }
-    let disk = match workspace::content_at(&ws.root, &path) {
+    let disk = match workspace::stored_at(ws, &path) {
       Ok(Some((mode, bytes))) => Some((mode, crate::store::object_id(crate::store::Kind::Blob, &bytes))),
       _ => None,
     };
@@ -1195,7 +1195,7 @@ fn put_back_undone(store: &mut Store, ws: &Workspace, was: Option<Id>, head: Id)
         continue;
       }
     }
-    let disk = workspace::content_at(&ws.root, path);
+    let disk = workspace::stored_at(ws, path);
     let as_it_was =
       matches!(&disk, Ok(Some((mode, bytes))) if *mode == old.mode && crate::store::object_id(crate::store::Kind::Blob, bytes) == old.id);
     if as_it_was && workspace::unplace(&ws.root, path) {
@@ -1225,7 +1225,7 @@ fn put_back_undone(store: &mut Store, ws: &Workspace, was: Option<Id>, head: Id)
         continue;
       }
     }
-    let as_it_was = match (workspace::content_at(&ws.root, &path), old) {
+    let as_it_was = match (workspace::stored_at(ws, &path), old) {
       // Nothing at all there, not a directory either: as it was where nothing was.
       (Ok(None), None) => {
         std::fs::symlink_metadata(ws.root.join(workspace::to_path(&path))).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
@@ -1243,7 +1243,7 @@ fn put_back_undone(store: &mut Store, ws: &Workspace, was: Option<Id>, head: Id)
     // has, the commit after took the other writer's line off the ref). An edit of what the sync
     // wrote merges the same: the ref's change is on both sides.
     let Some(old) = old.filter(|old| old.mode != crate::manifest::MODE_LINK && new.mode != crate::manifest::MODE_LINK) else { continue };
-    let Ok(Some((mode, bytes))) = workspace::content_at(&ws.root, &path) else { continue };
+    let Ok(Some((mode, bytes))) = workspace::stored_at(ws, &path) else { continue };
     if mode == crate::manifest::MODE_LINK || crate::store::object_id(crate::store::Kind::Blob, &bytes) == new.id {
       continue;
     }
@@ -2735,7 +2735,7 @@ pub fn put_back_over_a_cut_restore(
     if Some(written) == entry || at(store, was, &path)? == Some(written) {
       continue;
     }
-    let still = matches!(workspace::content_at(&ws.root, &path), Ok(Some((mode, bytes)))
+    let still = matches!(workspace::stored_at(ws, &path), Ok(Some((mode, bytes)))
       if mode == written.mode && crate::store::object_id(crate::store::Kind::Blob, &bytes) == written.id);
     if still {
       changes.push((path, entry));

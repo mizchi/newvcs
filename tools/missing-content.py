@@ -4,7 +4,8 @@ content it does not have. Clones of the server's ref (which fetch only what they
 them (which share their store), commits, pushes, syncs, `nv git pull --rebase` and fetches, some
 of them killed at a random moment. After every step every workspace is asked for the history it
 stands on and the ref's, as Git ids: an answer that some object "is not in the store", or a Git id
-that is not one, is a failure. TODO.md has it seen three times and never made again.
+that is not one, is a failure, as are a store `nv verify` finds wrong and a command that fails
+and does not say why. TODO.md has it seen three times and never made again.
 
 Usage: tools/missing-content.py <nv> <server> <seed> <steps>
 Environment: NV_TOKEN as for the server; DROP (default 0.15), the share of requests the proxy
@@ -90,6 +91,18 @@ def run(*args, cwd=root, ok=True, timeout=180):
     if ok and p.returncode != 0:
         fail(f"{' '.join(args)} failed")
     return p
+
+
+# What a command says that is not why it failed.
+NOTES = re.compile(r"^(nv: Git had moved|nv: took in|took in|hint:|$)", re.I)
+
+
+def says_why(p, what):
+    """A command that fails says why (mizchi/newvcs#51: a commit ended without success after
+    saying only that it had taken in Git's commits), and none ends by a signal it was not sent."""
+    said = [line for line in (p.stdout + p.stderr).splitlines() if not NOTES.match(line)]
+    if p.returncode < 0 or (p.returncode != 0 and not said):
+        fail(f"{what} ended with {p.returncode} and said only: {(p.stdout + p.stderr).strip()[:600]!r}")
 
 
 def killed(*args, cwd=root):
@@ -179,6 +192,10 @@ def look(why):
                 for line in p.stdout.splitlines():
                     if not re.match(r"^[0-9a-f]{40}( |$)", line):
                         fail(f"after {why}: `{' '.join(args)}` in {w} printed `{line}`")
+        # mizchi/newvcs#54: "a parent without a git id", once, on a fork sharing its parent's logs.
+        p = run(nv, "verify", os.path.join(wd, ".nv", "store"), ok=False)
+        if p.returncode != 0:
+            fail(f"after {why}: `nv verify` in {w} said: {(p.stdout + p.stderr).strip()[:600]}")
 
 
 n = 0
@@ -230,11 +247,12 @@ for step in range(steps):
         else:
             before = server_seq()
             p = run(*cmd, cwd=wd, ok=False)
+            says_why(p, f"`{' '.join(args)}` in {w}")
             if BAD.search(p.stdout + p.stderr):
                 fail(f"`{' '.join(args)}` in {w} said: {(p.stdout + p.stderr).strip()[:600]}")
             # Having caught up, or fetched, it has seen the ref at least where it was before.
-            # (Beside Git, `nv git pull` is Git's, from Git's own remote.)
-            if op in ("sync", "pull", "fetch") and not (op == "pull" and w == "g") and p.returncode == 0 and seen_seq(wd) < before:
+            # (Beside Git, `nv git pull` is Git's, from Git's own remote: in a fork of such a one too.)
+            if op in ("sync", "pull", "fetch") and not (op == "pull" and os.path.exists(os.path.join(wd, ".git"))) and p.returncode == 0 and seen_seq(wd) < before:
                 fail(f"`{' '.join(args)}` in {w} succeeded and has seen the ref at {seen_seq(wd)}, where it was at {before} before it began")
     look(f"step {step}: {op} in {w}")
 print(f"ok seed {seed}: {steps} steps, {len(names)} workspaces, lost before/after/cut {lost['before']}/{lost['after']}/{lost['cut']}")

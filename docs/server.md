@@ -181,7 +181,9 @@ before:
   ([Over a network](performance.md#over-a-network)).
 - **A push that is sent again gets the answer it got.** The server keeps,
   for the last commit of each push that landed, where it landed. A writer
-  that was killed before it heard back repeats the push and goes on. Where
+  that was killed before it heard back repeats the push and goes on. The
+  answer has `"again":true` then, and `nv push` says the commits were on
+  the ref already, landed by an earlier push (mizchi/newvcs#85). Where
   the push that landed them was another sending, the answer also has
   `"theirs":true`: the same commit objects, made by another writer of the
   same identity in the same second, landed by that writer. The client

@@ -208,6 +208,29 @@ fn a_link_is_one_change_however_many_files_the_directory_has() {
   assert_eq!(ok(&dir, "git -C app rev-parse main~1:vendor/lib"), ok(&dir, "git -C lib rev-parse main:src"));
 }
 
+/// Changes in another order are another nv id for the same Git commit, so nv makes every commit in
+/// one order, that of a walk of the trees: a link's had `vendor/lib` before `nv.links`
+/// (mizchi/newvcs#67).
+#[test]
+fn a_link_s_commit_has_its_changes_in_every_commit_s_order() {
+  let dir = two_repositories("in-order");
+  ok(
+    &dir,
+    "$NV link work vendor/lib /mizchi/lib src && $NV commit work 'link the library' && mkdir -p work/a && echo x > work/a/x && echo y > work/a.txt && echo z > work/Z && $NV record work a/x a.txt Z && $NV commit work 'three files'",
+  );
+  let mut store = newvcs::store::Store::open(&dir.join("store")).unwrap();
+  let mut at = newvcs::workspace::Workspace::open(&dir.join("work")).unwrap().base;
+  let mut seen = 0;
+  while let Some(id) = at {
+    let commit = newvcs::commit::Commit::load(&mut store, &id).unwrap();
+    let paths: Vec<_> = commit.changes.iter().map(|(path, _)| String::from_utf8_lossy(path).into_owned()).collect();
+    assert!(paths.windows(2).all(|two| two[0].split('/').lt(two[1].split('/'))), "{paths:?}");
+    seen += usize::from(paths.iter().any(|path| path == "vendor/lib"));
+    at = commit.parents.first().copied();
+  }
+  assert_eq!(seen, 1, "the link's commit was looked at");
+}
+
 #[test]
 fn a_link_killed_while_it_writes_is_not_committed_half_written() {
   // The twenty-seventh round: `nv link` killed while it wrote the directory's files left part of

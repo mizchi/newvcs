@@ -1407,7 +1407,9 @@ const worker = {
         first,
         budget: Number.MAX_SAFE_INTEGER,
         known: first.length > 0 ? known : [],
-        rest: () => rest,
+        // Landed by an earlier push, the answer says so: the writer is told it was there already,
+        // not that it landed now (mizchi/newvcs#85: a fork was told its parent's push was its own).
+        rest: () => (again ? { ...rest, again } : rest),
         inline,
         sent: new Set(sent.map((c) => hex(c.id))),
         // Sent again, the answer is the one the push got: what the pusher sent goes by its id

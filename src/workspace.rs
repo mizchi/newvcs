@@ -2408,6 +2408,7 @@ fn unplace_as(root: &Path, path: &[u8], finishing: bool) -> bool {
 
 /// A workspace's own unpublished changes as one commit on `onto`.
 pub(crate) fn carry(store: &mut Store, onto: Id, changes: Vec<Change>, author: &str) -> Result<Id> {
+  let changes = crate::manifest::in_order(changes);
   let id = Commit { parents: vec![onto], rest: rest_of(author, "snapshot"), changes }.store(store)?;
   root_of(store, &id)?;
   Ok(id)
@@ -3531,6 +3532,22 @@ pub(crate) fn content_at(root: &Path, path: &[u8]) -> std::result::Result<Option
   }
 }
 
+/// `content_at`, as it would be recorded: a file its rules store with LF and write with CRLF is
+/// what the store has of it, not its bytes on disk. What is compared to an id of the store, or
+/// merged with what one names, is read so (mizchi/newvcs#59: a CRLF file saved just before a sync
+/// was taken for one saved while the sync wrote, and left out of the merge).
+pub(crate) fn stored_at(ws: &Workspace, path: &[u8]) -> std::result::Result<Option<Content>, Unknown> {
+  let found = content_at(&ws.root, path)?;
+  Ok(found.map(|(mode, bytes)| {
+    if mode == MODE_LINK || !bytes.windows(2).any(|two| two == b"\r\n") {
+      return (mode, bytes);
+    }
+    let known = Index::open(&ws.root.join(".nv")).get(path).map(|known| known.entry.id);
+    let stored = Eols::of_workspace(&ws.root, &ws.store).to_store_at(path, &bytes, known);
+    (mode, stored.unwrap_or(bytes))
+  }))
+}
+
 /// The bytes of a regular file at `path` in the workspace, read neither through a link at its own
 /// path nor beyond one on the way to it: anything else is `None` (a review of mizchi/newvcs#46: a
 /// file a sync said was conflicted, made a link to a FIFO before the sync was finished, was
@@ -3592,8 +3609,9 @@ pub(crate) fn still_as_indexed(ws: &Workspace, index: &Index, path: &[u8]) -> bo
       (known.mtime != 0 && unchanged(&known, &meta, Ctimes::Noted, modes_trusted(&ws.root)))
         || ((meta.is_file() || meta.file_type().is_symlink())
           && link_on_the_way(&ws.root, path).is_none()
-          && read_content(&ws.root.join(to_path(path)), &meta)
-            .is_ok_and(|(mode, bytes)| mode == known.entry.mode && object_id(Kind::Blob, &bytes) == known.entry.id))
+          && stored_at(ws, path).is_ok_and(|found| {
+            found.is_some_and(|(mode, bytes)| mode == known.entry.mode && object_id(Kind::Blob, &bytes) == known.entry.id)
+          }))
     }),
     None => meta.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
   }
@@ -5726,6 +5744,8 @@ fn snapshot_on(store: &mut Store, ws: &mut Workspace, author: &str, look: Look, 
   }
   let carried = carried_ahead(ws);
   let entries = carried.clone() + &index_ahead_entries(&changes);
+  // In one order, however they were found and reported: the same changes are one commit.
+  let changes = crate::manifest::in_order(changes);
   let id = Commit { parents: ws.head.into_iter().collect(), rest: rest_of(author, "snapshot"), changes }.store(store)?;
   store.flush()?;
   // Named only once the bytes it names are in the store.
@@ -9204,7 +9224,7 @@ pub fn settling_empties(store: &mut Store, ws: &Workspace, staged: &[Change]) ->
   }
   let below = ws.base.map_or(Ok(None), |id| root_of(store, &id))?;
   for path in &paths {
-    let Ok(Some((mode, bytes))) = content_at(&ws.root, path) else { return Ok(false) };
+    let Ok(Some((mode, bytes))) = stored_at(ws, path) else { return Ok(false) };
     let there = match below {
       Some(root) => crate::manifest::lookup(store, root, path)?,
       None => None,
@@ -11600,6 +11620,9 @@ pub fn take_changes(store: &mut Store, ws: &mut Workspace, changes: Vec<Change>,
       why
     }
   })?;
+  // The files are written in the order given (a link's directory, then the list of links); the
+  // commit has them in every commit's.
+  let changes = crate::manifest::in_order(changes);
   let id = Commit { parents: ws.head.into_iter().collect(), rest: rest_of(author, "snapshot"), changes }.store(store)?;
   store.flush()?;
   // The state the files are going to before the first of them is written: killed in between,

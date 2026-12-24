@@ -9219,3 +9219,43 @@ can: the start is on the head's line, and a test now says so):
 - **The directories read for a diff were bounded in number and not in size:** three directories
   set whole of 6 MB each, a file changed below each, were 18 MB of trees for one answer, and 4,096
   could be 31 MiB each. They are 16 MiB in all for one answer.
+
+## The open issues, gone through
+
+No round of review: the known problems written down as issues, taken one by one with two testers.
+`tools/missing-content.py` now holds every failure to say why (mizchi/newvcs#51) and has `nv verify`
+read each workspace's store after each step (mizchi/newvcs#54): 13 seeds of 40 to 60 steps, a
+quarter to a third of the commands killed and of the answers lost, found nothing in nv.
+`tools/stops.py` is new (mizchi/newvcs#52): two writers of the same lines, killed and unheard, and at
+every sync that stops, each way out that is documented is tried on a copy of the workspace. It found
+the first four below in its first eight seeds, and nothing in the 13 seeds of 40 steps after them
+(101 stops, each left in three ways). Each was fixed with a test that failed first.
+
+- **A sync that stopped after a push that never arrived could not be left.** `restore before-sync`
+  was refused until `nv push` heard back, and `nv push` was refused until the files were settled, or
+  `restore before-sync` run. The push and the sync now ask what became of the earlier one before they
+  refuse, and withdraw it where it never landed.
+- **Asking could never succeed through a server that takes a request at its word.** The withdrawal
+  was a POST with no body and no length, which such a server takes for one whose body is to come, and
+  refuses. It says it has none (`Content-Length: 0`). The refusal went unsaid, too, and is said now.
+- **Beside Git, a commit settled to nothing was advised a `git commit` that Git refuses as empty.**
+  `nv commit` gives the way `nv push` gives, a `git rebase --onto` that drops it.
+- **That rebase was refused with another file changed and not committed.** It is given with
+  `--autostash`.
+- **A CRLF file saved just before a sync was left out of the merge** and said to have been "saved here
+  while the sync wrote" (mizchi/newvcs#59). Where the file's time was too late to be sure of, its bytes
+  on disk were compared with what the store has, which is LF. Every time, 25 of 25, on tmpfs. A sync
+  now reads each file as it would be recorded.
+- **A link's commit had its changes in an order of its own** (mizchi/newvcs#67), as had one made of a
+  rename taken apart by a sync, and a snapshot of paths reported in another order: another nv id for
+  the same Git commit. All are in the order of a walk of the trees.
+- **A fork that pushed what its parent had pushed was told it had pushed it**
+  (mizchi/newvcs#85). The server says it gave the answer before.
+- **`tools/merge-cst` made two merges that lost something** (mizchi/newvcs#65): an item one side moved
+  and the other changed stayed as it was where it had been moved to, beside the changed one; and a
+  comment ran into the statement before it. Both are conflicts now, left to the text merge. 30,000
+  random merges of each kind made neither.
+- **`nv git`**: `blame -L` takes several ranges, patterns and a function's name (mizchi/newvcs#60);
+  `ls-tree` says what Git says of what is not there (mizchi/newvcs#58); a Git with a prefix of its own
+  has its system files read (mizchi/newvcs#65); and where names fold, `add` passes over a name in
+  other letters, as Git does (mizchi/newvcs#64, checked by a test that runs on macOS).

@@ -10426,6 +10426,34 @@ fn a_fork_pushing_what_its_parent_landed_says_it_was_there_already() {
   assert_eq!(bob.read("c.txt").as_deref(), Some("one\ntwo\n"));
 }
 
+/// The same where nothing landed after it: the ref ends at the parent's push, and the answer was
+/// told from one of a push landing now by nothing (mizchi/newvcs#85: "pushed 1 commit: 0 as they
+/// were, 1 put on a newer tip").
+#[test]
+fn a_fork_pushing_what_its_parent_landed_last_says_it_was_there_already() {
+  let Some((root, url)) = shared_file("fork-landed-last") else { return };
+  let (mut ann, mut cat) = (Peer::new(&root, "ann", &[], &url), Peer::new(&root, "cat", &[], &url));
+  ann.write("a.txt", "start\n");
+  ann.commit("start");
+  ann.push().unwrap();
+  cat.sync().unwrap();
+  ann.write("a.txt", "start\nann\n");
+  ann.commit("ann's");
+  let bob_dir = root.join("ws-bob");
+  workspace::fork(&ann.dir, &bob_dir).unwrap();
+  let bob_ws = Workspace::open(&bob_dir).unwrap();
+  let mut bob = Peer { store: Store::open(&bob_ws.store).unwrap(), ws: bob_ws, dir: bob_dir };
+  cat.write("c.txt", "one\n");
+  cat.commit("cat's one");
+  cat.push().unwrap();
+  let done = ann.push().unwrap();
+  assert_eq!((done.updated, done.rebased, done.found), (0, 1, 0));
+  let done = bob.push().unwrap();
+  assert_eq!((done.updated, done.rebased, done.found), (0, 0, 1));
+  assert_eq!(bob.ws.pushed, ann.ws.pushed, "the ref's tip as the fork knows it");
+  assert_eq!(bob.read("c.txt").as_deref(), Some("one\n"));
+}
+
 /// A review of the pull request: a sync that found a push not heard back from on the ref, and was
 /// then refused for a name the ref has under another spelling, left the push "not heard back
 /// from". The refusal names `nv restore <dir> pushed` as the way on, which a push that may have
@@ -11941,8 +11969,17 @@ fn beside_git_a_held_commit_settled_to_the_ref_s_version_has_a_way_on() {
     assert_eq!(code, 2, "{said}");
     let way =
       said.lines().find_map(|l| l.split('`').find(|part| part.starts_with("git rebase --onto"))).unwrap_or_else(|| panic!("{said}"));
-    let (code, said) = script(&root.join("d"), &format!("{way} -q && $NV push ."));
+    // `nv commit` with no message says the same way on, not an amend or a commit Git refuses as
+    // empty (mizchi/newvcs#52, `tools/stops.py`).
+    let (code, said) = script(&root.join("d"), "$NV commit . 2>&1");
+    assert_eq!(code, 2, "{said}");
+    assert!(said.contains(way) && !said.contains("git commit"), "{said}");
+    // With another file changed and not committed too, which Git's rebase refuses to start over
+    // where it is not told to set it aside (`tools/stops.py`, seed 5).
+    let (code, said) =
+      script(&root.join("d"), &format!("echo mine > a.txt && {way} -q && cat a.txt && git checkout -q a.txt && $NV push ."));
     assert_eq!(code, 0, "{said}");
+    assert!(said.contains("mine\n"), "{said}");
     let (code, said) = script(&root.join("d"), "git log --format=%s && git status --short");
     assert_eq!((code, said.as_str()), (0, format!("{}c 2\nfirst\n", if after.is_empty() { "" } else { "d a\n" }).as_str()), "{said}");
   }
