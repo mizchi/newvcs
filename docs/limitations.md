@@ -1689,6 +1689,16 @@
   recorded changed it; where Git's index was rebuilt by hand
   (`git read-tree HEAD`), Git sees the file as changed and nv does not
   (forty-fifth round).
+- After a rule of line endings is added (`* text`, an `eol`), a file
+  stored with CRLF and untouched since is changed (`M`) or clean to each
+  of Git and nv depending on whether it reads the file again, which
+  turns on time and not on the rule. Git does so where the file was
+  written in the same second as its index (it compares whole seconds by
+  default), and nv where the file's time is too close to its index's to
+  trust. The same file showed `M` to Git and nothing to `nv git status`
+  on macOS, and `M` to both on Linux (mizchi/newvcs#59, A8). A file
+  written since is read again by both and agrees; `git add --renormalize`
+  is Git's way to say which it is.
 
 - Beside Git, elsewhere than Linux, nv hands Git the index of a commit by its path. A workspace
   moved while a hook of that commit runs leaves Git with no index there, and Git commits an empty
