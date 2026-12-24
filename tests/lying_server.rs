@@ -1061,3 +1061,87 @@ fn issues_and_pull_requests_hold_a_lying_server_to_what_it_may_say() {
   assert!(said.contains("is not a commit"), "{said}");
   assert!(!*pushed.lock().unwrap(), "a review of what is not a commit was sent: {said}");
 }
+
+/// On the ref's tip: a side commit and a line commit, and their merge, pushed with the server's
+/// own key (`NV_TOKEN`), as following a Git writer pushes them. The side commit's id.
+fn push_merge(real: &str) -> String {
+  let (at, seq) = tip(real);
+  let tip: Id = newvcs::unhex(&at).unwrap().try_into().unwrap();
+  let rest = |m: &str| format!("author t <t@example.com> 1 +0000\ncommitter t <t@example.com> 1 +0000\n\n{m}\n").into_bytes();
+  let file = |path: &str, content: &[u8]| (path.as_bytes().to_vec(), Some(Entry { mode: 0o100644, id: object_id(Kind::Blob, content) }));
+  let x = Commit { parents: vec![tip], rest: rest("side"), changes: vec![file("side.txt", b"x\n")] }.encode();
+  let y = Commit { parents: vec![tip], rest: rest("on the line"), changes: vec![file("line.txt", b"y\n")] }.encode();
+  let (x_id, y_id) = (object_id(Kind::Commit, &x), object_id(Kind::Commit, &y));
+  let m = Commit { parents: vec![y_id, x_id], rest: rest("merged"), changes: vec![file("side.txt", b"x\n")] }.encode();
+  let body = framed(&[x, y, m.clone(), b"x\n".to_vec(), b"y\n".to_vec()]);
+  let answer = keyed(ureq::post(&format!("{real}/push/main?after={seq}&commits=3"))).send_bytes(&body);
+  assert!(answer.is_ok(), "the merge did not land: {answer:?}");
+  hex(&x_id)
+}
+
+#[test]
+fn a_merge_on_the_ref_is_synced_with_its_side_commits_and_git_names_it_as_the_server_does() {
+  let Some((dir, real)) = setup("merge") else { return };
+  workspace(&dir, "a", &real);
+  ok(&dir, "echo 1 > a/k1 && $NV commit a k1 >/dev/null && $NV push a >/dev/null");
+  push_merge(&real);
+  ok(&dir, "$NV sync a >/dev/null");
+  assert_eq!(ok(&dir, "cat a/side.txt a/line.txt"), "x\ny");
+  // A workspace that comes to the ref from nothing has the same.
+  workspace(&dir, "b", &real);
+  // Git's clone from the server, and nv's own Git ids of the same commits, every parent named.
+  let key = std::env::var("NV_TOKEN").unwrap_or_default();
+  ok(&dir, &format!("git -c 'http.extraHeader=Authorization: Bearer {key}' clone -q {real} clone"));
+  let git = ok(&dir, "git -C clone log --format='%H %P %s'");
+  assert_eq!(git.lines().next().unwrap().split(' ').count(), 4, "the clone's tip is a merge: {git}");
+  for ws in ["a", "b"] {
+    assert_eq!(ok(&dir, &format!("$NV git -C {ws} log --format='%H %P %s'")), git, "{ws}");
+  }
+  // A commit on the merge is pushed as any other, and the clone takes it as a fast-forward.
+  ok(&dir, "echo 2 > b/k2 && $NV commit b k2 >/dev/null && $NV push b >/dev/null && $NV sync a >/dev/null");
+  ok(&dir, &format!("git -C clone -c 'http.extraHeader=Authorization: Bearer {key}' pull -q --ff-only"));
+  let git = ok(&dir, "git -C clone log --format='%H %P %s'");
+  assert_eq!(ok(&dir, "$NV git -C a log --format='%H %P %s'"), git);
+  assert_eq!(ok(&dir, "cat a/k2"), "2");
+}
+
+#[test]
+fn a_merge_whose_side_commits_a_server_withholds_or_changes_is_refused_and_nothing_moves() {
+  let Some((dir, real)) = setup("merge-lies") else { return };
+  let lie = Arc::new(Mutex::new(honest()));
+  let through = lying(real.split("/t/").next().unwrap().to_string(), lie.clone());
+  let url = format!("{through}/t/{}", real.split("/t/").nth(1).unwrap());
+  workspace(&dir, "a", &real);
+  ok(&dir, "echo 1 > a/k1 && $NV commit a k1 >/dev/null && $NV push a >/dev/null");
+  workspace(&dir, "b", &url);
+  let before = ok(&dir, "$NV git -C b log --format=%H");
+  let side = push_merge(&real);
+  for withheld in [true, false] {
+    let side = side.clone();
+    *lie.lock().unwrap() = Box::new(move |method, path, status, bytes| {
+      if method != "GET" || !path.contains("/sides/") || status != 200 {
+        return None;
+      }
+      if withheld {
+        return Some((200, br#"{"sides":[],"more":false}"#.to_vec()));
+      }
+      // The side commit's id, and another commit's bytes.
+      let mut answer: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+      let other = Commit {
+        parents: vec![],
+        rest: b"author t <t@example.com> 1 +0000\ncommitter t <t@example.com> 1 +0000\n\nother\n".to_vec(),
+        changes: vec![],
+      };
+      answer["sides"] = serde_json::json!([{ "id": side, "bytes": hex(&other.encode()) }]);
+      Some((200, serde_json::to_vec(&answer).unwrap()))
+    });
+    let (code, said) = code_of(&dir, "$NV sync b 2>&1");
+    assert_ne!(code, 0, "withheld {withheld}: {said}");
+    assert!(said.contains("side commit"), "withheld {withheld}: {said}");
+    assert_eq!(ok(&dir, "$NV git -C b log --format=%H"), before, "withheld {withheld}");
+    assert!(!dir.join("b/side.txt").exists());
+  }
+  *lie.lock().unwrap() = honest();
+  ok(&dir, "$NV sync b >/dev/null");
+  assert_eq!(ok(&dir, "cat b/side.txt b/line.txt"), "x\ny");
+}

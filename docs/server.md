@@ -1083,6 +1083,27 @@ What the fifteenth round's server reviewer asked to have written down:
   the same, before it writes. A directory handed over whole is checked
   for the names, not for the contents of the files below it (see
   `limitations.md`).
+- **Merges** (`docs/artifacts.md`, step 5). A ref's history is one line
+  of commits, each on the one before by its first parent; a merge on it
+  is a commit of up to 128 parents, none twice, its changes against the
+  first. The commits of the lines it merged are its side commits: kept
+  beside the line, not on it, and handed over by
+  `GET /<owner>/<repo>/sides/<merge>?after=N` (read permission), oldest
+  first, a page of up to 4 MiB with `more` where there are more. A push
+  of a merge brings its side commits, each after what it stands on, down
+  to commits the ref has on its line or as side commits of its merges;
+  a commit of the push that no merge of the line reaches, a side commit
+  on what neither the push nor the ref has, or one that sets a directory
+  whole is refused (400), and the contents of side commits are held to
+  what a line commit's are. Only the server's own key may push a merge
+  (403 otherwise), as following a Git writer does; a client sends its
+  merges with `--flatten`. A merge pushed behind the tip is rebased on its
+  first parent, its other parents kept. `comm` takes no merge. Git's ids
+  of a merge and its side commits name every parent, and a fetch, a
+  clone and the mirror send the side commits with the merge. A sync
+  asks for the side commits of each merge it is handed before it keeps
+  any commit, each held to its id and to standing on what the store has
+  or what came before it.
 - **A file where a directory is to be.** A change at `x/y` where the ref
   has a file `x` replaces the file: `x` is gone from the tree that
   follows, as when Git writes a directory where a file was.
@@ -1091,7 +1112,8 @@ What the fifteenth round's server reviewer asked to have written down:
   hold one of the spellings, the first never removed, are refused.
 - **A push** is `POST /<owner>/<repo>/push/<ref>?after=N&commits=M`,
   its body frames (a little-endian u32 of the length, then the bytes):
-  the `M` commits, oldest first, each on the one before; with
+  the `M` commits, oldest first, each on the one before (or, from the
+  server's own key, a line with merges: see "Merges" below); with
   `stated=1`, one frame saying, for the paths the commits change
   that `.gitattributes` merges by union, what each was at the chain's
   base and the rules above it, so that the server can merge them: JSON as

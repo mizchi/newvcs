@@ -12,7 +12,7 @@
 // commit changed, never the whole tree again. Nothing is a delta.
 
 import { sha1 } from "@noble/hashes/legacy.js";
-import { changesOf, gitCommitBytes, hex, parentOf, restOf } from "./commit.ts";
+import { changesOf, gitCommitBytes, hex, parentsOf, restOf } from "./commit.ts";
 import { blobHasher, blobId, objectId } from "./hash.ts";
 import type { Placed, Repo } from "./repo.ts";
 import { KIND_TREE, knownTree, MODE_DIR, MODE_GITLINK } from "./tree.ts";
@@ -329,37 +329,38 @@ export class Deriving {
     return this.make(dir);
   }
 
-  /// Work out the Git ids of every commit of the line `tip` ends that has none, oldest first.
+  /// Work out the Git ids of every commit of the line `tip` ends that has none, and of the side
+  /// commits its merges brought, each after what it stands on. A commit's tree is its first
+  /// parent's with its changes; its Git commit names every parent by Git's id.
   async commitsTo(tip: Uint8Array): Promise<void> {
     for (;;) {
-      const { base, commits } = await this.r.repo.gitPending(tip, COMMITS_PER_ROUND);
+      const { commits, known } = await this.r.repo.gitPending(tip, COMMITS_PER_ROUND);
       if (commits.length === 0) return;
       const changes = commits.map((c) => changesOf(c.bytes));
       const all = changes.flat().flatMap((c) => (c.entry ? [c.entry] : []));
       await this.dirsOf(all.filter((e) => e.mode === MODE_DIR).map((e) => e.id.slice()));
       await this.blobsOf(all.filter((e) => e.mode !== MODE_DIR && e.mode !== MODE_GITLINK).map((e) => e.id.slice()));
-      let tree: Uint8Array | null = base?.tree ?? null;
-      let parent = base?.sha ?? null;
-      commits.forEach((c, i) => {
-        const on = parentOf(c.bytes);
-        const expected = i === 0 ? (parent === null ? null : "base") : hex(commits[i - 1]!.id);
-        if (i === 0 ? (on === null) !== (expected === null) : on === null || hex(on) !== expected) {
-          throw new Error(`commit ${hex(c.id)} does not stand where its line says`);
-        }
-      });
+      const of = new Map(known.map((k) => [k.id, { sha: k.sha, tree: k.tree }]));
+      const gitOf = (c: Uint8Array, p: Uint8Array) => {
+        const k = of.get(hex(p));
+        if (!k) throw new Error(`commit ${hex(c)} does not stand where its line says: ${hex(p)} has no Git id`);
+        return k;
+      };
       for (let i = 0; i < commits.length; i++) {
         const c = commits[i]!;
-        const on = tree && hex(tree) !== EMPTY_HEX ? tree : null;
+        const parents = parentsOf(c.bytes);
+        const first = parents[0] ? gitOf(c.id, parents[0]).tree : null;
+        const on = first && hex(first) !== EMPTY_HEX ? first : null;
         const sorted = [...changes[i]!].sort((a, b) => compare(a.path, b.path));
         const root = await this.apply(
           on,
           sorted.map((ch) => ({ path: ch.path, entry: ch.entry ? this.entryOf(ch.entry.mode, ch.entry.id) : null })),
         );
-        tree = root ?? EMPTY_TREE;
+        const tree = root ?? EMPTY_TREE;
         if (!root) this.made.set(EMPTY_HEX, new Uint8Array());
-        const sha = gitHash("commit", gitCommitBytes(tree, parent ? [parent] : [], restOf(c.bytes)));
+        const sha = gitHash("commit", gitCommitBytes(tree, parents.map((p) => gitOf(c.id, p).sha), restOf(c.bytes)));
         this.named.push({ id: c.id, sha, kind: 3, tree });
-        parent = sha;
+        of.set(hex(c.id), { sha, tree });
       }
       await this.keep();
     }

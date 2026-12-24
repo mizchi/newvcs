@@ -3,7 +3,8 @@
 // of real Git (`./standin.ts`); each way a run is killed, refused or finds the ref moved.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { type Asked, binding, harness, type Minted } from "./standin.ts";
+import { type Asked, binding, commit, frame, harness, type Minted, text } from "./standin.ts";
+import { blobIdOf, encode, idOf } from "../src/commit.ts";
 
 const { commitShas } = await import("../src/git.ts");
 const mirror = await import("../src/mirror.ts");
@@ -66,6 +67,24 @@ test("a push that lands makes its ref due, and the run pushes it to the Artifact
   // One write token, minted once and held, for the repository it pushes to.
   assert.deepEqual(minted.filter((m) => m.name === "one"), [{ name: "one", scope: "write", ttl: mirror.MIRROR_TOKEN_TTL_S }]);
   for (const a of asked.filter((a) => a.url.startsWith("/git/one.git"))) assert.equal(a.authorization, "Bearer art_v2_one_1");
+});
+
+test("a ref with merges is pushed with every parent, and its side commits with it", async () => {
+  const path = bare("merges");
+  const base = await nvPush("merges", "main", [[["a.txt", "a\n"]]]);
+  await on("merges");
+  await run("merges");
+  const s = base.at.id;
+  const x = commit(s, [["side.txt", "x\n"]], "side");
+  const y = commit(s, [["a.txt", "a, on the line\n"]], "on the line");
+  const m = encode({ parents: [idOf(y), idOf(x)], rest: text("author t <t@example.com> 1 +0000\ncommitter t <t@example.com> 1 +0000\n\nmerged\n"), changes: [{ path: text("side.txt"), entry: { mode: 0o100644, id: blobIdOf(text("x\n")) } }] });
+  const r = await ask(`/o/merges/push/main?after=1&commits=3`, { method: "POST", body: frame(x, y, m, text("x\n"), text("a, on the line\n")) });
+  assert.equal(r.status, 200, await r.clone().text());
+  await run("merges");
+  assert.equal(git(["rev-parse", "main"], path), await shaOf("merges", idOf(m)));
+  assert.equal(git(["rev-parse", "main^2"], path), await shaOf("merges", idOf(m), idOf(x)));
+  assert.equal(git(["rev-parse", "main^1"], path), await shaOf("merges", idOf(m), idOf(y)));
+  assert.equal(git(["fsck", "--strict", "--no-dangling"], path), "");
 });
 
 test("pushes that land before a run are one push to Artifacts, and comm is not mirrored", async () => {

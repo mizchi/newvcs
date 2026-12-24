@@ -9,6 +9,10 @@ import { blake3 } from "@noble/hashes/blake3.js";
 export type Change = { path: Uint8Array; entry: { mode: number; id: Uint8Array } | null };
 export type Commit = { parents: Uint8Array[]; rest: Uint8Array; changes: Change[] };
 
+/// The most parents a merge has: more than any Git history this was tried on (the most is Linux's,
+/// of 66).
+export const MERGE_PARENTS_MAX = 128;
+
 const KIND_COMMIT = 3;
 
 export function encode(commit: Commit): Uint8Array {
@@ -82,9 +86,10 @@ export function decode(bytes: Uint8Array): Commit {
     changes.push({ path, entry });
   }
   if (at !== bytes.length) throw new Error("bytes after the end of a commit object");
-  // A ref is one line of commits: a commit on more than one, or on one the ref never had, would
-  // leave its history unreadable to whoever synced it.
-  if (parents.length > 1) throw new Error("a commit with more than one parent is a merge, and a ref holds one line of commits");
+  // A merge names each line it merges once (Git refuses a commit of a parent twice), and its
+  // changes are against the first. Where its other parents are is the push's to say.
+  if (parents.length > MERGE_PARENTS_MAX) throw new Error(`a merge has at most ${MERGE_PARENTS_MAX} parents`);
+  if (new Set(parents.map(hex)).size !== parents.length) throw new Error("a merge names one of its parents twice");
   if (new Set(changes.map((c) => hex(c.path))).size !== changes.length) throw new Error("a commit says two things of one path");
   // Nor sets a path as something that is not a directory and sets something below it: no tree
   // holds both, and a client taking the changes in order would write through a link.
@@ -532,6 +537,12 @@ export function conflicts(mine: string[], theirs: Iterable<string>): string[] {
 export function parentOf(bytes: Uint8Array): Uint8Array | null {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   return view.getUint32(0, true) > 0 ? bytes.slice(4, 36) : null;
+}
+
+/// Every parent of a kept commit, the first first.
+export function parentsOf(bytes: Uint8Array): Uint8Array[] {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return Array.from({ length: view.getUint32(0, true) }, (_, i) => bytes.slice(4 + 32 * i, 36 + 32 * i));
 }
 
 /// What follows the tree and the parents in the Git commit a kept commit is.

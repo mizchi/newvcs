@@ -70,7 +70,7 @@ pulls/<id>/<event>.md
   then 80 random bits (ULID). The time in the name is the writer's claim
   and orders nothing.
 - **Order is the order of landing.** A ref is one line of commits (the
-  server rebases, it does not merge), so every reader sees the files of
+  server rebases, it does not merge, and `comm` takes no merge), so every reader sees the files of
   `comm` arrive in the same order. Within one commit, its `open.md` files
   are taken first and then the rest, each in the order of their paths,
   byte by byte, so that two `open.md` files or two edits of one issue in

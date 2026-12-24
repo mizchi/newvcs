@@ -585,13 +585,21 @@ fn steps(answer: &serde_json::Value) -> impl Iterator<Item = Id> + '_ {
   answer["since"].as_array().into_iter().flatten().filter_map(|step| id_of(&step["id"]).ok())
 }
 
-fn take_commits(store: &mut Store, url: &str, answer: &serde_json::Value) -> Result<usize> {
+/// What an arrival kept: how many of the ref's commits, and the side commits its merges brought,
+/// whose contents in view are fetched as the ref's own are.
+struct Taken {
+  commits: usize,
+  sides: Vec<Id>,
+}
+
+fn take_commits(store: &mut Store, url: &str, answer: &serde_json::Value) -> Result<Taken> {
   let mut dirs: Vec<Id> = Vec::new();
   // Every commit is checked, and the directories they set whole are had, before the first of them
   // is kept: a commit kept without its directories is one the next arrival takes for had, and
   // nothing asked for them again (twenty-seventh round: one request for them cut, and every sync
   // of every workspace on the store was refused from then on, over a tree not in the store).
   let mut taking: Vec<(Id, Vec<u8>)> = Vec::new();
+  let mut sides: Vec<Id> = Vec::new();
   for step in answer["since"].as_array().into_iter().flatten() {
     let id = id_of(&step["id"])?;
     if store.contains(&id) {
@@ -608,17 +616,20 @@ fn take_commits(store: &mut Store, url: &str, answer: &serde_json::Value) -> Res
     if !crate::commit::header_as_git_takes(&commit.rest) {
       return Err(format!("the server handed over commit {} with a header Git would not take as a commit's", hex(&id)));
     }
-    // A ref is one line of commits, as the server keeps it: a merge would leave a parent here
-    // nobody has, and a history nobody can write out.
-    if commit.parents.len() > 1 {
-      return Err(format!(
-        "the server handed over commit {} with {} parents: a ref holds one line of commits",
-        hex(&id),
-        commit.parents.len()
-      ));
-    }
     if let Some(parent) = commit.parents.first().filter(|p| !store.contains(p) && !taking.iter().any(|(id, _)| id == *p)) {
       return Err(format!("the ref's history starts from a commit this store does not have ({})", hex(parent)));
+    }
+    // A merge comes with the commits of the lines it merged, down to what the ref has: each kept
+    // before it, so that nothing kept names a parent the store does not have.
+    if commit.parents.len() > 1 {
+      sides.extend(take_sides(store, url, &id, &mut taking)?);
+      if let Some(parent) = commit.parents[1..].iter().find(|p| !store.contains(p) && !taking.iter().any(|(id, _)| id == *p)) {
+        return Err(format!(
+          "the server did not hand over side commit {} of merge {}: a merge comes with the lines it merged",
+          hex(parent),
+          hex(&id)
+        ));
+      }
     }
     // Those in the store already too: one may be there without what is below it (above).
     dirs.extend(whole_dirs(&commit.changes));
@@ -678,11 +689,68 @@ fn take_commits(store: &mut Store, url: &str, answer: &serde_json::Value) -> Res
       crate::manifest::folded_twins(store, *dir, b"")?;
     }
   }
-  let taken = taking.len();
+  let taken = taking.len() - sides.len();
   for (_, bytes) in taking {
     store.put(Kind::Commit, &bytes, None)?;
   }
-  Ok(taken)
+  Ok(Taken { commits: taken, sides })
+}
+
+/// The side commits merge `merge` of the ref brought, as the server hands them over (`sides`),
+/// oldest first, into `taking`: each the commit its id says, held to what a commit of the ref's
+/// is, on commits the store has or that came before it, and setting no directory whole (a side
+/// commit comes from a Git writer's trees, file by file). Those the store has are passed over.
+fn take_sides(store: &mut Store, url: &str, merge: &Id, taking: &mut Vec<(Id, Vec<u8>)>) -> Result<Vec<Id>> {
+  let mut taken = Vec::new();
+  let mut after = 0usize;
+  // A page holds one side commit at least: as many pages as a merge may have side commits.
+  for _ in 0..1_000_000 {
+    let (status, answer) = send(("GET", &format!("{url}/sides/{}?after={after}", hex(merge))), None)?;
+    if status != 200 {
+      return Err(format!("the server did not hand over the side commits of merge {} ({status})", hex(merge)));
+    }
+    let answer = json(&answer)?;
+    let page =
+      answer["sides"].as_array().ok_or_else(|| format!("the server's answer for the side commits of merge {} lists none", hex(merge)))?;
+    let more = answer["more"].as_bool() == Some(true);
+    if page.is_empty() && more {
+      return Err(format!("the server said merge {} has more side commits, and handed over none", hex(merge)));
+    }
+    after += page.len();
+    for side in page {
+      let id = id_of(&side["id"])?;
+      if store.contains(&id) || taking.iter().any(|(had, _)| *had == id) {
+        continue;
+      }
+      let bytes = side["bytes"].as_str().and_then(unhex).filter(|b| object_id(Kind::Commit, b) == id);
+      let bytes = bytes.ok_or_else(|| {
+        format!("the server handed over side commit {} of merge {} as bytes that are not that commit", hex(&id), hex(merge))
+      })?;
+      let commit = Commit::decode(&bytes)?;
+      if !crate::commit::header_as_git_takes(&commit.rest) {
+        return Err(format!("the server handed over side commit {} with a header Git would not take as a commit's", hex(&id)));
+      }
+      if commit.parents.is_empty() {
+        return Err(format!("the server handed over side commit {} of merge {}, which stands on nothing", hex(&id), hex(merge)));
+      }
+      if let Some(parent) = commit.parents.iter().find(|p| !store.contains(p) && !taking.iter().any(|(had, _)| had == *p)) {
+        return Err(format!(
+          "the server handed over side commit {} on {}, which this store does not have and did not come before it",
+          hex(&id),
+          hex(parent)
+        ));
+      }
+      if whole_dirs(&commit.changes).next().is_some() {
+        return Err(format!("the server handed over side commit {}, which sets a directory whole", hex(&id)));
+      }
+      taking.push((id, bytes));
+      taken.push(id);
+    }
+    if !more {
+      return Ok(taken);
+    }
+  }
+  Err(format!("the server handed over more side commits of merge {} than any merge has", hex(merge)))
 }
 
 /// A ref only goes forward: a tip the server names has to have what this workspace last saw of
@@ -3073,14 +3141,15 @@ pub fn fetch(store: &mut Store, ws: &mut Workspace) -> Result<Fetched> {
     workspace::set_fetched(ws, tip.id, tip.seq)?;
     return Ok(done);
   }
-  done.commits = take_commits(store, &url, &answer)?;
+  let taken = take_commits(store, &url, &answer)?;
+  done.commits = taken.commits;
   forward(store, ws.pushed, &tip.id)?;
   // Every commit's contents in view, not only the tip's: Git's id of each commit that came is
   // made from its own files, and `log origin/<ref>` names each (thirteenth round).
   let mut wanted: Vec<(Id, Option<Id>)> = Vec::new();
   let came: Vec<Id> = steps(&answer).collect();
   let kept = keep_inlined(store, &came, inlined)?;
-  for id in came {
+  for id in came.into_iter().chain(taken.sides) {
     let commit = Commit::load(store, &id)?;
     let from = match commit.parents.first() {
       Some(parent) => root_of(store, parent)?,

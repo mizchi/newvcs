@@ -178,6 +178,46 @@ test("Git clones a history pushed as nv pushes it, with the ids Git gives the sa
   assert.equal((await ok(["-C", "clone", "rev-parse", "FETCH_HEAD~1"])).trim(), (await ok(["-C", oracle, "rev-parse", "HEAD~2"])).trim());
 });
 
+test("Git clones a history with merges as the server keeps it, with the ids Git gives the same commits, and fetches only what a merge adds", async () => {
+  // The same history made by Git: a base, two side lines merged, the second onto the first's
+  // merge; a merge's changes are what it takes against its first parent.
+  const oracle = join(dir, "merges-oracle");
+  await ok(["init", "-q", "-b", "main", oracle]);
+  const sh = (script: string) => new Promise<void>((done, fail) => execFile("sh", ["-ec", script], { cwd: oracle, env: GIT_ENV }, (e, _o, err) => (e ? fail(new Error(err)) : done())));
+  await sh(`printf 'a\\n' > a.txt && git add -A && git commit -q -m base`);
+  await sh(`git checkout -q -b side && printf 'x1\\n' > side.txt && git add -A && git commit -q -m 'side one' && printf 'x2\\n' > side.txt && git commit -q -am 'side two'`);
+  await sh(`git checkout -q main && printf 'a, on the line\\n' > a.txt && git commit -q -am 'on the line' && git merge -q --no-ff side -m merged`);
+  await sh(`git checkout -q -b more HEAD~1 && printf 'm\\n' > more.txt && git add -A && git commit -q -m more && git checkout -q main && git merge -q --no-ff more -m 'merged again'`);
+
+  const base = commit(null, [["a.txt", "a\n"]], "base");
+  let r = await ask(`/o/merged/push/main?after=0&commits=1`, { method: "POST", body: frame(base, text("a\n")) });
+  assert.equal(r.status, 200, await r.clone().text());
+  await ok([...bearer, "clone", "-q", `http://127.0.0.1:${port}/o/merged`, "merged"]);
+
+  const x1 = commit(idOf(base), [["side.txt", "x1\n"]], "side one");
+  const x2 = commit(idOf(x1), [["side.txt", "x2\n"]], "side two");
+  const y = commit(idOf(base), [["a.txt", "a, on the line\n"]], "on the line");
+  const m = encode({ parents: [idOf(y), idOf(x2)], rest: said("merged"), changes: [{ path: text("side.txt"), entry: { mode: 0o100644, id: blobIdOf(text("x2\n")) } }] });
+  // The second side line stands on the line's commit before the first merge.
+  const more = commit(idOf(y), [["more.txt", "m\n"]], "more");
+  const m2 = encode({ parents: [idOf(m), idOf(more)], rest: said("merged again"), changes: [{ path: text("more.txt"), entry: { mode: 0o100644, id: blobIdOf(text("m\n")) } }] });
+  r = await ask(`/o/merged/push/main?after=1&commits=6`, { method: "POST", body: frame(x1, x2, y, m, more, m2, text("x1\n"), text("x2\n"), text("a, on the line\n"), text("m\n")) });
+  assert.equal(r.status, 200, await r.clone().text());
+
+  const log = ["log", "--format=%H %T %P %s"];
+  assert.match(await ok(["-C", "merged", "count-objects"]), /^0 objects/);
+  await ok([...bearer, "-C", "merged", "pull", "-q", "--ff-only"]);
+  // What the merges add and nothing of the base: a fetch of this size is unpacked, object by object.
+  const added = (await ok(["-C", oracle, "rev-list", "--objects", "main", "^main~2^1"])).trim().split("\n").length;
+  assert.match(await ok(["-C", "merged", "count-objects"]), new RegExp(`^${added} objects`));
+  assert.equal(await ok(["-C", "merged", ...log]), await ok(["-C", oracle, ...log]));
+  await ok(["-C", "merged", "fsck", "--strict", "--no-dangling"]);
+  // A clone from nothing has the same.
+  await ok([...bearer, "clone", "-q", `http://127.0.0.1:${port}/o/merged`, "merged-whole"]);
+  assert.equal(await ok(["-C", "merged-whole", ...log]), await ok(["-C", oracle, ...log]));
+  await ok(["-C", "merged-whole", "fsck", "--strict", "--no-dangling"]);
+});
+
 test("a tree that comes back is sent whole by a clone, whatever it was last compared with", async () => {
   // Newest first, the third commit's tree is the first's, against the second's; the second's adds
   // to the first's. What neither of those sends is in the first commit's tree alone.
