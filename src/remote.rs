@@ -585,8 +585,8 @@ fn steps(answer: &serde_json::Value) -> impl Iterator<Item = Id> + '_ {
   answer["since"].as_array().into_iter().flatten().filter_map(|step| id_of(&step["id"]).ok())
 }
 
-/// What an arrival kept: how many of the ref's commits, and the side commits its merges brought,
-/// whose contents in view are fetched as the ref's own are.
+/// What an arrival kept: how many of the ref's commits, and the side commits of its merges, kept
+/// now or before, whose contents in view are fetched as the ref's own are.
 struct Taken {
   commits: usize,
   sides: Vec<Id>,
@@ -606,6 +606,11 @@ fn take_commits(store: &mut Store, url: &str, answer: &serde_json::Value) -> Res
       // Kept by a build that kept commits before their directories: what it lacks is asked for.
       if let Ok(commit) = Commit::load(store, &id) {
         dirs.extend(whole_dirs(&commit.changes).filter(|id| !store.contains(id)));
+        // Kept by an arrival whose contents did not all come: its side commits are named again,
+        // so that theirs are fetched as the line's are (a review of mizchi/newvcs#117).
+        if commit.parents.len() > 1 {
+          sides.extend(take_sides(store, url, &id, &mut taking)?);
+        }
       }
       continue;
     }
@@ -689,7 +694,7 @@ fn take_commits(store: &mut Store, url: &str, answer: &serde_json::Value) -> Res
       crate::manifest::folded_twins(store, *dir, b"")?;
     }
   }
-  let taken = taking.len() - sides.len();
+  let taken = taking.len() - taking.iter().filter(|(id, _)| sides.contains(id)).count();
   for (_, bytes) in taking {
     store.put(Kind::Commit, &bytes, None)?;
   }
@@ -699,7 +704,8 @@ fn take_commits(store: &mut Store, url: &str, answer: &serde_json::Value) -> Res
 /// The side commits merge `merge` of the ref brought, as the server hands them over (`sides`),
 /// oldest first, into `taking`: each the commit its id says, held to what a commit of the ref's
 /// is, on commits the store has or that came before it, and setting no directory whole (a side
-/// commit comes from a Git writer's trees, file by file). Those the store has are passed over.
+/// commit comes from a Git writer's trees, file by file). Those the store has are not taken
+/// again; every one is named in what is returned.
 fn take_sides(store: &mut Store, url: &str, merge: &Id, taking: &mut Vec<(Id, Vec<u8>)>) -> Result<Vec<Id>> {
   let mut taken = Vec::new();
   let mut after = 0usize;
@@ -720,6 +726,7 @@ fn take_sides(store: &mut Store, url: &str, merge: &Id, taking: &mut Vec<(Id, Ve
     for side in page {
       let id = id_of(&side["id"])?;
       if store.contains(&id) || taking.iter().any(|(had, _)| *had == id) {
+        taken.push(id);
         continue;
       }
       let bytes = side["bytes"].as_str().and_then(unhex).filter(|b| object_id(Kind::Commit, b) == id);

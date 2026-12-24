@@ -959,13 +959,8 @@ export class Repo extends DurableObject<Env> {
       // A ref only promotion moves is moved by nothing else, whoever asks: asked again here, in
       // the step that would write, as the rule may have been set since the Worker asked.
       if (rule === PROMOTED) throw new Error(promotedOnly(ref));
-      // What a merge's lines stand on and the push does not bring is the ref's: on its line, or a
-      // side commit of one of its merges.
-      for (const p of outside.values()) {
-        const had = sql.exec("SELECT 1 FROM history WHERE ref = ?1 AND id = ?2 UNION ALL SELECT 1 FROM sides WHERE ref = ?1 AND id = ?2 LIMIT 1", ref, p).toArray().length > 0;
-        if (!had) throw new Error(`a merge of the push names ${hex(p)} as a parent, or a line it merges stands on it, and it is neither in the push nor of the ref: a merge brings its side commits down to commits the ref has`);
-      }
-      if (rule === COMM && lineSides.some((s) => s.length > 0)) throw new Error(`\`${ref}\` is under the rule \`comm\`, which takes no merge${COMM_REFUSED}`);
+      // A merge of no new commits is a merge all the same.
+      if (rule === COMM && decodedAll.some((c) => c.parents.length > 1)) throw new Error(`\`${ref}\` is under the rule \`comm\`, which takes no merge${COMM_REFUSED}`);
       // Withdrawn by the workspace that sent it, which never heard back: it does not land, and
       // what it carried is not the repository's (seventy-fifth round: it was, readable by id).
       // The same sending landed before is answered as it was, below; withdrawn, it never landed.
@@ -1035,6 +1030,27 @@ export class Repo extends DurableObject<Env> {
           throw new Error("the push starts the ref on a commit this repository has on none of its refs (a push kept aside): start it on a commit a ref has, or push that commit itself");
         }
         return { status: "unknown-base", tip: null };
+      }
+      // What a merge's lines stand on and the push does not bring is the ref's: on its line, or a
+      // side commit of a merge on it, through the refs it was started on (or is being started on)
+      // up to where it was.
+      if (outside.size > 0) {
+        const line = at ? this.lineOf(ref)! : startedOn ? this.lineFrom(startedOn.ref, startedOn.seq) : [];
+        for (const p of outside.values()) {
+          const had = line.some(
+            (s) =>
+              sql
+                .exec(
+                  "SELECT 1 FROM history WHERE ref = ?1 AND id = ?2 AND seq BETWEEN ?3 AND ?4 UNION ALL SELECT 1 FROM sides x JOIN history h ON h.ref = x.ref AND h.id = x.merge WHERE x.ref = ?1 AND x.id = ?2 AND h.seq BETWEEN ?3 AND ?4 LIMIT 1",
+                  s.ref,
+                  p,
+                  s.lo,
+                  s.hi,
+                )
+                .toArray().length > 0,
+          );
+          if (!had) throw new Error(`a merge of the push names ${hex(p)} as a parent, or a line it merges stands on it, and it is neither in the push nor of the ref: a merge brings its side commits down to commits the ref has`);
+        }
       }
 
       // Landed before, as it was or moved: the same answer again, and whether this sending landed it.
@@ -1113,6 +1129,13 @@ export class Repo extends DurableObject<Env> {
         return { status: "conflict", commit: hex(sent), tip: hex(tip), paths: clash, behind };
       }
       // Nothing in the way: the same changes, on the tip.
+      // A side commit, or a merge's other parent, that is a commit of this push's line would name a
+      // commit the rebase gives another id: such a push lands on the tip, where it was made, or not
+      // at all.
+      const rewritten = new Set(chain.map((c) => hex(idOf(c))));
+      const standsOnLine =
+        sidesFrom.flat().some((c) => everyParent(c.bytes).some((p) => rewritten.has(hex(p)))) || chain.some((c) => everyParent(c).slice(1).some((p) => rewritten.has(hex(p))));
+      if (standsOnLine) return { status: "moved", tip: hex(tip) };
       return accept(tip, "rebased", behind);
     });
   }
@@ -2736,11 +2759,15 @@ export class Repo extends DurableObject<Env> {
   /// Where a ref's line lies, newest first: the ref up to its tip, and each ref it was started on,
   /// up to where it was started.
   private lineOf(ref: string): { ref: string; lo: number; hi: number }[] | null {
+    const [tip] = this.ctx.storage.sql.exec<{ seq: number }>("SELECT seq FROM refs WHERE name = ?", ref).toArray();
+    return tip ? this.lineFrom(ref, tip.seq) : null;
+  }
+
+  /// Where the line lies of a ref up to position `seq`, newest first, as `lineOf`.
+  private lineFrom(ref: string, seq: number): { ref: string; lo: number; hi: number }[] {
     const sql = this.ctx.storage.sql;
-    const [tip] = sql.exec<{ seq: number }>("SELECT seq FROM refs WHERE name = ?", ref).toArray();
-    if (!tip) return null;
     const segments: { ref: string; lo: number; hi: number }[] = [];
-    let at: { ref: string; seq: number } | undefined = { ref, seq: tip.seq };
+    let at: { ref: string; seq: number } | undefined = { ref, seq };
     for (let n = 0; at && n <= STARTS_MAX + 1; n++) {
       segments.push({ ref: at.ref, lo: 1, hi: at.seq });
       const started: { origin: string; seq: number } | undefined = sql.exec<{ origin: string; seq: number }>("SELECT origin, seq FROM ref_origin WHERE ref = ?", at.ref).toArray()[0];
@@ -3121,7 +3148,14 @@ export class Repo extends DurableObject<Env> {
         changes.push(decoded.changes);
         previous = idOf(bytes);
       }
-      const landed = this.accept(c.ref, at, unhexId(c.expect), null, chain.length, (i) => chain[i]!, (i) => changes[i]!, null, "updated", 0, previous, () => []);
+      // Each merge's side commits go with it, as the source holds them.
+      const sidesAt = ids.map((row) =>
+        sql
+          .exec<{ id: ArrayBuffer }>("SELECT id FROM sides WHERE ref = ? AND merge = ? ORDER BY n", c.source, row.id)
+          .toArray()
+          .map((side) => ({ id: new Uint8Array(side.id), bytes: this.commit(new Uint8Array(side.id))! })),
+      );
+      const landed = this.accept(c.ref, at, unhexId(c.expect), null, chain.length, (i) => chain[i]!, (i) => changes[i]!, null, "updated", 0, previous, () => [], null, (i) => sidesAt[i]!);
       if (landed.status !== "updated" || landed.commit !== c.commit_id) throw new Error("a promotion landed on another commit than the candidate's");
       const merged = c.pr === null ? null : this.landMerge(id, c.pr, c.commit_id, c.ref);
       const receipt = { candidate: id, ref: c.ref, from: c.expect, to: c.commit_id, seq: landed.seq, by: this.labelOf(asker), policy: c.policy, pr: c.pr, merged };

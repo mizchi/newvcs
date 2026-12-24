@@ -1089,16 +1089,23 @@ What the fifteenth round's server reviewer asked to have written down:
   first. The commits of the lines it merged are its side commits: kept
   beside the line, not on it, and handed over by
   `GET /<owner>/<repo>/sides/<merge>?after=N` (read permission), oldest
-  first, a page of up to 4 MiB with `more` where there are more. A push
+  first, with `more` where there are more. A page holds 4 MiB of
+  commits as they are kept, and one commit at least, which may be larger;
+  in hex in JSON the answer is twice that and more. A push
   of a merge brings its side commits, each after what it stands on, down
-  to commits the ref has on its line or as side commits of its merges;
+  to commits the ref has on its line or as side commits of its merges,
+  through the refs it was started on up to where it was;
   a commit of the push that no merge of the line reaches, a side commit
   on what neither the push nor the ref has, or one that sets a directory
   whole is refused (400), and the contents of side commits are held to
   what a line commit's are. Only the server's own key may push a merge
   (403 otherwise), as following a Git writer does; a client sends its
   merges with `--flatten`. A merge pushed behind the tip is rebased on its
-  first parent, its other parents kept. `comm` takes no merge. Git's ids
+  first parent, its other parents kept, unless a side commit or another
+  parent is a commit of the push's own line, which the rebase would give
+  another id: that push is answered 409 `{ status: "moved" }`, and
+  nothing lands. A merge promoted to another ref takes its side commits
+  with it. `comm` takes no merge, not even one that brings nothing. Git's ids
   of a merge and its side commits name every parent, and a fetch, a
   clone and the mirror send the side commits with the merge. A sync
   asks for the side commits of each merge it is handed before it keeps

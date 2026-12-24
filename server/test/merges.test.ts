@@ -9,7 +9,8 @@ import { harness, commit, frame, text } from "./standin.ts";
 
 const { encode, idOf, blobIdOf, decode } = await import("../src/commit.ts");
 
-const { ask, nvPush } = harness();
+const { ask, nvPush, reading } = harness();
+const { commitShas } = await import("../src/git.ts");
 const hexOf = (id: Uint8Array) => Buffer.from(id).toString("hex");
 const tipOf = async (name: string) => (await (await ask(`/o/${name}/refs/main`)).json()) as { tip: string; seq: number };
 const logOf = async (name: string, after = 0) => ((await (await ask(`/o/${name}/log/main?after=${after}`)).json()) as { seq: number; id: string }[]).map((s) => s.id);
@@ -150,4 +151,55 @@ test("a merge's side commits are handed over a page at a time, each page saying 
   assert.deepEqual(pages.map((p) => p.sides.length), [4, 2]);
   assert.deepEqual(pages.flatMap((p) => p.sides.map((s) => s.id)), sides.map((s) => hexOf(idOf(s))));
   for (const bad of ["-1", "x", "01"]) assert.equal((await ask(`/o/paged/sides/${hexOf(idOf(m))}?after=${bad}`)).status, 400, bad);
+});
+
+test("a merge whose side commits stand on the push's own line is not rebased: it lands on the tip or not at all", async () => {
+  const base = await nvPush("own-line", "main", [[["a.txt", "a\n"]]]);
+  const y = commit(base.at.id, [["a.txt", "a, on the line\n"]], "on the line");
+  const x = commit(idOf(y), [["side.txt", "x\n"]], "side, on the line's commit");
+  const m = merge([idOf(y), idOf(x)], [["side.txt", "x\n"]]);
+  await nvPush("own-line", "main", [[["c.txt", "c\n"]]], base.at);
+  const before = await tipOf("own-line");
+  const r = await push("own-line", base.at.seq, [y, x, m], ["a, on the line\n", "x\n"]);
+  assert.equal(r.status, 409, await r.clone().text());
+  assert.equal(((await r.json()) as { status: string }).status, "moved");
+  assert.deepEqual(await tipOf("own-line"), before);
+});
+
+test("comm takes no merge, not even one that brings nothing", async () => {
+  await nvPush("talk", "main", [[["a.txt", "a\n"]]]);
+  const ruled = await ask(`/o/talk/rule/comm?rule=comm`, { method: "POST" });
+  assert.equal(ruled.status, 200, await ruled.clone().text());
+  const issue = "issues/01ARZ3NDEKTSV4RRFFQ69G5FAV";
+  const base = await nvPush("talk", "comm", [[[`${issue}/open.md`, "kind: open\ntitle: t\n\nit breaks\n"]]]);
+  const second = await nvPush("talk", "comm", [[[`${issue}/01ARZ3NDEKTSV4RRFFQ69G5FAW.md`, "kind: comment\n\nme too\n"]]], base.at);
+  const m = merge([second.at.id, base.at.id], []);
+  const r = await ask(`/o/talk/push/comm?after=${second.at.seq}&commits=1`, { method: "POST", body: frame(m) });
+  assert.ok(r.status === 400 || r.status === 403, `${r.status} ${await r.clone().text()}`);
+  assert.match(((await r.json()) as { error: string }).error, /merge/);
+  assert.equal(((await (await ask(`/o/talk/refs/comm`)).json()) as { tip: string }).tip, hexOf(second.at.id));
+});
+
+test("a merge promoted to another ref takes its side commits with it, and Git's ids are worked out there", async () => {
+  const base = await nvPush("prom", "main", [[["a.txt", "a\n"]]]);
+  assert.equal((await ask(`/o/prom/rule/main?rule=promoted`, { method: "POST" })).status, 200);
+  const policy = hexOf(blobIdOf(text("[checks.unit]\nrun = \"true\"\n")));
+  assert.equal((await ask(`/o/prom/policy/${policy}`, { method: "POST" })).status, 200);
+  // `dev` starts on `main`'s commit, and a merge lands on it.
+  const x = commit(base.at.id, [["side.txt", "x\n"]], "side");
+  const y = commit(base.at.id, [["b.txt", "b\n"]], "on the line");
+  const m = merge([idOf(y), idOf(x)], [["side.txt", "x\n"]]);
+  const r = await ask(`/o/prom/push/dev?after=0&commits=3`, { method: "POST", body: frame(x, y, m, text("x\n"), text("b\n")) });
+  assert.equal(r.status, 200, await r.clone().text());
+  const pinned = await ask(`/o/prom/pin/main?from=dev&commit=${hexOf(idOf(m))}&expect=${hexOf(base.at.id)}&policy=${policy}`, { method: "POST" });
+  assert.equal(pinned.status, 200, await pinned.clone().text());
+  const candidate = ((await pinned.json()) as { candidate: unknown }).candidate;
+  assert.equal((await ask(`/o/prom/check/${candidate}?attempt=a1&policy=${policy}&outcome=pass`, { method: "POST" })).status, 200);
+  const promoted = await ask(`/o/prom/promote/${candidate}`, { method: "POST" });
+  assert.equal(promoted.status, 200, await promoted.clone().text());
+  // Worked out from `main` alone, before `dev` ever was.
+  const tip = ((await (await ask(`/o/prom/refs/main`)).json()) as { tip: string }).tip;
+  assert.equal(tip, hexOf(idOf(m)));
+  const shas = await commitShas(reading("prom"), idOf(m), [idOf(m), idOf(x)]);
+  assert.equal(shas.size, 2);
 });

@@ -682,8 +682,10 @@ and decide the questions above before the mirror is turned on.
      ref has, are its side commits: kept beside the line (`sides`, which
      merge brought each), in no `since`, `log` or pull request of the
      line, and handed over by `GET /<owner>/<repo>/sides/<merge>`, oldest
-     first, 4 MiB of commits a page. A side commit is kept once for a
-     ref: a later merge of a line on it brings only what is new.
+     first, 4 MiB of commits a page (`docs/server.md`). A side commit is
+     kept once for a ref: a later merge of a line on it brings only what
+     is new. A promotion takes a merge's side commits to the ref it
+     promotes to.
    - **A push of a merge** (`docs/server.md`, "Merges") carries the line
      and the side commits, each after what it stands on, and is taken
      from the server's own key alone: following lands through it. Every
@@ -691,8 +693,10 @@ and decide the questions above before the mirror is turned on.
      commit no merge of the line reaches, a side commit on what neither
      the push nor the ref has, or one that sets a directory whole is
      refused. Behind the tip, a merge is rebased on its first parent and
-     keeps the others, as a rebase always did. A conflict keeps the side
-     commits aside with the rest.
+     keeps the others, as a rebase always did, unless a side commit stands
+     on a commit of the push's own line (409, "moved": the rebase would
+     give that commit another id). A conflict keeps the side commits aside
+     with the rest.
    - **Following a merge:** the line is the advertised tip's first
      parents back to `sent`. Each merge's other parents bring the
      commits of the pack they reach that no merge before it brought,
