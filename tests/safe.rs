@@ -102,6 +102,15 @@ fn a_fork_of_commits_not_pushed_is_outside_the_safe_range() {
   ok(&dir, "$NV fork work forked >/dev/null");
 }
 
+/// Another workspace's checkpoint taken in is new, and no review has been over it.
+#[test]
+fn taking_a_checkpoint_in_is_outside_the_safe_range() {
+  let dir = store("take");
+  ok(&dir, "$NV checkout store $(git -C app rev-parse HEAD) other >/dev/null");
+  refused(&dir, "NV_SAFE=1 $NV take work other");
+  refused(&dir, "NV_SAFE=1 $NV take work other --try");
+}
+
 #[test]
 fn the_safe_range_is_set_once_for_the_user() {
   let dir = store("setting");

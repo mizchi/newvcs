@@ -2054,7 +2054,7 @@ fn rescue_aside(dir: &Path) -> bool {
 
 /// Whether the process of that number is another than this one and is not there any more: what
 /// it left under its number is nobody's.
-fn process_gone(pid: u32) -> bool {
+pub(crate) fn process_gone(pid: u32) -> bool {
   // SAFETY: signal 0 sends nothing; it asks whether the process is there.
   pid != std::process::id()
     && i32::try_from(pid).is_ok_and(|pid| {
@@ -11958,6 +11958,16 @@ pub fn fork(from: &Path, to: &Path) -> Result<()> {
 /// `fork`, refused where `check` refuses the workspace as it is once it is held: what was made
 /// there while the fork started is counted (sixty-second round: a commit made then was not).
 pub fn fork_checked(from: &Path, to: &Path, check: &dyn Fn(&Workspace) -> Result<()>) -> Result<()> {
+  fork_as(from, to, check, true)
+}
+
+/// A fork that something is tried in and that is removed after: it is not put on the store's list
+/// of the workspaces that stand on it, which is only ever added to.
+pub(crate) fn fork_to_try(from: &Path, to: &Path) -> Result<()> {
+  fork_as(from, to, &|_| Ok(()), false)
+}
+
+fn fork_as(from: &Path, to: &Path, check: &dyn Fn(&Workspace) -> Result<()>, stays: bool) -> Result<()> {
   let opened = Workspace::open(from)?;
   if to.exists() {
     // A fork cut short leaves nothing under the name (it copies beside it), so what is there is
@@ -12029,7 +12039,8 @@ pub fn fork_checked(from: &Path, to: &Path, check: &dyn Fn(&Workspace) -> Result
     // A fork of a workspace that stands on another's store stands on it too (eighty-sixth round:
     // not on the store's list, it was not found when nv was taken out of the directory it is in).
     .and_then(|()| match Workspace::open(to).ok().and_then(|ws| std::fs::canonicalize(ws.store).ok()) {
-      Some(store) => note_standing(&store, to),
+      Some(store) if stays => note_standing(&store, to),
+      Some(_) => Ok(()),
       None => Ok(()),
     });
   clear(&beside);
@@ -12053,7 +12064,7 @@ fn log_at(root: &Path, what: &str, ids: &[Id]) -> Result<()> {
 }
 
 /// Where a fork is being made: a note of it in the directory beside the target the copy is made in.
-const FORKING: &str = "forking";
+pub(crate) const FORKING: &str = "forking";
 
 /// `fork`'s copy of `from`, made at `to`, which is not there yet, and made a workspace.
 fn fork_into(from: &Path, opened: &Workspace, to: &Path, check: &dyn Fn(&Workspace) -> Result<()>) -> Result<()> {

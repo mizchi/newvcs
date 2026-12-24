@@ -81,6 +81,7 @@ nv commit <dir> <message>                  publish the snapshots since the last 
 nv log <dir>                               the workspace's operations
 
 nv checkpoint <dir>                        record, and run the conditions nv.toml declares on that state
+nv take <dir> <other-dir> [--try]          take in what passed in another workspace, where it passes with what is here
 nv pending <dir> [--wait]                  the commits made here and not pushed; wait until nothing more is coming
 nv note <dir> <line>                       say what was just done: the next passing commit is made under it
 nv rebuild <dir> <commit> <message>…       make the commits not pushed again, as fewer

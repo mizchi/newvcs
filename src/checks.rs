@@ -187,6 +187,11 @@ pub fn hold_arriving(root: &Path, url: &str) -> Result<()> {
   crate::write_whole(&arrived_note(root), format!("{url}\n"))
 }
 
+/// What was to arrive did not, and nothing of it was written.
+pub(crate) fn let_go_of_arriving(root: &Path) {
+  let _ = std::fs::remove_file(arrived_note(root));
+}
+
 /// After an arrival wrote `nv.toml`: held only if it runs something. What it says to the writer,
 /// if anything.
 pub fn arrived(root: &Path) -> Option<String> {
@@ -497,6 +502,20 @@ fn given_to(dir: &Path, id: u32) -> Result<()> {
 /// The workspace is held only to record and to name: never while a condition runs, which can
 /// take minutes while the writer goes on writing.
 pub fn run(root: &Path, config: &Config, author: &str) -> Result<Run> {
+  // The conditions are the state's own, as it was recorded: the writer may have changed them
+  // since the caller read them. Changed again while they run, the files are no longer the
+  // state, and what is found is kept for none.
+  let _ = config;
+  run_as(root, None, author)
+}
+
+/// `run` of conditions that are not the ones the files at `root` declare, saying in `logs` what
+/// they said: a workspace's own, on a copy of it with somebody else's work in it.
+pub(crate) fn run_given(root: &Path, config: &Config, logs: &Path, author: &str) -> Result<Run> {
+  run_as(root, Some((config, logs)), author)
+}
+
+fn run_as(root: &Path, given: Option<(&Config, &Path)>, author: &str) -> Result<Run> {
   let recorded = |look: Look| -> Result<(Workspace, Store)> {
     let mut ws = Workspace::open(root)?;
     let mut store = Store::open(&ws.store)?;
@@ -508,14 +527,14 @@ pub fn run(root: &Path, config: &Config, author: &str) -> Result<Run> {
     let _held = workspace::lock(root)?;
     let (ws, mut store) = recorded(Look::Everywhere)?;
     let state = ws.head.ok_or("there is nothing recorded to run the conditions on")?;
-    // The conditions are the state's own, as it was recorded: the writer may have changed them
-    // since the caller read them. Changed again while they run, the files are no longer the
-    // state, and what is found is kept for none.
-    let _ = config;
-    let config = declared_by(root, &mut store, &state)?;
+    let config = match given {
+      Some((config, _)) => config.clone(),
+      None => declared_by(root, &mut store, &state)?,
+    };
     // A state they passed on before passes still: they are about the files, and the files are
     // the same.
-    if passed_on(root, &config, &state) {
+    if given.is_none() && passed_on(root, &config, &state) {
+      note_passed(root, &config, &state)?;
       let results = config.checks.iter().map(|c| (c.name.clone(), Outcome::Passed, Duration::ZERO)).collect();
       return Ok(Run { state, config, results, moved: false });
     }
@@ -526,7 +545,10 @@ pub fn run(root: &Path, config: &Config, author: &str) -> Result<Run> {
   };
   let config = &config;
   let dir = runs_dir(root);
-  std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+  let logs = given.map_or(dir.as_path(), |(_, logs)| logs);
+  for dir in [&dir, logs] {
+    std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+  }
   let mut results: Vec<(String, Outcome, Duration)> = Vec::new();
   for check in &config.checks {
     let waited_on = check.after.iter().all(|name| results.iter().any(|(n, o, _)| n == name && *o == Outcome::Passed));
@@ -534,7 +556,7 @@ pub fn run(root: &Path, config: &Config, author: &str) -> Result<Run> {
       results.push((check.name.clone(), Outcome::NotRun, Duration::ZERO));
       continue;
     }
-    let log = std::fs::File::create(dir.join(format!("{}.log", check.name))).map_err(|e| e.to_string())?;
+    let log = std::fs::File::create(logs.join(format!("{}.log", check.name))).map_err(|e| e.to_string())?;
     // Through a guard of its own, in the condition's process group: a runner killed outright
     // (SIGKILL, which it cannot act on) leaves nothing of the condition running behind it.
     let mut command = std::process::Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
@@ -590,8 +612,30 @@ pub fn run(root: &Path, config: &Config, author: &str) -> Result<Run> {
     }
     crate::limits::die_at("run-said");
     crate::write_whole(&dir.join(hex(&state)), said)?;
+    if run.passed() {
+      note_passed(root, config, &state)?;
+    }
   }
   Ok(run)
+}
+
+/// The last state every condition passed on: what another workspace takes in (`nv take`).
+pub fn last_passed(root: &Path) -> Option<Id> {
+  let text = std::fs::read_to_string(runs_dir(root).join("passed")).ok()?;
+  crate::unhex(text.trim()).and_then(|bytes| Id::try_from(bytes).ok())
+}
+
+/// Where conditions are none, they passed on nothing.
+fn note_passed(root: &Path, config: &Config, state: &Id) -> Result<()> {
+  if config.checks.is_empty() || last_passed(root) == Some(*state) {
+    return Ok(());
+  }
+  crate::write_whole(&runs_dir(root).join("passed"), hex(state))
+}
+
+/// Where what the conditions said of a state taken in from another workspace is kept.
+pub(crate) fn logs_of_a_take(root: &Path) -> PathBuf {
+  runs_dir(root).join("take")
 }
 
 /// What the file system says of a tracked file: its size, its inode, when it was written and when

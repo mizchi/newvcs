@@ -934,5 +934,9 @@ Nothing known: case 33 covers what was found, and everything listed before is fi
   what it left unclear is said in `docs/agents.md`). Ask again with a random tester of their own.
 - [ ] Conditions run in the workspace, not a copy: a write made while they run makes the run
   about no state, and it is run again.
-- [ ] Share checkpoints with other workspaces, and run one's own conditions on another writer's
-  checkpoint merged in, to take it in early.
+- [x] Share checkpoints with other workspaces, and run one's own conditions on another writer's
+  checkpoint merged in, to take it in early: `nv take` (`docs/agents.md`), held to a model by
+  `tools/take-random.py`.
+- [ ] `nv take` has not been before a reviewer, and is outside the safe range until it has.
+- [ ] A checkpoint of a workspace on another machine: through the server, without making it a
+  commit of a ref.

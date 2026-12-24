@@ -1739,6 +1739,26 @@
   both, the other's change with it. Two writers that share an identity and a clock are one writer
   to Git, and to nv.
 
+## Taking in another workspace's checkpoint (`nv take`)
+
+- The other workspace has to be on this machine: it is read where it is.
+  A checkpoint does not go through a server. A writer elsewhere pushes to a
+  ref of its own, and that is what is synced or checked there.
+- What is taken in is committed under the name of whoever commits it here.
+  Nothing says in the commit whose work it was.
+- What each took in is kept in `.nv/taken`, the last 32 of each workspace,
+  by the directory it was in: one that moved is met again by the commit both
+  have, and what it changed twice then meets itself and is refused.
+- Two that each took in a third's work at different times, and never each
+  other's, have only the commit in common for it: where the third changed a
+  line twice, the two meet there and the taking is refused, with nothing
+  touched. Taking from the third first settles it. `tools/take-random.py`
+  counts these.
+- Conditions that name the workspace by its absolute path run on the
+  workspace and not on the copy the two are tried in.
+- Where the file system has no clones, the copy is one of every byte of the
+  build output, as `nv fork` is.
+
 ## Teams (mizchi/newvcs#98)
 
 - A checker clones the whole source ref for each check: the cost is a
