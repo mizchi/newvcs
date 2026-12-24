@@ -197,6 +197,7 @@ const PARAMETERS: Record<string, readonly string[]> = {
   "GET storage": [],
   "GET divergent": [],
   "GET commits": [],
+  "GET sides": ["after"],
   "POST rule": ["rule"],
   "DELETE rule": [],
   "POST policy": [],
@@ -1820,6 +1821,12 @@ const worker = {
             } catch (error) {
               return json({ error: `commit ${hex(idOf(bytes))}, the ${ordinal(at + 1)} of ${count}: ${error instanceof Error ? error.message : String(error)}` }, 400);
             }
+            // A merge comes from following a Git writer, for now, which the server's own key asks
+            // for: a client sends its merges as one commit on the first parent (`--flatten`), and
+            // what the trees of a side line hold is checked where a follow reads them.
+            if (commit.parents.length > 1 && bearer !== null) {
+              return json({ error: `commit ${hex(idOf(bytes))}, the ${ordinal(at + 1)} of ${count}, is a merge: a merge is taken from the server's own key alone, as following a Git writer lands it` }, 403);
+            }
             for (const c of commit.changes) {
               if (rule === COMM) {
                 const path = nameText.decode(c.path);
@@ -2465,6 +2472,17 @@ const worker = {
       if (what === "commits") {
         const bytes = await repo.commit(unhex(arg));
         return bytes ? new Response(bytes) : json({ error: "no such commit" }, 404);
+      }
+      // The side commits a merge of a ref brought (`docs/artifacts.md`, "What a merge needs of the
+      // nv server"), oldest first, as a sync asks for them before it keeps the merge: a page of
+      // `RPC_MAX` bytes at most, and `more` where there are more after it.
+      if (what === "sides") {
+        if (!/^[0-9a-f]{64}$/.test(arg)) return json({ error: "a merge is named by its id: 64 lowercase hex digits" }, 400);
+        const afterSaid = url.searchParams.get("after") ?? "0";
+        if (!/^(0|[1-9][0-9]{0,8})$/.test(afterSaid)) return json({ error: "`after` is how many side commits were had: a whole number, 0 or more" }, 400);
+        const page = await repo.sidesOf(unhex(arg), Number(afterSaid));
+        if (!page) return json({ error: "no such commit" }, 404);
+        return json({ sides: page.sides.map((c) => ({ id: c.id, bytes: hex(c.bytes) })), more: page.more });
       }
       return json({ error: `unknown operation ${what}` }, 404);
     } catch (error) {

@@ -337,14 +337,17 @@
   times as long as Git, and now takes 790 to 900 ms where Git takes 430 to
   1,000 (mizchi/newvcs#34); the first switch to a commit never checked out
   takes 1.8 to 2.3 s, since each file's ready copy is made first.
-- A ref is one line of commits, and a merge commit is not pushed as one:
-  `nv push <dir> --flatten` sends it as one commit on its first parent,
-  with its message and its changes, and the commits of the line it
-  merged are not in the ref's history (mizchi/newvcs#31). Merging that
-  line again later starts from where the two parted, as after any squash.
-  A ref whose commits have two parents would need the server to hold
-  lines beside the ref's own. It does not, and it is decided that it will
-  not: one line is what lets the server put a push on a newer tip.
+- A client's merge commit is not pushed as one: `nv push <dir> --flatten`
+  sends it as one commit on its first parent, with its message and its
+  changes, and the commits of the line it merged are not in the ref's
+  history (mizchi/newvcs#31). Merging that line again later starts from
+  where the two parted, as after any squash. A ref's history stays one
+  line of first parents, which is what lets the server put a push on a
+  newer tip; the merges on it are a Git writer's, followed from Artifacts
+  with the lines they merged kept beside it as side commits, and only the
+  server's own key pushes them (`docs/artifacts.md`, step 5). Taking a
+  client's merge the same way is not done: it would need its side
+  commits' trees checked as the follower checks a Git writer's.
 - A workspace follows one ref at a time, and takes nothing of another ref's
   with it when it is pointed at a second (`nv remote <dir> <url> <ref>`).
   Where its commits stand on commits it fetched from the ref it left that

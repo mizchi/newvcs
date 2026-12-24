@@ -1,8 +1,9 @@
 // Following Git's writes (`docs/artifacts.md`, "Following Git's writes"): a ref of the Artifacts
 // repository a ref is mirrored to, moved there by a Git writer, taken in by the nv server. This is
-// the second part of the order of work: a fast-forward of one line of commits of one parent each,
-// standing on the commit Artifacts was known to have (`sent`), taken in where nv's ref is still
-// there. Anything else leaves the ref as it is; merges are the next part.
+// the second and third parts of the order of work: a fast-forward of what Artifacts was known to
+// have (`sent`) along first parents, with the commits its merges brought, taken in where nv's ref
+// is still there. Anything else leaves the ref as it is; a merge of nv's ref and Git's is the next
+// part.
 //
 // What is read from Artifacts is read as a push to the nv server is: the pack in WebAssembly
 // (`packread.ts`), each object named by what it holds; the changes of each commit from its tree and
@@ -120,9 +121,10 @@ export async function fetchPack(to: Target, want: string, have: string | null, c
   return bytes.subarray(length);
 }
 
-/// What is to land: nv's commits made of Git's, oldest first, and the contents they name that the
-/// repository does not have.
-export type TakenIn = { commits: Uint8Array[]; contents: Uint8Array[]; shas: string[] };
+/// What is to land: nv's commits made of Git's, each after what it stands on (a merge's side
+/// commits before it), the contents they name that the repository does not have, and how many of
+/// the commits are the ref's line.
+export type TakenIn = { commits: Uint8Array[]; contents: Uint8Array[]; line: number };
 
 type GitCommit = { tree: string; parents: string[]; rest: Uint8Array };
 
@@ -150,26 +152,76 @@ function gitCommit(bytes: Uint8Array): GitCommit {
   return { tree, parents, rest: bytes.subarray(at) };
 }
 
-/// Git's commits from `sent` to `found` made nv's, on `on` (nv's commit Git names `sent`): each
-/// one held to being on the one before, of one parent, and to giving back Git's tree and id.
+/// Git's commits from `sent` to `found` made nv's, on `on` (nv's commit Git names `sent`). The
+/// ref's line is `found`'s first parents back to `sent`; the other parents of a merge on it bring
+/// the commits of the pack they reach, down to commits nv has, as the merge's side commits. Each
+/// is held to giving back Git's tree and id, every parent named.
 export async function takeIn(r: Reading, objects: Map<string, GitObject>, sent: string, found: string, on: Uint8Array): Promise<TakenIn> {
+  const commitAt = (sha: string) => {
+    const o = objects.get(sha);
+    if (!o) return null;
+    if (o.kind !== "commit") throw new NotFollowed(409, `${sha} is a ${o.kind}, where a commit was named`);
+    return gitCommit(o.bytes);
+  };
   // The line, newest first, back to `sent`.
   const line: { sha: string; commit: GitCommit }[] = [];
   for (let at = found; at !== sent; ) {
-    const o = objects.get(at);
-    if (!o) throw new NotFollowed(409, `${found} is not on what Artifacts had of the ref (${sent}): only a fast-forward of it is followed`);
-    if (o.kind !== "commit") throw new NotFollowed(409, `${at} is a ${o.kind}, where a commit was named`);
-    const commit = gitCommit(o.bytes);
-    if (commit.parents.length !== 1) {
-      throw new NotFollowed(409, commit.parents.length === 0 ? `${at} is not on what Artifacts had of the ref (${sent}): only a fast-forward of it is followed` : `${at} has more than one parent: a merge is not followed yet`);
+    const commit = commitAt(at);
+    if (!commit || commit.parents.length === 0) {
+      throw new NotFollowed(409, `${found} is not on what Artifacts had of the ref (${sent}) by its first parents: only a fast-forward along them is followed`);
     }
     line.push({ sha: at, commit });
     at = commit.parents[0]!;
   }
   line.reverse();
+  const onLine = new Set(line.map((c) => c.sha));
 
-  const [base] = await r.repo.gitKnown([on]);
-  if (!base?.tree) throw new NotFollowed(409, `nv's commit for ${sent} has no Git tree worked out`);
+  // Each merge's side commits, parents first: those of the pack its other parents reach that no
+  // merge before it brought. What they stand on outside the pack is nv's.
+  const order: { sha: string; commit: GitCommit; side: boolean }[] = [];
+  const brought = new Set<string>();
+  const outside = new Set<string>([sent]);
+  for (const c of line) {
+    for (const p of c.commit.parents.slice(1)) {
+      const stack: { sha: string; open: boolean }[] = [{ sha: p, open: false }];
+      while (stack.length > 0) {
+        const top = stack.pop()!;
+        if (top.open) {
+          order.push({ sha: top.sha, commit: commitAt(top.sha)!, side: true });
+          continue;
+        }
+        if (top.sha === sent || onLine.has(top.sha) || brought.has(top.sha)) continue;
+        const commit = commitAt(top.sha);
+        if (!commit) {
+          outside.add(top.sha);
+          continue;
+        }
+        if (commit.parents.length === 0) throw new NotFollowed(409, `${c.sha} merges a history that has no commit in common with the ref's (${top.sha} stands on nothing): it is not followed`);
+        brought.add(top.sha);
+        stack.push({ sha: top.sha, open: true }, ...[...commit.parents].reverse().map((sha) => ({ sha, open: false })));
+      }
+    }
+    order.push({ ...c, side: false });
+  }
+
+  // nv's commits for what they stand on outside the pack, and Git's trees of them.
+  const of = new Map<string, { id: Uint8Array; tree: string }>();
+  {
+    const [base] = await r.repo.gitKnown([on]);
+    if (!base?.tree) throw new NotFollowed(409, `nv's commit for ${sent} has no Git tree worked out`);
+    of.set(sent, { id: on, tree: hex(base.tree) });
+    const others = [...outside].filter((sha) => sha !== sent);
+    const named = others.length > 0 ? (await r.repo.gitNamed(others.map(unhex))).filter((n) => n.kind === 3) : [];
+    const trees = new Map((named.length > 0 ? await r.repo.gitKnown(named.map((n) => n.id)) : []).map((k) => [k.id, k.tree]));
+    for (const n of named) {
+      const tree = trees.get(hex(n.id));
+      if (tree) of.set(n.sha, { id: n.id, tree: hex(tree) });
+    }
+    for (const sha of others) {
+      if (!of.has(sha)) throw new NotFollowed(409, `a merge of Artifacts' \`${found}\` stands on ${sha}, which is neither in the pack nor a commit of this repository`);
+    }
+  }
+
   const d = new Deriving(r);
   const treeOf = async (sha: string) => {
     const o = objects.get(sha);
@@ -192,11 +244,12 @@ export async function takeIn(r: Reading, objects: Map<string, GitObject>, sent: 
   const commits: Uint8Array[] = [];
   const contents = new Map<string, Uint8Array>();
   const budget = { paths: FOLLOW_LIMITS.paths, parts: FOLLOW_LIMITS.parts, entries: FOLLOW_LIMITS.entries };
-  let parentTree = hex(base.tree);
-  let parent = on;
-  let parentSha = sent;
-  for (const { sha, commit } of line) {
-    const raw = await treeChanges(treeOf, parentTree, commit.tree, budget).catch((error: unknown) => {
+  for (const { sha, commit, side } of order) {
+    const parents = commit.parents.map((p) => of.get(p)!);
+    const parentTree = parents[0]!.tree;
+    // A side commit's tree is held to having one name for each file a case-folding file system
+    // can tell apart, in each directory it changes: the push holds the ref's line to that.
+    const raw = await treeChanges(treeOf, parentTree, commit.tree, budget, { folds: side }).catch((error: unknown) => {
       if (error instanceof TooManyChanges) {
         throw new NotFollowed(409, `the commits from ${sent} to ${found} change more than ${FOLLOW_LIMITS.paths.toLocaleString("en-US")} paths, of more than ${FOLLOW_LIMITS.parts.toLocaleString("en-US")} parts (each directory on the way and the file's name), or read more than ${FOLLOW_LIMITS.entries.toLocaleString("en-US")} entries of trees on the way to them: a history this large is not taken in at once`);
       }
@@ -238,15 +291,13 @@ export async function takeIn(r: Reading, objects: Map<string, GitObject>, sent: 
     if (hex(tree) !== commit.tree) {
       throw new NotFollowed(409, `${sha}: its tree ${commit.tree} is not one nv gives back (a mode or an order Git does not write today), and nv's would be ${hex(tree)}`);
     }
-    const gitBytes = cat(new TextEncoder().encode(`tree ${commit.tree}\nparent ${parentSha}\n`), commit.rest);
+    const gitBytes = cat(new TextEncoder().encode(`tree ${commit.tree}\n${commit.parents.map((p) => `parent ${p}\n`).join("")}`), commit.rest);
     if (hex(gitHash("commit", gitBytes)) !== sha) throw new NotFollowed(409, `${sha}: its commit object is not one nv gives back`);
-    const encoded = encode({ parents: [parent], rest: commit.rest.slice(), changes });
+    const encoded = encode({ parents: parents.map((p) => p.id), rest: commit.rest.slice(), changes });
     commits.push(encoded);
-    parent = idOf(encoded);
-    parentTree = commit.tree;
-    parentSha = sha;
+    of.set(sha, { id: idOf(encoded), tree: commit.tree });
   }
-  return { commits, contents: [...contents.values()], shas: line.map((c) => c.sha) };
+  return { commits, contents: [...contents.values()], line: line.length };
 }
 
 const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
@@ -316,7 +367,7 @@ export async function follow(f: Following): Promise<{ followed: number; tip: str
   if (landed.status === 409 && answer.status === "moved") throw new NotFollowed(409, `nv's \`${f.ref}\` moved while ${found} was taken in: nothing of it landed`);
   if (!landed.ok) throw new NotFollowed(landed.status >= 500 ? 503 : 409, `what Artifacts has of \`${f.ref}\` is not taken: ${answer.error ?? answer.status ?? landed.status}`);
   await f.repo.mirrorFollowed(f.ref, to, sent, found);
-  return { followed: taken.commits.length, tip: found, commit: answer.commit!, seq: answer.seq! };
+  return { followed: taken.line, tip: found, commit: answer.commit!, seq: answer.seq! };
 }
 
 /// Frames end to end: a little-endian u32 of each one's length, and its bytes.

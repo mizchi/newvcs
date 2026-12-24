@@ -116,30 +116,103 @@ test("a ref nv's writers moved past what Artifacts has is not followed: merging 
   assert.deepEqual(await tipOf("moved"), before);
 });
 
-test("a merge, a history rewritten, and a ref taken away are not followed, and nothing lands", async () => {
-  const { path, at } = await mirrored("lines");
-  const before = await tipOf("lines");
-  // A merge of two lines.
-  let work = writer(path);
+test("a Git writer's merges are taken in whole: the line of first parents is the ref's, each merge's side commits are its own, and Git's ids are kept", async () => {
+  const { path, at } = await mirrored("merges");
+  const work = writer(path);
   git(["checkout", "-q", "-b", "side"], work);
   put(work, "s.txt", "s\n");
-  commitAll(work, "side");
+  commitAll(work, "side one");
+  put(work, "s.txt", "s, again\n");
+  put(work, "keep/s.txt", "s below\n");
+  commitAll(work, "side two");
   git(["checkout", "-q", "main"], work);
   put(work, "m.txt", "m\n");
   commitAll(work, "main");
-  git(["merge", "-q", "--no-edit", "side"], work);
+  git(["merge", "-q", "--no-ff", "-m", "merged", "side"], work);
+  put(work, "after.txt", "after\n");
+  commitAll(work, "after the merge");
   git(["push", "-q", "origin", "main"], work);
-  let r = await follow("lines");
+  const gitTip = git(["rev-parse", "main"], path);
+
+  let r = await follow("merges");
+  assert.equal(r.status, 200, await r.clone().text());
+  assert.equal(((await r.json()) as { followed: number }).followed, 3);
+  let now = await tipOf("merges");
+  assert.equal(now.seq, at.seq + 3);
+  // Git's id of the tip names every commit below it, every parent of each.
+  assert.equal(await shaOf("merges", Buffer.from(now.tip, "hex")), gitTip);
+  const line = ((await (await ask(`/o/merges/log/main?after=${at.seq}`)).json()) as { id: string }[]).map((c) => c.id);
+  const sides = (await (await ask(`/o/merges/sides/${line[1]}`)).json()) as { sides: { id: string }[] };
+  assert.equal(sides.sides.length, 2);
+  assert.equal(await shaOf("merges", Buffer.from(sides.sides[1]!.id, "hex")), git(["rev-parse", "main~1^2"], path));
+  assert.deepEqual((await state("merges")).refs.main, { sent: gitTip, due: true, stopped: null });
+
+  // A second merge, of a line on a side commit the ref has: only what is new comes.
+  git(["checkout", "-q", "-b", "again", "side"], work);
+  put(work, "t.txt", "t\n");
+  commitAll(work, "on the side");
+  git(["checkout", "-q", "main"], work);
+  git(["merge", "-q", "--no-ff", "-m", "merged again", "again"], work);
+  git(["push", "-q", "origin", "main"], work);
+  r = await follow("merges");
+  assert.equal(r.status, 200, await r.clone().text());
+  now = await tipOf("merges");
+  assert.equal(await shaOf("merges", Buffer.from(now.tip, "hex")), git(["rev-parse", "main"], path));
+  assert.equal(((await (await ask(`/o/merges/sides/${now.tip}`)).json()) as { sides: unknown[] }).sides.length, 1);
+
+  // The mirror goes on from there, as a fast-forward.
+  const next = await nvPush("merges", "main", [[["e.txt", "e\n"]]], { id: Buffer.from(now.tip, "hex"), seq: now.seq });
+  await run("merges");
+  assert.equal(git(["rev-parse", "main"], path), await shaOf("merges", next.at.id));
+  assert.equal(git(["fsck", "--strict", "--no-dangling"], path), "");
+});
+
+test("a merge whose first parents do not go back to what Artifacts had is not followed, and nothing lands", async () => {
+  const { path, at } = await mirrored("first");
+  const before = await tipOf("first");
+  // A line of the writer's own, on the commit before, that merged the ref in: the ref's commit is
+  // its second parent.
+  const work = writer(path);
+  git(["checkout", "-q", "-b", "topic", (await shaOf("first", at.id)) + "~1"], work);
+  put(work, "t.txt", "t\n");
+  commitAll(work, "topic");
+  git(["merge", "-q", "--no-ff", "-m", "main merged into topic", "main"], work);
+  git(["push", "-q", "origin", "topic:main"], work);
+  const r = await follow("first");
   assert.equal(r.status, 409, await r.clone().text());
-  assert.match(((await r.json()) as { error: string }).error, /more than one parent/);
-  assert.deepEqual(await tipOf("lines"), before);
+  assert.match(((await r.json()) as { error: string }).error, /first parent/);
+  assert.deepEqual(await tipOf("first"), before);
+});
+
+test("a side commit whose tree holds two names a case-folding file system takes for one is not followed, and nothing lands", async () => {
+  const { path } = await mirrored("folds");
+  const before = await tipOf("folds");
+  const work = writer(path);
+  git(["checkout", "-q", "-b", "side"], work);
+  put(work, "Fold.txt", "upper\n");
+  put(work, "fold.txt", "lower\n");
+  commitAll(work, "two spellings");
+  rmSync(join(work, "fold.txt"));
+  commitAll(work, "one again");
+  git(["checkout", "-q", "main"], work);
+  git(["merge", "-q", "--no-ff", "-m", "merged", "side"], work);
+  git(["push", "-q", "origin", "main"], work);
+  const r = await follow("folds");
+  assert.equal(r.status, 409, await r.clone().text());
+  assert.match(((await r.json()) as { error: string }).error, /case|one name|fold/);
+  assert.deepEqual(await tipOf("folds"), before);
+});
+
+test("a history rewritten and a ref taken away are not followed, and nothing lands", async () => {
+  const { path, at } = await mirrored("lines");
+  const before = await tipOf("lines");
   // A history that does not stand on what Artifacts had.
-  work = writer(path);
+  let work = writer(path);
   git(["reset", "-q", "--hard", (await shaOf("lines", at.id)) + "~1"], work);
   put(work, "r.txt", "r\n");
   commitAll(work, "rewritten");
   git(["push", "-q", "--force", "origin", "main"], work);
-  r = await follow("lines");
+  let r = await follow("lines");
   assert.equal(r.status, 409, await r.clone().text());
   assert.match(((await r.json()) as { error: string }).error, /not on what Artifacts had/);
   assert.deepEqual(await tipOf("lines"), before);

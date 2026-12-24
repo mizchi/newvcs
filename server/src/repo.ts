@@ -23,7 +23,7 @@
 // tip, so a writer a million commits behind costs what one at the tip does.
 
 import { DurableObject } from "cloudflare:workers";
-import { changesOf, type Commit, decode, encode, folded, gitCommitBytes, hex, MAX_PATH, MODE_LINK, movedOnto, nameText, parentOf, pathOk, refBeside, restOf, unsigned } from "./commit.ts";
+import { changesOf, type Commit, decode, encode, folded, gitCommitBytes, hex, MAX_PATH, MODE_LINK, movedOnto, nameText, parentOf, parentsOf as everyParent, pathOk, refBeside, restOf, unsigned } from "./commit.ts";
 import { eachEntry, MAX_FILES, MODE_DIR, MODE_GITLINK } from "./tree.ts";
 import { foldChanged, LIVE, refoldLive, spellChange, spellSets, type Sql, unspell } from "./live.ts";
 import { TAKEN_BACK } from "./body.ts";
@@ -91,6 +91,10 @@ export const PUSH_COMMITS_MAX = 4096;
 /// commit that sets more is made as more than one, or sets a directory whole (`nv link`). The
 /// client sends history in pushes within it (`PUSH_PATHS_MAX`, `src/remote.rs`).
 export const PUSH_PATHS_MAX = 100_000;
+
+/// What a page of a merge's side commits holds at most (`sidesOf`): handed over in hex, in JSON,
+/// it is twice that.
+export const SIDES_PAGE = 4 << 20;
 
 /// How many parts the paths of one push have at most, over all its commits: each directory on the
 /// way and the file's own name. Reading a path, and landing it, costs its parts; a push of 100,000
@@ -341,6 +345,10 @@ export class Repo extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS framed (id BLOB PRIMARY KEY, raw INTEGER NOT NULL) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS aside (ref TEXT NOT NULL, sent BLOB NOT NULL, id BLOB NOT NULL, PRIMARY KEY (ref, sent, id)) WITHOUT ROWID;
       CREATE INDEX IF NOT EXISTS aside_by_id ON aside (id);
+      CREATE TABLE IF NOT EXISTS sides (ref TEXT NOT NULL, merge BLOB NOT NULL, n INTEGER NOT NULL, id BLOB NOT NULL, PRIMARY KEY (ref, merge, n)) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS sides_by_id ON sides (ref, id);
+      CREATE INDEX IF NOT EXISTS sides_by_commit ON sides (id);
+      CREATE INDEX IF NOT EXISTS sides_by_merge ON sides (merge, ref, n);
       CREATE TABLE IF NOT EXISTS keys (label TEXT PRIMARY KEY, hash TEXT NOT NULL UNIQUE, may TEXT NOT NULL, made INTEGER NOT NULL) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS ref_rules (ref TEXT PRIMARY KEY, rule TEXT NOT NULL) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS policies (id TEXT PRIMARY KEY, made INTEGER NOT NULL) WITHOUT ROWID;
@@ -832,17 +840,75 @@ export class Repo extends DurableObject<Env> {
     // Each decoded once, here, and only what it changes kept of it, not the commit (round 29: a
     // push of many commits held every one decoded for as long as it took to land; decoded again
     // where it was read, a commit of 1,000 paths took 11% longer to push).
-    let previousId: Uint8Array | null = null;
-    const parents: (Uint8Array | null)[] = [];
-    const changesOf: Commit["changes"][] = [];
-    for (const bytes of chain) {
+    // The ref's line is the last commit's first parents, as far as the push goes; any other
+    // commit of the push is a side commit, of a line one of the line's merges merged.
+    const decodedAll = chain.map((bytes) => {
       const commit = decode(bytes);
-      const parent = commit.parents[0] ?? null;
-      if (previousId && (!parent || hex(parent) !== hex(previousId))) throw new Error("the commits of a push are a chain, each on the one before");
-      previousId = idOf(bytes);
-      parents.push(parent);
-      changesOf.push(commit.changes);
+      return { id: idOf(bytes), parents: commit.parents, changes: commit.changes };
+    });
+    const indexOf = new Map(decodedAll.map((c, i) => [hex(c.id), i]));
+    const onLine = new Set<number>();
+    for (let i: number | undefined = chain.length - 1; i !== undefined; ) {
+      onLine.add(i);
+      const parent: Uint8Array | undefined = decodedAll[i]!.parents[0];
+      const next: number | undefined = parent ? indexOf.get(hex(parent)) : undefined;
+      if (next !== undefined && next >= i) throw new Error("the commits of a push come oldest first: each after the commits it stands on");
+      i = next;
     }
+    const lineAt = [...onLine].sort((a, b) => a - b);
+    // Each side commit after what it stands on in the push, and named by a merge of the line or by
+    // a side commit after it: nothing is in a push that the line does not reach.
+    const sideAt = decodedAll.flatMap((_, i) => (onLine.has(i) ? [] : [i]));
+    const reached = new Set<number>();
+    for (let k = lineAt.length - 1; k >= 0; k--) {
+      const seen = [...decodedAll[lineAt[k]!]!.parents.slice(1)];
+      while (seen.length > 0) {
+        const at = indexOf.get(hex(seen.pop()!));
+        if (at === undefined || onLine.has(at) || reached.has(at)) continue;
+        reached.add(at);
+        seen.push(...decodedAll[at]!.parents);
+      }
+    }
+    for (const i of sideAt) {
+      if (!reached.has(i)) throw new Error("a commit of the push is neither on the line its last commit ends nor on a line one of its merges merged");
+      for (const p of decodedAll[i]!.parents) {
+        const at = indexOf.get(hex(p));
+        if (at !== undefined && at >= i) throw new Error("the commits of a push come oldest first: each after the commits it stands on");
+      }
+    }
+    // Which merge of the line brought each side commit: the first, oldest first, whose other
+    // parents reach it.
+    const sidesOfLine = new Map<number, number[]>();
+    {
+      const taken = new Set<number>();
+      for (const k of lineAt) {
+        const mine: number[] = [];
+        const seen = [...decodedAll[k]!.parents.slice(1)];
+        while (seen.length > 0) {
+          const at = indexOf.get(hex(seen.pop()!));
+          if (at === undefined || onLine.has(at) || taken.has(at)) continue;
+          taken.add(at);
+          mine.push(at);
+          seen.push(...decodedAll[at]!.parents);
+        }
+        if (mine.length > 0) sidesOfLine.set(k, mine.sort((a, b) => a - b));
+      }
+    }
+    // The parents a merge names, and those side commits stand on, that the push does not bring:
+    // the ref's, asked where the ref is read.
+    const outside = new Map<string, Uint8Array>();
+    for (const i of [...sideAt, ...lineAt]) {
+      const named = onLine.has(i) ? decodedAll[i]!.parents.slice(1) : decodedAll[i]!.parents;
+      for (const p of named) if (!indexOf.has(hex(p))) outside.set(hex(p), p);
+    }
+    for (const i of sideAt) if (decodedAll[i]!.parents.length === 0) throw new Error("a side commit of a push stands on nothing: a line a merge merges stands on the ref's history");
+    const sideChanges = sideAt.flatMap((i) => decodedAll[i]!.changes);
+    const sideFrames = (k: number) => (sidesOfLine.get(k) ?? []).map((i) => ({ id: decodedAll[i]!.id, bytes: chain[i]! }));
+    const lineFrames = lineAt.map((i) => chain[i]!);
+    const lineSides = lineAt.map((k) => sideFrames(k));
+    chain = lineFrames;
+    const parents: (Uint8Array | null)[] = lineAt.map((i) => decodedAll[i]!.parents[0] ?? null);
+    const changesOf: Commit["changes"][] = lineAt.map((i) => decodedAll[i]!.changes);
     // The first commits of the chain the ref has already, as they are: a fork pushes the commits
     // the workspace it was made from pushed too. What lands is the rest, on the last of them
     // (twenty-third round: refused, as if those commits' changes were someone else's).
@@ -852,6 +918,7 @@ export class Repo extends DurableObject<Env> {
     const all = chain;
     const from = had > 0 && had < chain.length ? had : 0;
     chain = chain.slice(from);
+    const sidesFrom = lineSides.slice(from);
     const first = { parents: parents[from] ? [parents[from]!] : [] };
     const pathSet = new Set<string>();
     // A change may set a whole directory. Its files are not in the commit, so the
@@ -859,6 +926,11 @@ export class Repo extends DurableObject<Env> {
     const dirs: Uint8Array[] = [];
     const dirPaths: { length: number; id: Uint8Array }[] = [];
     const files: Uint8Array[] = [];
+    // What side commits name is held to what the line's is: sent, or the repository's.
+    for (const c of sideChanges) {
+      if (c.entry?.mode === MODE_DIR) throw new Error("a side commit of a push sets a directory whole: only a commit of the ref's own line may");
+      if (c.entry && c.entry.mode !== MODE_GITLINK) files.push(c.entry.id);
+    }
     for (const changes of changesOf.slice(from)) {
       for (const c of changes) {
         pathSet.add(decoder.decode(c.path));
@@ -887,6 +959,8 @@ export class Repo extends DurableObject<Env> {
       // A ref only promotion moves is moved by nothing else, whoever asks: asked again here, in
       // the step that would write, as the rule may have been set since the Worker asked.
       if (rule === PROMOTED) throw new Error(promotedOnly(ref));
+      // A merge of no new commits is a merge all the same.
+      if (rule === COMM && decodedAll.some((c) => c.parents.length > 1)) throw new Error(`\`${ref}\` is under the rule \`comm\`, which takes no merge${COMM_REFUSED}`);
       // Withdrawn by the workspace that sent it, which never heard back: it does not land, and
       // what it carried is not the repository's (seventy-fifth round: it was, readable by id).
       // The same sending landed before is answered as it was, below; withdrawn, it never landed.
@@ -957,6 +1031,35 @@ export class Repo extends DurableObject<Env> {
         }
         return { status: "unknown-base", tip: null };
       }
+      // What a merge's lines stand on and the push does not bring is the ref's: on its line, or a
+      // side commit of a merge on it, through the refs it was started on (or is being started on)
+      // up to where it was.
+      // Worked out only for a push with a merge: one without asks nothing more (`repo.test.ts`).
+      let line: { ref: string; lo: number; hi: number }[] | undefined;
+      const ofTheRef = (id: Uint8Array) =>
+        (line ??= at ? this.lineOf(ref)! : startedOn ? this.lineFrom(startedOn.ref, startedOn.seq) : []).some(
+          (s) =>
+            sql
+              .exec(
+                "SELECT 1 FROM history WHERE ref = ?1 AND id = ?2 AND seq BETWEEN ?3 AND ?4 UNION ALL SELECT 1 FROM sides x JOIN history h ON h.ref = x.ref AND h.id = x.merge WHERE x.ref = ?1 AND x.id = ?2 AND h.seq BETWEEN ?3 AND ?4 LIMIT 1",
+                s.ref,
+                id,
+                s.lo,
+                s.hi,
+              )
+              .toArray().length > 0,
+        );
+      if (outside.size > 0) {
+        for (const p of outside.values()) {
+          const had = ofTheRef(p);
+          if (!had) throw new Error(`a merge of the push names ${hex(p)} as a parent, or a line it merges stands on it, and it is neither in the push nor of the ref: a merge brings its side commits down to commits the ref has`);
+        }
+      }
+
+      // A side commit the push brings that the ref has already, there too, is the ref's: kept again
+      // as the merge's, a Git walk of the ref took it for a commit seen and left out what it stands
+      // on (a review of mizchi/newvcs#117).
+      const sidesKept = sideAt.length === 0 ? sidesFrom : sidesFrom.map((group) => group.filter((c) => !ofTheRef(c.id)));
 
       // Landed before, as it was or moved: the same answer again, and whether this sending landed it.
       const again = at ? this.landedBefore(ref, sent, first, chain.length, since) : null;
@@ -995,6 +1098,7 @@ export class Repo extends DurableObject<Env> {
           sent,
           since,
           { submitted: (i) => chain[i]!, asker, ...(comm ? { comm } : {}) },
+          (i) => sidesKept[i]!,
         )));
       // A new ref starts wherever its first commit says.
       if (!tip || !at || (parent && hex(parent) === hex(tip))) {
@@ -1022,7 +1126,7 @@ export class Repo extends DurableObject<Env> {
       if (clash.length > 0) {
         // Kept aside once, however often it is sent, and the newest of those kept.
         this.dropAside(ref, sent);
-        for (const bytes of chain) {
+        for (const bytes of [...sidesKept.flat().map((c) => c.bytes), ...chain]) {
           this.putCommit(idOf(bytes), bytes);
           sql.exec("INSERT OR IGNORE INTO aside (ref, sent, id) VALUES (?, ?, ?)", ref, sent, idOf(bytes));
         }
@@ -1033,6 +1137,13 @@ export class Repo extends DurableObject<Env> {
         return { status: "conflict", commit: hex(sent), tip: hex(tip), paths: clash, behind };
       }
       // Nothing in the way: the same changes, on the tip.
+      // A side commit, or a merge's other parent, that is a commit of this push's line would name a
+      // commit the rebase gives another id: such a push lands on the tip, where it was made, or not
+      // at all.
+      const rewritten = new Set(chain.map((c) => hex(idOf(c))));
+      const standsOnLine =
+        sidesKept.flat().some((c) => everyParent(c.bytes).some((p) => rewritten.has(hex(p)))) || chain.some((c) => everyParent(c).slice(1).some((p) => rewritten.has(hex(p))));
+      if (standsOnLine) return { status: "moved", tip: hex(tip) };
       return accept(tip, "rebased", behind);
     });
   }
@@ -1046,7 +1157,7 @@ export class Repo extends DurableObject<Env> {
     sql.exec("DELETE FROM divergent WHERE ref = ? AND id = ?", ref, sent);
     for (const row of held) {
       sql.exec(
-        "DELETE FROM commits WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM aside WHERE id = ?1) AND NOT EXISTS (SELECT 1 FROM refs JOIN history ON history.ref = refs.name AND history.id = ?1)",
+        "DELETE FROM commits WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM aside WHERE id = ?1) AND NOT EXISTS (SELECT 1 FROM refs JOIN history ON history.ref = refs.name AND history.id = ?1) AND NOT EXISTS (SELECT 1 FROM sides WHERE id = ?1)",
         row.id,
       );
       sql.exec("DELETE FROM commit_parts WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM commits WHERE id = ?1)", row.id);
@@ -1068,6 +1179,7 @@ export class Repo extends DurableObject<Env> {
     sent: Uint8Array,
     since: () => Step[],
     from: Sender | null = null,
+    sidesOf: (i: number) => { id: Uint8Array; bytes: Uint8Array }[] = () => [],
   ): PushResult {
     const sql = this.ctx.storage.sql;
     let seq = at?.seq ?? 0;
@@ -1114,6 +1226,13 @@ export class Repo extends DurableObject<Env> {
       const landed = { changes: changesOf(i) };
       const id = idOf(encoded);
       seq += 1;
+      // The side commits a merge brought, before the merge that names them: the merge's, as it lands.
+      for (const [n, side] of sidesOf(i).entries()) {
+        // One the ref has, sent again, is the merge's that brought it, or on the line.
+        if (sql.exec("SELECT 1 FROM sides WHERE ref = ?1 AND id = ?2 UNION ALL SELECT 1 FROM history WHERE ref = ?1 AND id = ?2 LIMIT 1", ref, side.id).toArray().length > 0) continue;
+        this.putCommit(side.id, side.bytes);
+        sql.exec("INSERT OR IGNORE INTO sides (ref, merge, n, id) VALUES (?, ?, ?, ?)", ref, id, n, side.id);
+      }
       this.putCommit(id, encoded);
       sql.exec("INSERT INTO history (ref, seq, id) VALUES (?, ?, ?)", ref, seq, id);
       // Made again on a newer tip, a commit is not the one its writer sent, nor what a signature
@@ -2648,11 +2767,15 @@ export class Repo extends DurableObject<Env> {
   /// Where a ref's line lies, newest first: the ref up to its tip, and each ref it was started on,
   /// up to where it was started.
   private lineOf(ref: string): { ref: string; lo: number; hi: number }[] | null {
+    const [tip] = this.ctx.storage.sql.exec<{ seq: number }>("SELECT seq FROM refs WHERE name = ?", ref).toArray();
+    return tip ? this.lineFrom(ref, tip.seq) : null;
+  }
+
+  /// Where the line lies of a ref up to position `seq`, newest first, as `lineOf`.
+  private lineFrom(ref: string, seq: number): { ref: string; lo: number; hi: number }[] {
     const sql = this.ctx.storage.sql;
-    const [tip] = sql.exec<{ seq: number }>("SELECT seq FROM refs WHERE name = ?", ref).toArray();
-    if (!tip) return null;
     const segments: { ref: string; lo: number; hi: number }[] = [];
-    let at: { ref: string; seq: number } | undefined = { ref, seq: tip.seq };
+    let at: { ref: string; seq: number } | undefined = { ref, seq };
     for (let n = 0; at && n <= STARTS_MAX + 1; n++) {
       segments.push({ ref: at.ref, lo: 1, hi: at.seq });
       const started: { origin: string; seq: number } | undefined = sql.exec<{ origin: string; seq: number }>("SELECT origin, seq FROM ref_origin WHERE ref = ?", at.ref).toArray()[0];
@@ -3033,7 +3156,14 @@ export class Repo extends DurableObject<Env> {
         changes.push(decoded.changes);
         previous = idOf(bytes);
       }
-      const landed = this.accept(c.ref, at, unhexId(c.expect), null, chain.length, (i) => chain[i]!, (i) => changes[i]!, null, "updated", 0, previous, () => []);
+      // Each merge's side commits go with it, as the source holds them.
+      const sidesAt = ids.map((row) =>
+        sql
+          .exec<{ id: ArrayBuffer }>("SELECT id FROM sides WHERE ref = ? AND merge = ? ORDER BY n", c.source, row.id)
+          .toArray()
+          .map((side) => ({ id: new Uint8Array(side.id), bytes: this.commit(new Uint8Array(side.id))! })),
+      );
+      const landed = this.accept(c.ref, at, unhexId(c.expect), null, chain.length, (i) => chain[i]!, (i) => changes[i]!, null, "updated", 0, previous, () => [], null, (i) => sidesAt[i]!);
       if (landed.status !== "updated" || landed.commit !== c.commit_id) throw new Error("a promotion landed on another commit than the candidate's");
       const merged = c.pr === null ? null : this.landMerge(id, c.pr, c.commit_id, c.ref);
       const receipt = { candidate: id, ref: c.ref, from: c.expect, to: c.commit_id, seq: landed.seq, by: this.labelOf(asker), policy: c.policy, pr: c.pr, merged };
@@ -3319,10 +3449,16 @@ export class Repo extends DurableObject<Env> {
 
   /// The oldest commits of the line `tip` ends that have no Git id yet, `limit` of them at most and
   /// `budget` bytes, in order; and the Git ids of the commit they stand on and of its tree.
-  gitPending(tip: Uint8Array, limit: number, budget = RPC_MAX / 2): { base: { sha: Uint8Array; tree: Uint8Array } | null; commits: { id: Uint8Array; bytes: Uint8Array }[] } {
+  /// Each merge's side commits that have none come before it, and `known` has the Git ids of what
+  /// they all stand on that has them.
+  gitPending(
+    tip: Uint8Array,
+    limit: number,
+    budget = RPC_MAX / 2,
+  ): { base: { sha: Uint8Array; tree: Uint8Array } | null; commits: { id: Uint8Array; bytes: Uint8Array }[]; known: { id: string; sha: Uint8Array; tree: Uint8Array }[] } {
     this.schema();
     const sql = this.ctx.storage.sql;
-    const lacking: Uint8Array[] = [];
+    const lacking: { ref: string; id: Uint8Array }[] = [];
     let base: { sha: Uint8Array; tree: Uint8Array } | null = null;
     for (const { ref, lo, hi } of this.chain(tip)) {
       const [known] = sql
@@ -3335,7 +3471,7 @@ export class Repo extends DurableObject<Env> {
         .toArray();
       const from = known?.seq ?? lo - 1;
       for (const row of sql.exec<{ id: ArrayBuffer }>("SELECT id FROM history WHERE ref = ? AND seq > ? AND seq <= ? ORDER BY seq DESC", ref, from, hi).toArray()) {
-        lacking.push(new Uint8Array(row.id));
+        lacking.push({ ref, id: new Uint8Array(row.id) });
       }
       if (known?.seq != null) {
         const row = sql.exec<{ sha: ArrayBuffer; tree: ArrayBuffer }>("SELECT sha, tree FROM git_of WHERE id = ?", this.at(ref, known.seq)).toArray()[0]!;
@@ -3345,14 +3481,27 @@ export class Repo extends DurableObject<Env> {
     }
     const commits: { id: Uint8Array; bytes: Uint8Array }[] = [];
     let spent = 0;
-    for (let i = lacking.length - 1; i >= 0 && commits.length < limit; i--) {
-      const bytes = this.commit(lacking[i]!);
-      if (!bytes) throw new Error(`commit ${hex(lacking[i]!)} is on a ref and not here`);
-      if (commits.length > 0 && spent + bytes.length > budget) break;
+    const take = (id: Uint8Array) => {
+      const bytes = this.commit(id);
+      if (!bytes) throw new Error(`commit ${hex(id)} is on a ref and not here`);
+      if (commits.length >= limit || (commits.length > 0 && spent + bytes.length > budget)) return false;
       spent += bytes.length;
-      commits.push({ id: lacking[i]!, bytes });
+      commits.push({ id, bytes });
+      return true;
+    };
+    fill: for (let i = lacking.length - 1; i >= 0; i--) {
+      const { ref, id } = lacking[i]!;
+      const sides = sql
+        .exec<{ id: ArrayBuffer }>("SELECT s.id AS id FROM sides s WHERE s.ref = ? AND s.merge = ? AND NOT EXISTS (SELECT 1 FROM git_of g WHERE g.id = s.id) ORDER BY s.n", ref, id)
+        .toArray();
+      for (const side of sides) if (!take(new Uint8Array(side.id))) break fill;
+      if (!take(id)) break;
     }
-    return { base, commits };
+    // What they stand on, of what is not among them: every parent, of each.
+    const among = new Set(commits.map((c) => hex(c.id)));
+    const below = commits.flatMap((c) => everyParent(c.bytes)).filter((p) => !among.has(hex(p)));
+    const known = this.gitKnown(below).flatMap((k) => (k.tree ? [{ id: k.id, sha: k.sha, tree: k.tree }] : []));
+    return { base, commits, known };
   }
 
   /// What Git calls each of these, of those that have a Git id: a content (1), a directory set
@@ -3433,7 +3582,7 @@ export class Repo extends DurableObject<Env> {
   /// The commits Git is to be sent for `wants`, newest first, each with Git's ids of it, of its
   /// tree, and of its parent's tree (zeros for none): every commit of their lines down to one of
   /// the lines of `haves` (the commits the asker has).
-  gitWalk(wants: Uint8Array[], haves: Uint8Array[]): { shas: Uint8Array; trees: Uint8Array; parents: Uint8Array; ids: Uint8Array } {
+  gitWalk(wants: Uint8Array[], haves: Uint8Array[]): { shas: Uint8Array; trees: Uint8Array; parents: Uint8Array; ids: Uint8Array; sides: Uint8Array } {
     this.schema();
     const sql = this.ctx.storage.sql;
     const had = haves.flatMap((h) => this.chain(h));
@@ -3447,6 +3596,8 @@ export class Repo extends DurableObject<Env> {
         .some((p) => had.some((s) => s.ref === p.ref && s.lo <= p.seq && p.seq <= s.hi));
     const seen = new Set<string>();
     const sent: Uint8Array[] = [];
+    // Which of them are side commits, sent with the merge that brought them, after it.
+    const side: boolean[] = [];
     for (const want of wants) {
       walk: for (const { ref, lo, hi } of this.chain(want)) {
         const stop = reach.get(ref) ?? 0;
@@ -3455,11 +3606,25 @@ export class Repo extends DurableObject<Env> {
           if (seen.has(hex(id)) || theirs(id)) break walk;
           seen.add(hex(id));
           sent.push(id);
+          side.push(false);
+          for (const row of sql.exec<{ id: ArrayBuffer }>("SELECT id FROM sides WHERE ref = ? AND merge = ? ORDER BY n DESC", ref, id).toArray()) {
+            const s = new Uint8Array(row.id);
+            if (seen.has(hex(s))) continue;
+            seen.add(hex(s));
+            sent.push(s);
+            side.push(true);
+          }
         }
         if (stop >= lo) break;
       }
     }
-    const out = { ids: new Uint8Array(32 * sent.length), shas: new Uint8Array(20 * sent.length), trees: new Uint8Array(20 * sent.length), parents: new Uint8Array(20 * sent.length) };
+    const out = {
+      ids: new Uint8Array(32 * sent.length),
+      shas: new Uint8Array(20 * sent.length),
+      trees: new Uint8Array(20 * sent.length),
+      parents: new Uint8Array(20 * sent.length),
+      sides: Uint8Array.from(side, (s) => (s ? 1 : 0)),
+    };
     const gitOf = (id: Uint8Array) => {
       const row = sql.exec<{ sha: ArrayBuffer; tree: ArrayBuffer }>("SELECT sha, tree FROM git_of WHERE id = ?", id).toArray()[0];
       if (!row) throw new Error(`commit ${hex(id)} has no Git id yet`);
@@ -3487,15 +3652,39 @@ export class Repo extends DurableObject<Env> {
       const bytes = this.commit(id);
       const own = sql.exec<{ tree: ArrayBuffer }>("SELECT tree FROM git_of WHERE id = ? AND kind = 3", id).toArray()[0];
       if (!bytes || !own) throw new Error(`commit ${hex(id)} has no Git id yet`);
-      const parent = parentOf(bytes);
-      const parentSha = parent ? sql.exec<{ sha: ArrayBuffer }>("SELECT sha FROM git_of WHERE id = ?", parent).toArray()[0] : undefined;
-      if (parent && !parentSha) throw new Error(`commit ${hex(parent)} has no Git id yet`);
-      const git = gitCommitBytes(new Uint8Array(own.tree), parentSha ? [new Uint8Array(parentSha.sha)] : [], restOf(bytes));
+      const parentShas = everyParent(bytes).map((parent) => {
+        const row = sql.exec<{ sha: ArrayBuffer }>("SELECT sha FROM git_of WHERE id = ?", parent).toArray()[0];
+        if (!row) throw new Error(`commit ${hex(parent)} has no Git id yet`);
+        return new Uint8Array(row.sha);
+      });
+      const git = gitCommitBytes(new Uint8Array(own.tree), parentShas, restOf(bytes));
       if (out.length > 0 && spent + git.length > budget) break;
       spent += git.length;
       out.push(git);
     }
     return out;
+  }
+
+  /// The side commits a merge of one of the refs brought, oldest first, after the `after` first:
+  /// `SIDES_PAGE` bytes of them at most, and one at least. Null for a commit the repository does not
+  /// have; nothing for one with none.
+  sidesOf(merge: Uint8Array, after: number): { sides: { id: string; bytes: Uint8Array }[]; more: boolean } | null {
+    this.schema();
+    const sql = this.ctx.storage.sql;
+    if (sql.exec("SELECT 1 FROM commits WHERE id = ?", merge).toArray().length === 0) return null;
+    const rows = sql
+      .exec<{ id: ArrayBuffer }>("SELECT id FROM sides WHERE merge = ? AND ref = (SELECT ref FROM sides WHERE merge = ? LIMIT 1) ORDER BY n LIMIT -1 OFFSET ?", merge, merge, after)
+      .toArray();
+    const sides: { id: string; bytes: Uint8Array }[] = [];
+    let spent = 0;
+    for (const row of rows) {
+      const id = new Uint8Array(row.id);
+      const bytes = this.commit(id)!;
+      if (sides.length > 0 && spent + bytes.length > SIDES_PAGE) return { sides, more: true };
+      spent += bytes.length;
+      sides.push({ id: hex(id), bytes });
+    }
+    return { sides, more: false };
   }
 
   commit(id: Uint8Array): Uint8Array | null {

@@ -10,7 +10,7 @@
 // An entry's name is held to what a tree may have (`nameOk`, `commit.ts`) as its tree is read; the
 // rest of what a tree is checked for is where a commit is taken in.
 
-import { canonMode, MODES, nameOk } from "./commit.ts";
+import { canonMode, folded, MODES, nameOk } from "./commit.ts";
 
 /// A Git tree's bytes, by its id.
 export type TreeOf = (id: string) => Promise<Uint8Array>;
@@ -59,6 +59,7 @@ function entriesOf(bytes: Uint8Array): Entry[] {
   return out;
 }
 
+const utf8 = new TextDecoder();
 const octal = (mode: number) => mode.toString(8).padStart(6, "0");
 /// What kind of thing an entry is, as Git tells a type change (`T`) from an edit (`M`).
 const kindOf = (mode: number) => (mode === LINK ? "link" : mode === GITLINK ? "gitlink" : mode === DIR ? "dir" : "file");
@@ -73,7 +74,10 @@ export type Budget = { paths: number; parts: number; entries: number };
 
 /// The changes from the tree `from` (`null`: none, as for a commit with no parent) to `to`, within
 /// `budget`, where one is given: past it, `TooManyChanges` is thrown as soon as it is known.
-export async function treeChanges(treeOf: TreeOf, from: string | null, to: string, budget?: Budget): Promise<RawChange[]> {
+///
+/// With `folds`, each directory of `to` it reads (each that changed) is held to having no two names
+/// a case-folding, normalizing file system takes for one (`folded`).
+export async function treeChanges(treeOf: TreeOf, from: string | null, to: string, budget?: Budget, options: { folds?: boolean } = {}): Promise<RawChange[]> {
   const out: RawChange[] = [];
   const entries = async (id: string | null) => {
     if (id === null) return [];
@@ -89,6 +93,16 @@ export async function treeChanges(treeOf: TreeOf, from: string | null, to: strin
   async function walk(a: string | null, b: string | null, prefix: string, depth = 1): Promise<void> {
     if (a === b) return;
     const [left, right] = [await entries(a), await entries(b)];
+    if (options.folds && right.length > 1) {
+      const seen = new Map<string, string>();
+      for (const e of right) {
+        const name = utf8.decode(Uint8Array.from(e.name, (ch) => ch.charCodeAt(0)));
+        const fold = folded(name);
+        const other = seen.get(fold);
+        if (other !== undefined) throw new Error(`a Git tree has \`${prefix}${other}\` and \`${prefix}${name}\`, which a case-folding file system takes for one name`);
+        seen.set(fold, name);
+      }
+    }
     for (let i = 0, j = 0; i < left.length || j < right.length; ) {
       const l = left[i];
       const r = right[j];

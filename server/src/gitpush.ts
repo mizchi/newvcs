@@ -176,8 +176,8 @@ export async function pushRef(r: Reading, to: Target, ref: string, old: string |
     const d = new Deriving(r);
     const walk = await r.repo.gitWalk([tip], haves);
     const count = walk.ids.length / 32;
-    // Oldest first.
-    let line = Array.from({ length: count }, (_, i) => ({ id: walk.ids.slice(32 * (count - 1 - i), 32 * (count - i)), sha: hex(walk.shas.slice(20 * (count - 1 - i), 20 * (count - i))) }));
+    // Oldest first, the ref's line alone: the side commits its merges brought go with them.
+    let line = Array.from({ length: count }, (_, i) => ({ id: walk.ids.slice(32 * (count - 1 - i), 32 * (count - i)), sha: hex(walk.shas.slice(20 * (count - 1 - i), 20 * (count - i))), side: walk.sides[count - 1 - i] === 1 })).filter((c) => !c.side);
     // Two nv commits can be one Git commit (one sets a file to what it was, or a directory to
     // what its files were), and Git's id names only the first worked out: where that one is off
     // the tip's line, the walk went past the other, which the ref was left at, and goes on from it.

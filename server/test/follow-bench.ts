@@ -49,3 +49,30 @@ for (const commits of [1, 10, 100]) {
   times.sort((a, b) => a - b);
   console.log(`${commits} commits: median ${times[Math.floor(times.length / 2)]!.toFixed(1)} ms (${times.map((t) => t.toFixed(0)).join(", ")})`);
 }
+
+// A merge of a side line of 10 commits, each of one file, on a line commit of its own: 1 commit of
+// the ref's line and the 10 it brought, against the 10 commits of the line above.
+{
+  const times: number[] = [];
+  for (let round = 0; round < rounds; round++) {
+    git(["checkout", "-q", "-b", `side-${round}`], work);
+    for (let c = 0; c < 10; c++) {
+      const i = n % files;
+      writeFileSync(join(work, `d${i % 40}`, `f${i}.txt`), `edit ${n}\n`);
+      execFileSync("git", ["commit", "-q", "-am", `side edit ${n++}`], { cwd: work, env: GIT_ENV, timeout: 60_000 });
+    }
+    git(["checkout", "-q", "main"], work);
+    const i = n % files;
+    writeFileSync(join(work, `d${i % 40}`, `f${i}.txt`), `edit ${n}\n`);
+    execFileSync("git", ["commit", "-q", "-am", `line edit ${n++}`], { cwd: work, env: GIT_ENV, timeout: 60_000 });
+    git(["merge", "-q", "--no-ff", "-m", `merge ${round}`, `side-${round}`], work);
+    git(["push", "-q", "origin", "main"], work);
+    const started = performance.now();
+    const r = await ask(`/o/${name}/follow/main`, { method: "POST" });
+    const answer = (await r.json()) as { followed?: number; error?: string };
+    times.push(performance.now() - started);
+    if (r.status !== 200 || answer.followed !== 2) throw new Error(`follow: ${r.status} ${JSON.stringify(answer)}`);
+  }
+  times.sort((a, b) => a - b);
+  console.log(`a merge of 10: median ${times[Math.floor(times.length / 2)]!.toFixed(1)} ms (${times.map((t) => t.toFixed(0)).join(", ")})`);
+}

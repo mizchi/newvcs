@@ -268,9 +268,9 @@ is dropped, and nothing nv's writers committed is either.
   file otherwise, there is no merge: the ref is diverged, and the nv
   tip is pushed to Artifacts under `refs/heads/nv/<ref>` for a Git
   writer to merge and push.
-- **What a merge needs of the nv server:** today a ref there is one line
-  of commits. The decoder refuses a commit of more than one parent
-  (`server/src/commit.ts`), and Git's ids are worked out with one parent
+- **What a merge needs of the nv server:** a ref there was one line of
+  commits. The decoder refused a commit of more than one parent
+  (`server/src/commit.ts`), and Git's ids were worked out with one parent
   each (`server/src/git.ts`). A Git writer's merge, or the server's own
   merge above, is neither, so following needs, before anything is taken
   in:
@@ -283,10 +283,9 @@ is dropped, and nothing nv's writers committed is either.
     the rebase of a push behind the tip) along the first parent, with a
     merge's other parents' commits reachable for a fetch;
   - Git's ids of a commit with every parent it has.
-  Each is its own step with a test that fails first. Until they are
-  built, only a Git push that is a fast-forward of the nv ref, one line
-  of commits of one parent each, is taken in, and anything else leaves
-  the ref diverged.
+  Each is its own step with a test that fails first. They are built for
+  a Git writer's merges (step 5, its third part); the server's own merge
+  above is not yet, and a ref both kinds of writer moved stays diverged.
 
 (Leans on "where Git shares the directory, Git is Git and nv follows",
 at the size of a server, and on "a push lands whole": a followed push
@@ -578,20 +577,21 @@ and decide the questions above before the mirror is turned on.
      trees name each other twice over at each of twenty levels names a
      million files, and is refused while it is read (409). Artifacts that
      cannot be reached, or does not answer in time, is 503. From the
-     advertised tip back to `sent`, each commit has to be in the pack
-     and have one parent: a merge is refused (409, "more than one
-     parent"), and a line that does not reach `sent` (a history
-     rewritten, a ref set elsewhere) is refused as not a fast-forward
-     (409). A ref taken away in Artifacts is refused too.
+     advertised tip back to `sent`, by first parents, each commit has to
+     be in the pack: a line that does not reach `sent` (a history
+     rewritten, a ref set elsewhere, a merge whose first parent is not
+     the ref's) is refused as not a fast-forward (409). A ref taken away
+     in Artifacts is refused too. Merges on the line are the third part,
+     below.
    - **nv's ref has to be where Artifacts was:** its tip's Git id is
      `sent`. Where nv's writers pushed meanwhile, nothing is taken in
      (409, "moved past"): that is the merge of the next part. Where nv's
      tip already is Artifacts' (it was followed before), the answer is
      `followed: 0`.
    - **Making nv's commits:** each Git commit, oldest first, is an nv
-     commit of the one before, the changes `treeChanges` finds from its
-     parent's tree to its own, and the rest of Git's commit after the
-     parent line as it is. A content is the pack's, or one the
+     commit of its parents, the changes `treeChanges` finds from its
+     first parent's tree to its own, and the rest of Git's commit after the
+     parent lines as it is. A content is the pack's, or one the
      repository already has under that Git id (a file set back to what
      it was is not in the pack); anything else is refused. Before
      anything is sent on, the commit is worked out back to a Git tree
@@ -624,16 +624,26 @@ and decide the questions above before the mirror is turned on.
    - **What it costs,** through the Worker on node, the stand-in's `git
      http-backend` answering, on a 4-core Linux VM (`node
      test/follow-bench.ts <files> 5`, the median of five follows, each
-     commit an edit of one file):
+     commit an edit of one file; a merge of 10 is one line commit and a
+     merge of a side line of ten, the third part below). Measured again
+     with the third part, on a day the machine was slower: origin/main
+     before it, run in turns with it on 10,000 files, took 51 ms, 103 to
+     128 ms and 446 to 518 ms where it took 53 ms, 102 to 125 ms and 471
+     to 498 ms, the same within the machine's spread.
 
-     | Tree | 1 commit | 10 commits | 100 commits |
-     | --- | --- | --- | --- |
-     | 1,000 files | 32 ms | 53 ms | 178 ms |
-     | 10,000 files | 43 ms | 99 ms | 438 ms |
+     | Tree | 1 commit | 10 commits | 100 commits | A merge of 10 |
+     | --- | --- | --- | --- | --- |
+     | 1,000 files | 37 ms | 58 ms | 190 ms | 80 ms |
+     | 10,000 files | 54 ms | 126 ms | 566 ms | 173 ms |
 
-     Of one commit's 43 ms, 12 are the advertisement and 17 the fetch,
-     both `git http-backend` starting; reading the pack, working out the
-     commit and landing it are 5 to 7 ms each. A commit's cost grows
+     The numbers before the third part, the same day as the second part's
+     review, were 32, 53 and 178 ms on 1,000 files, and 43, 99 and 438 ms
+     on 10,000. Of one commit's 43 ms then, 12 were the advertisement and
+     17 the fetch, both `git http-backend` starting; reading the pack,
+     working out the commit and landing it were 5 to 7 ms each. A merge
+     of 10 is twelve commits worked out (the line's, the merge, and the
+     ten it brought), against ten on the line: 80 and 173 ms against 58
+     and 126. A commit's cost grows
      with how deep and how wide the directories it changes are (40
      directories of 25 and of 250 files here), as the tree diff and the
      derivation read each directory on the way to the file whole; not
@@ -658,7 +668,73 @@ and decide the questions above before the mirror is turned on.
        refused as too large, not taken in a part at a time.
      - A Git writer's file of mode 100664, or a tree in an order Git does
        not write today, is refused, as above.
-     - Merges, and a ref both kinds of writer moved, are the next part.
+     - A ref both kinds of writer moved is the next part.
+
+   *Built, its third part* (`server/test/merges.test.ts`, the merge
+   cases of `server/test/follow.test.ts`, `server/test/git.test.ts` and
+   `server/test/mirror.test.ts`, and the client's in
+   `tests/lying_server.rs`): a Git writer's merges, followed and kept
+   whole.
+   - **What a ref holds:** its history is still one line, each commit on
+     the one before by its first parent, numbered as before. A merge on
+     it is a commit of up to 128 parents, none twice, its changes against
+     the first. The commits of the lines it merged, down to commits the
+     ref has, are its side commits: kept beside the line (`sides`, which
+     merge brought each), in no `since`, `log` or pull request of the
+     line, and handed over by `GET /<owner>/<repo>/sides/<merge>`, oldest
+     first, 4 MiB of commits a page (`docs/server.md`). A side commit is
+     kept once for a ref: a later merge of a line on it brings only what
+     is new. A promotion takes a merge's side commits to the ref it
+     promotes to.
+   - **A push of a merge** (`docs/server.md`, "Merges") carries the line
+     and the side commits, each after what it stands on, and is taken
+     from the server's own key alone: following lands through it. Every
+     commit of it is checked as a line commit is, its contents too; a
+     commit no merge of the line reaches, a side commit on what neither
+     the push nor the ref has, or one that sets a directory whole is
+     refused. Behind the tip, a merge is rebased on its first parent and
+     keeps the others, as a rebase always did, unless a side commit stands
+     on a commit of the push's own line, or another parent of a merge is
+     one, side commits or none (409, "moved": the rebase would give that
+     commit another id). A side commit the ref has already, on its line or
+     a merge's, through the refs it was started on too, is not kept again
+     as the new merge's. A conflict keeps the side commits aside with the
+     rest.
+   - **Following a merge:** the line is the advertised tip's first
+     parents back to `sent`. Each merge's other parents bring the
+     commits of the pack they reach that no merge before it brought,
+     parents first; one that stands on a commit outside the pack stands
+     on one this repository has under that Git id, or is refused (409),
+     and a merged history with no commit in common with the ref's is
+     refused too. Each side commit is made as a line commit is, from its
+     first parent's tree, and its Git tree and id are worked out again
+     with every parent; one whose tree has two names a case-folding file
+     system takes for one, in a directory it changed, is refused (409),
+     as the push holds the line to that. `followed` counts the line.
+   - **Git's ids** of a merge and of its side commits name every parent
+     (`Deriving.commitsTo`, side commits worked out before their merge).
+     A fetch and a clone of the nv server's Git, and the mirror's push to
+     Artifacts, send a merge's side commits with it; the mirror's line is
+     still the first parents. A Git clone of the nv server has the Git
+     writer's history, every id the same.
+   - **A sync** (`src/remote.rs`) asks for the side commits of each merge
+     it is handed, before it keeps any commit: each the commit its id
+     says, its header one Git takes, on commits the store has or that
+     came before it, setting no directory whole; a merge whose other
+     parents did not all come is refused, and nothing moves. Their
+     contents in view are fetched as the line's are, so that `nv git
+     log` gives each the id Git gives it. A workspace commits on a merge
+     and pushes as on any commit.
+   - Not done, and open:
+     - A client's merge is still pushed with `--flatten`: taking one
+       whole would need its side commits' trees checked as following
+       checks a Git writer's (`limitations.md`).
+     - The server's own merge, where both kinds of writer moved the ref,
+       and `refs/heads/nv/<ref>` where it cannot merge, are the next
+       part.
+     - Two spellings of one name are refused across the line's commits,
+       not across a side line's: a side commit is never written out by
+       nv as the line's commits are, one after another.
 6. **The Worker taking Git's push**, if it is still needed.
 
 ## Given up, and open
