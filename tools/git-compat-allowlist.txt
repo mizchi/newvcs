@@ -189,3 +189,5 @@
 188-a-fast-forward-over-a-local-change.sh
 189-a-switch-over-an-untracked-file.sh
 190-an-eighty-seventh-round.sh
+191-a-stored-crlf-under-each-line-ending-rule.sh
+192-a-pattern-that-is-also-a-name.sh

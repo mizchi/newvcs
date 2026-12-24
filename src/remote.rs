@@ -1494,9 +1494,10 @@ fn push_on(
     (ws.pushed, ws.seq) = (None, 0);
   }
   let mut known = find_place(store, ws, &url, &name)?;
-  // Found on the ref, it landed: known now.
+  // Found on the ref, it landed: known now, and said as found (mizchi/newvcs#53: the next push
+  // said nothing of it, as if nothing had been sent).
   if unheard.is_some() && known {
-    landed_unheard(store, ws, true)?;
+    done.found += landed_unheard(store, ws, true)?;
   }
   // Where it was found to stand is kept at once, as a sync keeps it: a push the server refuses
   // still learnt it. Not a place below where the workspace last saw the ref (its commits stand on
@@ -2907,15 +2908,15 @@ fn own_sending_landed(ws: &Workspace, last: &Id) -> Result<bool> {
 /// landed (`asking`), it is asked, by the sending, and a sending withdrawn so leaves the commit
 /// theirs (ninety-seventh round: a sync, or a push, found it and took it for its own, and the
 /// push after a reset past it took the other writer's change off the ref).
-fn landed_unheard(store: &mut Store, ws: &mut Workspace, asking: bool) -> Result<()> {
-  let Some((_, last)) = workspace::unheard_push(ws) else { return Ok(()) };
+fn landed_unheard(store: &mut Store, ws: &mut Workspace, asking: bool) -> Result<usize> {
+  let Some((count, last)) = workspace::unheard_push(ws) else { return Ok(0) };
   let mut at = ws.pushed;
   let mut walked = 0;
   while let Some(id) = at.filter(|_| walked < 10_000) {
     if id == last {
       if asking && !own_sending_landed(ws, &last)? {
         let _ = std::fs::remove_file(workspace::unheard(ws));
-        return Ok(());
+        return Ok(0);
       }
       // Where the workspace stands, on the disk before the note goes: lost to a machine going down
       // while the note's removal was kept, the push's commits would be unpushed work to amend (a
@@ -2926,12 +2927,12 @@ fn landed_unheard(store: &mut Store, ws: &mut Workspace, asking: bool) -> Result
         "this workspace has pushed since it last synced (if it has synced at all), and going back past a push would make its commits again",
       );
       let _ = std::fs::remove_file(workspace::unheard(ws));
-      return Ok(());
+      return Ok(count);
     }
     at = Commit::parents_of(store, &id)?.first().copied();
     walked += 1;
   }
-  Ok(())
+  Ok(0)
 }
 
 /// Nothing moves while a restore is cut short, and that is what is said first: what else is

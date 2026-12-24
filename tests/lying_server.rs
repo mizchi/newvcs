@@ -1195,3 +1195,31 @@ fn a_side_commits_content_whose_fetch_failed_is_asked_for_again_by_the_next_fetc
   ok(&dir, "$NV sync b >/dev/null");
   assert!(!dir.join("b/src/side.txt").exists(), "the merge kept the line's tree");
 }
+
+/// mizchi/newvcs#53: after a push that landed and was not heard back from, the next push, with
+/// nothing new to send, says that the commits it found on the ref are its own, and that they
+/// landed: not "0 commits taken" as if nothing had been sent. With a commit made since, it sends
+/// that one, and says both.
+#[test]
+fn a_push_after_one_that_landed_unheard_says_it_landed() {
+  let Some((dir, real)) = setup("unheard-again") else { return };
+  let lie = Arc::new(Mutex::new(honest()));
+  let through = lying(real.split("/t/").next().unwrap().to_string(), lie.clone());
+  let url = format!("{through}/t/{}", real.split("/t/").nth(1).unwrap());
+  workspace(&dir, "a", &url);
+  ok(&dir, "echo a0 > a/a && $NV commit a 'a0' >/dev/null && $NV push a >/dev/null");
+  for then in ["nothing new", "a commit since"] {
+    ok(&dir, &format!("echo '{then}' >> a/a && $NV commit a 'before: {then}' >/dev/null"));
+    drop_next_push(&lie);
+    let (code, said) = code_of(&dir, "$NV push a 2>&1");
+    assert_ne!(code, 0, "{then}: the answer was lost: {said}");
+    *lie.lock().unwrap() = honest();
+    if then == "a commit since" {
+      ok(&dir, "echo since >> a/a && $NV commit a 'since' >/dev/null");
+    }
+    let (code, said) = code_of(&dir, "$NV push a 2>&1");
+    assert_eq!(code, 0, "{then}: {said}");
+    assert!(said.contains("1 commit already on the ref, landed by an earlier push"), "{then}: {said}");
+    assert_eq!(said.contains("pushed 1 commit"), then == "a commit since", "{then}: {said}");
+  }
+}
