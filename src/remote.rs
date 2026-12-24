@@ -2910,6 +2910,9 @@ fn own_sending_landed(ws: &Workspace, last: &Id) -> Result<bool> {
 /// push after a reset past it took the other writer's change off the ref).
 fn landed_unheard(store: &mut Store, ws: &mut Workspace, asking: bool) -> Result<usize> {
   let Some((count, last)) = workspace::unheard_push(ws) else { return Ok(0) };
+  // Of them, the history a ref begun here was given is not this workspace's to count, as a push
+  // heard back from counts it apart (a review of mizchi/newvcs#118).
+  let own = count.saturating_sub(workspace::unheard_history(ws).min(count));
   let mut at = ws.pushed;
   let mut walked = 0;
   while let Some(id) = at.filter(|_| walked < 10_000) {
@@ -2927,7 +2930,7 @@ fn landed_unheard(store: &mut Store, ws: &mut Workspace, asking: bool) -> Result
         "this workspace has pushed since it last synced (if it has synced at all), and going back past a push would make its commits again",
       );
       let _ = std::fs::remove_file(workspace::unheard(ws));
-      return Ok(count);
+      return Ok(own);
     }
     at = Commit::parents_of(store, &id)?.first().copied();
     walked += 1;

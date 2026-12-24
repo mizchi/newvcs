@@ -8,7 +8,7 @@ for how in "config core.autocrlf true" "config core.autocrlf input" "attr * text
   set -- $how
   if [ "$1" = config ]; then git config "$2" "$3"; else printf '%s %s\n' "$2" "$3" > .gitattributes && git add .gitattributes && git commit -q -m two 2> /dev/null; fi
   echo "-- $how"
-  git status --porcelain
-  git diff --stat
+  git status --porcelain || exit 1
+  git diff --stat || exit 1
   cd ..
 done

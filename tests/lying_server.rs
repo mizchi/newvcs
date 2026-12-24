@@ -1223,3 +1223,26 @@ fn a_push_after_one_that_landed_unheard_says_it_landed() {
     assert_eq!(said.contains("pushed 1 commit"), then == "a commit since", "{then}: {said}");
   }
 }
+
+/// A review of mizchi/newvcs#118: the first push of a ref begun on history imported from Git,
+/// landed and not heard back from. The next push counts the workspace's own commit as found, not
+/// the history the ref was given with it, as a push heard back from counts them apart.
+#[test]
+fn a_first_push_with_history_that_landed_unheard_counts_only_its_own_commits() {
+  let Some((dir, real)) = setup("unheard-history") else { return };
+  let lie = Arc::new(Mutex::new(honest()));
+  let through = lying(real.split("/t/").next().unwrap().to_string(), lie.clone());
+  let url = format!("{through}/t/{}", real.split("/t/").nth(1).unwrap());
+  ok(
+    &dir,
+    "git init -q -b main repo && cd repo && echo r > r && git add r && git -c user.name=t -c user.email=t@example.com commit -qm imported",
+  );
+  ok(&dir, &format!("$NV git clone -q repo w && $NV remote w {url} main >/dev/null && echo mine > w/m && $NV commit w mine >/dev/null"));
+  drop_next_push(&lie);
+  let (code, said) = code_of(&dir, "$NV push w 2>&1");
+  assert_ne!(code, 0, "the answer was lost: {said}");
+  *lie.lock().unwrap() = honest();
+  let (code, said) = code_of(&dir, "$NV push w 2>&1");
+  assert_eq!(code, 0, "{said}");
+  assert!(said.contains("1 commit already on the ref"), "{said}");
+}
