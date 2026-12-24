@@ -185,6 +185,29 @@ class Others(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(out, "a\nours\nc\ntheirs\n")
 
+    @needs_tree_sitter
+    def test_an_item_one_side_moved_and_the_other_changed_is_a_conflict(self):
+        # mizchi/newvcs#65: the change was made where the item had been, and the item as it was
+        # stayed where it had been moved to.
+        base = "## S0\n\n- w1\n- w2\n\n- w3\n\n## S1\n\n- w4\n- w5\n"
+        changed = "## S0\n\n- w1\n- w2\n\nw8\n\n- w3 changed\n\n## S1\n\n- w4\n- w5\n"
+        moved = "## S0\n\nw7\n\n- w1\n- w2\n\n## S1\n\n- w4\n- w3\n- w5\n"
+        for ours, theirs in ((changed, moved), (moved, changed)):
+            code, _ = merge("a.md", base, ours, theirs)
+            self.assertEqual(code, 1)
+
+    @needs_tree_sitter
+    def test_a_comment_does_not_run_into_the_statement_before_it(self):
+        # mizchi/newvcs#65: `print(9)# two`, exit 0.
+        base = "print(0)\n# one\n# two\nprint(3)\n"
+        ours = "print(0)\nprint(9)\n# one\n# two\nprint(3)\n"
+        theirs = "# two\nprint(3)\n"
+        code, text = merge("a.py", base, ours, theirs)
+        self.assertNotIn("print(9)# two", text)
+        # One that shares its line in a version goes on sharing it.
+        code, text = merge("a.py", "a = 1  # one\nb = 2\n", "a = 1  # one\nb = 3\n", "c = 0\na = 1  # one\nb = 2\n")
+        self.assertEqual((code, text), (0, "c = 0\na = 1  # one\nb = 3\n"))
+
 
 if __name__ == "__main__":
     unittest.main()

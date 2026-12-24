@@ -26,6 +26,7 @@ change to a unit the other moved, can be wrong together though each was right. W
 run on what a sync made (`auto` in nv.toml) and a commit is made only of a state they pass on,
 what this driver gets wrong is caught there.
 """
+import collections
 import os
 import re
 import shutil
@@ -410,6 +411,25 @@ def runs_together(us):
     return any(a and b and not a.endswith("\n") and not b.startswith(("\n", "\r\n")) for a, b in zip(texts, texts[1:]))
 
 
+def on_one_line(us):
+    """The pairs of units of which the second begins on the line the first ends on."""
+    texts = [u.render() for u in us]
+    return {(a.strip(), b.strip()) for a, b in zip(texts, texts[1:]) if b.strip() and "\n" not in b[: len(b) - len(b.lstrip())] and not a.endswith("\n")}
+
+
+def came_back_or_lost(base, ours, theirs, merged):
+    """A text one side took out from everywhere it was, and the other left (or put elsewhere),
+    that the merge has all the same; or one both sides have and the merge does not. That is what
+    comes of a unit one side moved to another section and the other changed where it was: each
+    section by itself has only one side's change (mizchi/newvcs#65)."""
+    b, o, t, m = (collections.Counter(text for _, text in keys_of(us) if text) for us in (base, ours, theirs, merged))
+    for text in b:
+        fewer = (o[text] < b[text]) != (t[text] < b[text])
+        if (fewer and m[text] > max(0, o[text] + t[text] - b[text])) or m[text] < min(o[text], t[text]):
+            return text
+    return None
+
+
 def merge_source(parser, language, base, ours, theirs):
     # Where one side changed nothing, the other side is the merge, as Git has it (thirteenth round:
     # a move one side made was undone where the other had not changed the file).
@@ -429,6 +449,12 @@ def merge_source(parser, language, base, ours, theirs):
         raise Conflict("a version does not parse")
     parts = [units(v, tree.root_node, language, 0, len(v)) for v, tree in zip((base, ours, theirs), trees)]
     merged = merge_units(*parts)
+    moved = came_back_or_lost(*parts, merged)
+    if moved is not None:
+        raise Conflict(f"one side moved what the other changed: {moved}")
+    # A comment shares a line with the statement before it only where it does in a version.
+    if language == "python" and on_one_line(merged) - set().union(*(on_one_line(p) for p in parts)):
+        raise Conflict("two units of the merge share a line that they share in no version")
     result = "".join(u.render() for u in merged).encode("utf-8", "surrogateescape")
     # What was merged is what is written only if it reads back as those units, each whole: a unit
     # put after one that had no line ending of its own runs into it (thirteenth round: `# note`
