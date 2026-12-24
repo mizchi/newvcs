@@ -67,7 +67,7 @@ fn two(name: &str) -> PathBuf {
   dir
 }
 
-const THEIRS: &str = "cd theirs && sed -i 's/^2$/two/' a.txt && echo new > their.part && rm b.txt && $NV checkpoint . 2>&1";
+const THEIRS: &str = "cd theirs && perl -pi -e 's/^2$/two/' a.txt && echo new > their.part && rm b.txt && $NV checkpoint . 2>&1";
 
 #[test]
 fn a_checkpoint_of_another_workspace_is_taken_in_where_the_conditions_here_pass_on_both() {
@@ -75,7 +75,7 @@ fn a_checkpoint_of_another_workspace_is_taken_in_where_the_conditions_here_pass_
   ok(&dir, THEIRS);
   // Written there after the checkpoint, and not part of it.
   ok(&dir, "echo later > theirs/later.txt");
-  ok(&dir, "cd mine && sed -i 's/^9$/nine/' a.txt && echo mine > my.part");
+  ok(&dir, "cd mine && perl -pi -e 's/^9$/nine/' a.txt && echo mine > my.part");
   let theirs = files(&dir, "theirs");
   // Tried, and nothing here changes.
   let said = not_taken(&dir, "$NV take mine theirs --try 2>&1", 0, "few: passed");
@@ -121,7 +121,7 @@ fn a_checkpoint_the_conditions_here_do_not_pass_with_is_not_taken_in() {
 fn changes_that_meet_are_named_and_nothing_is_run_or_touched() {
   let dir = two("clash");
   ok(&dir, THEIRS);
-  ok(&dir, "cd mine && sed -i 's/^2$/zwei/' a.txt && echo more >> b.txt");
+  ok(&dir, "cd mine && perl -pi -e 's/^2$/zwei/' a.txt && echo more >> b.txt");
   let said = not_taken(&dir, "$NV take mine theirs 2>&1", 2, "a.txt");
   assert!(said.contains("b.txt"), "removed there, changed here: {said}");
   assert!(!said.contains("few"), "{said}");
@@ -143,12 +143,12 @@ fn a_later_checkpoint_is_taken_in_on_top_of_the_earlier_one() {
   ok(&dir, THEIRS);
   ok(&dir, "echo mine > mine/my.part && $NV take mine theirs 2>&1");
   // The same line again, a file of theirs taken away, and one it had removed put back.
-  ok(&dir, "cd theirs && sed -i 's/^two$/TWO/' a.txt && rm their.part && seq 1 10 > b.txt && $NV checkpoint . 2>&1");
+  ok(&dir, "cd theirs && perl -pi -e 's/^two$/TWO/' a.txt && rm their.part && seq 1 10 > b.txt && $NV checkpoint . 2>&1");
   ok(&dir, "$NV take mine theirs 2>&1");
   assert_eq!(ok(&dir, "sed -n 2p mine/a.txt; ls mine | tr '\\n' ' '"), "TWO\na.txt b.txt limit my.part nv.toml");
   // Committed on both sides in between, there under a commit of its own: the same.
   ok(&dir, "$NV commit mine 'both' --no-checks && $NV commit theirs 'theirs'");
-  ok(&dir, "cd theirs && sed -i 's/^TWO$/deux/' a.txt && $NV checkpoint . 2>&1");
+  ok(&dir, "cd theirs && perl -pi -e 's/^TWO$/deux/' a.txt && $NV checkpoint . 2>&1");
   ok(&dir, "$NV take mine theirs 2>&1");
   assert_eq!(ok(&dir, "sed -n 2p mine/a.txt"), "deux");
   // Undone here by hand (`reset --hard` to before any of it): the whole of it comes again.
@@ -165,7 +165,7 @@ fn two_that_take_from_each_other_do_not_meet_themselves() {
   let dir = two("both-ways");
   // Line 2 is `theirs`'s, line 9 is `mine`'s; each goes on after every taking.
   let edit = |of: &str, line: u32, text: &str| {
-    ok(&dir, &format!("cd {of} && sed -i '{line}s/.*/{text}/' a.txt && $NV checkpoint . 2>&1"));
+    ok(&dir, &format!("cd {of} && perl -pi -e 's/.*/{text}/ if $. == {line}' a.txt && $NV checkpoint . 2>&1"));
   };
   let holds = |of: &str, want: &str| assert_eq!(ok(&dir, &format!("sed -n '2p;9p' {of}/a.txt | tr '\\n' ' '")), want, "{of}");
   edit("theirs", 2, "t1");
@@ -193,7 +193,7 @@ fn two_that_take_from_each_other_do_not_meet_themselves() {
   let dir = two("third");
   ok(&dir, "$NV fork mine third");
   let edit = |of: &str, line: u32, text: &str| {
-    ok(&dir, &format!("cd {of} && sed -i '{line}s/.*/{text}/' a.txt && $NV checkpoint . 2>&1"));
+    ok(&dir, &format!("cd {of} && perl -pi -e 's/.*/{text}/ if $. == {line}' a.txt && $NV checkpoint . 2>&1"));
   };
   edit("third", 5, "c1");
   ok(&dir, "$NV take theirs third 2>&1 && $NV checkpoint theirs 2>&1 && $NV take mine theirs 2>&1");
@@ -325,8 +325,8 @@ fn what_was_taken_in_early_meets_itself_at_the_ref() {
     let url = format!("{}/t/take-{first}-{unique}", server.trim_end_matches('/'));
     let dir = two(&format!("ref-{first}"));
     ok(&dir, &format!("$NV remote mine {url} main && $NV push mine && rm -rf theirs && $NV clone {url} main theirs && $NV trust theirs"));
-    ok(&dir, "cd theirs && sed -i 's/^2$/two/' a.txt && echo new > their.part && $NV checkpoint . 2>&1");
-    ok(&dir, "cd mine && sed -i 's/^9$/nine/' a.txt && cd .. && $NV take mine theirs 2>&1");
+    ok(&dir, "cd theirs && perl -pi -e 's/^2$/two/' a.txt && echo new > their.part && $NV checkpoint . 2>&1");
+    ok(&dir, "cd mine && perl -pi -e 's/^9$/nine/' a.txt && cd .. && $NV take mine theirs 2>&1");
     let second = if first == "mine" { "theirs" } else { "mine" };
     ok(&dir, &format!("$NV commit {first} 'one' 2>&1 && $NV push {first} 2>&1"));
     ok(&dir, &format!("$NV sync {second} 2>&1"));
