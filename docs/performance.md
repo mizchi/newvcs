@@ -728,6 +728,12 @@ It is one fork, one run of the conditions, and a look over the tree on each
 side of them. What is worked out before the fork costs what differs between
 the two, and how many states apart they are, and not the history.
 
+The table is older than what was changed after the first review of it (the
+conditions read from the recorded state, what is being taken in written down
+before the files are). Both binaries on the same files later that day, medians
+of seven taken in turns: 554 ms before the change and 529 after, 16 and 16
+with nothing new there: within the noise, on a slower hour of the machine.
+
 ## Diffs as Git chooses them
 
 `nv git show`, `diff`, `log -p` and `blame` used a Myers diff of nv's own for

@@ -91,7 +91,9 @@ def one(seed):
         x = rnd.choice([n for n in names if n != w])
         line += f" from {x}"
         if op == "killed":
-          run(top, "take", w, x, die=rnd.choice(["take-tried", "take-file", "take-head", "fork-made"]))
+          run(top, "take", w, x, die=rnd.choice(
+            ["take-tried", "take-file", "take-head", "fork-made", "take-pending", "take-written", "take-head:2"]
+            + [f"take-file:{n}" for n in range(2, 8)]))
         code, out = run(top, "take", w, x)
         if x not in passed:
           assert code == 2, f"{line}: took a checkpoint that is not there\n{out}"
@@ -100,7 +102,10 @@ def one(seed):
           counts["take"] += 1
           for owner, version in passed[x].items():
             have[w][owner] = max(have[w][owner], version)
-        elif code == 2 and len(names) > 2 and "not to be merged" in out:
+        elif code == 2 and "not to be merged" in out and any(
+          # A third writer's work, in both, and not the same of it.
+          have[w][o] and passed[x][o] and have[w][o] != passed[x][o] for o in names if o not in (w, x)
+        ):
           counts["refused"] += 1
           code = 0
       said.append(line)

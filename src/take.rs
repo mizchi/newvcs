@@ -53,6 +53,10 @@ impl Other {
         root.display()
       )
     })?;
+    Other::with(root, ws, state)
+  }
+
+  fn with(root: PathBuf, ws: Workspace, state: Id) -> Result<Other> {
     let mut store = Store::open(&ws.store)?;
     if store.kind_of(&state)? != Some(Kind::Commit) {
       return Err(format!("the checkpoint of {}, {}, is not in its store", root.display(), &hex(&state)[..12]));
@@ -66,31 +70,33 @@ pub fn take(root: &Path, other: &Path, only_try: bool, author: &str) -> Result<T
   let root = &std::fs::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
   let mut other = Other::at(other, root)?;
   let state = other.state;
-  let config = checks::load(root)?.filter(|c| !c.checks.is_empty()).ok_or_else(|| {
-    format!("{} declares no conditions here ([checks.<name>]): there is nothing to try the two together with", checks::FILE)
-  })?;
   clear_dead(root);
   // What the two come to is worked out before anything is copied or run: most often nothing is
   // new there, or their changes meet, and either is said at once.
-  let (files, changes) = {
+  let (files, changes, config) = {
     let _held = workspace::lock(root)?;
     let (mut ws, mut store) = opened(root)?;
     // One cut short while it wrote the files here is what the other's checkpoint was already.
     if workspace::finish_taking(&mut store, &mut ws)? {
       eprintln!("nv: finished the change that was cut short while it was writing files here");
     }
+    settle_pending(&ws, &mut store)?;
     standing_still(&mut store, &ws)?;
+    let none = || format!("{} declares no conditions here ([checks.<name>]): there is nothing to try the two together with", checks::FILE);
+    checks::load(root)?.filter(|c| !c.checks.is_empty()).ok_or_else(none)?;
     workspace::snapshot(&mut store, &mut ws, author, Look::Everywhere)?;
     let here = ws.head.ok_or("there is nothing recorded here to take it into")?;
+    // The conditions are those of the files the two are tried on, whatever is written since.
+    let config = Some(checks::declared_by(root, &mut store, &here)?).filter(|c| !c.checks.is_empty()).ok_or_else(none)?;
     let changes = together(&ws, &mut store, &here, &mut other)?;
     store.flush()?;
     if changes.is_empty() {
       note_taken(&ws, &other, &here)?;
       return Ok(Taken::Already(state));
     }
-    (root_of(&mut store, &here)?, changes)
+    (root_of(&mut store, &here)?, changes, config)
   };
-  let logs = checks::logs_of_a_take(root);
+  let logs = checks::logs_of_takes(root).join(std::process::id().to_string());
   let Some(run) = tried(root, files, &changes, &config, &logs, author)? else {
     return Err("the files here changed while the copy to try the two in was made. Nothing was run or taken in: take it again".to_string());
   };
@@ -117,6 +123,12 @@ pub fn take(root: &Path, other: &Path, only_try: bool, author: &str) -> Result<T
   if configured {
     checks::hold_arriving(root, &other.root.display().to_string())?;
   }
+  // What is taken in is said before the files say it: killed in between, the next taking finds out
+  // which of the two it came to.
+  let comes_to = crate::manifest::apply(&mut store, files, &changes)?;
+  let line = [Some(state), Some(before), comes_to].map(|id| hex(&id.unwrap_or_default())).join(" ");
+  crate::write_whole(&pending_file(&ws), format!("{line} {}\n", said_as(&other.root)))?;
+  crate::limits::die_at("take-pending");
   let taken = match workspace::take_changes(&mut store, &mut ws, changes, author, "take") {
     Ok(taken) => taken,
     Err(why) => {
@@ -124,12 +136,52 @@ pub fn take(root: &Path, other: &Path, only_try: bool, author: &str) -> Result<T
       if configured && !workspace::taking(&ws).exists() {
         checks::let_go_of_arriving(root);
       }
+      if !workspace::taking(&ws).exists() {
+        let _ = std::fs::remove_file(pending_file(&ws));
+      }
       return Err(why);
     }
   };
+  crate::limits::die_at("take-written");
   note_taken(&ws, &other, &taken)?;
+  std::fs::remove_file(pending_file(&ws)).map_err(|e| format!("cannot remove {}: {e}", pending_file(&ws).display()))?;
   let held = if configured { checks::arrived(root) } else { None };
   Ok(Taken::Passed { state, run, paths, before: Some(before), held })
+}
+
+/// What is being taken in, from before the first file is written until it is noted as in: `<their
+/// state> <the state here before> <the tree the two come to> <their directory, as hex>`.
+fn pending_file(ws: &Workspace) -> PathBuf {
+  ws.root.join(META).join("take-pending")
+}
+
+/// Note a taking that was killed before it was noted, where it got as far as the files: a state
+/// recorded since then is what the two come to. Where none is, it did not, and nothing is noted.
+fn settle_pending(ws: &Workspace, store: &mut Store) -> Result<()> {
+  let Ok(text) = std::fs::read_to_string(pending_file(ws)) else { return Ok(()) };
+  let id = |text: &str| unhex(text).and_then(|bytes| Id::try_from(bytes).ok());
+  let fields: Vec<&str> = text.split_whitespace().collect();
+  if let [state, before, comes_to, whose] = fields[..]
+    && let (Some(state), Some(comes_to), Some(root)) = (id(state), id(comes_to), unhex(whose))
+  {
+    let log = ws.operations();
+    let since = log.iter().rposition(|(_, _, id)| id == before).map_or(&log[..0], |at| &log[at + 1..]);
+    let mut into = None;
+    for recorded in since.iter().filter_map(|(_, _, recorded)| id(recorded)) {
+      if store.kind_of(&recorded)? == Some(Kind::Commit) && root_of(store, &recorded)?.unwrap_or_default() == comes_to {
+        into = Some(recorded);
+        break;
+      }
+    }
+    let root = PathBuf::from(std::ffi::OsString::from_vec(root));
+    // The other may be gone by now: what came from it is then met by the commit both have.
+    if let Some(into) = into
+      && let Ok(other) = Workspace::open(&root).and_then(|ws| Other::with(root, ws, state))
+    {
+      note_taken(ws, &other, &into)?;
+    }
+  }
+  std::fs::remove_file(pending_file(ws)).map_err(|e| format!("cannot remove {}: {e}", pending_file(ws).display()))
 }
 
 /// The workspace, with Git's moves taken in.
@@ -241,7 +293,8 @@ fn together(ws: &Workspace, store: &mut Store, here: &Id, other: &mut Other) -> 
   let (mut clash, mut outside) = (Vec::new(), Vec::new());
   for path in paths {
     let their = at(&mut other.store, their_root, &path)?.filter(|e| !e.is_dir());
-    let ours = at(store, our_root, &path)?;
+    // A directory is what its files are, and those are asked about each by its own path.
+    let ours = at(store, our_root, &path)?.filter(|e| !e.is_dir());
     if ours == their {
       continue;
     }
@@ -305,6 +358,13 @@ fn together(ws: &Workspace, store: &mut Store, here: &Id, other: &mut Other) -> 
     return Err(format!(
       "outside the directories this workspace has, and so not to be tried here: {}. Nothing was run or touched",
       outside.join(", ")
+    ));
+  }
+  let closed = workspace::closed_on_the_way(ws, changes.iter().map(|(path, _)| path.as_slice()));
+  if !closed.is_empty() {
+    return Err(format!(
+      "these directories may not be written in, and something in them would change: {}. Nothing was run or touched: let them be written in (`chmod u+w`) and take it again",
+      closed.join(", ")
     ));
   }
   for entry in changes.iter().filter_map(|(_, entry)| *entry).filter(|e| e.mode != MODE_GITLINK) {
@@ -592,8 +652,10 @@ fn still_in(whose: &mut Store, state: &Id, met: &Id, holder: &mut Store, at: &Id
 /// when this returns. `None` where the files copied were no longer those of the tree `files`.
 fn tried(root: &Path, files: Option<Id>, changes: &[Change], config: &Config, logs: &Path, author: &str) -> Result<Option<Run>> {
   let (parent, own) = copies_of(root)?;
-  let copy = Copy(parent.join(format!("{own}{}", std::process::id())));
-  workspace::fork_to_try(root, &copy.0)?;
+  let dir = parent.join(format!("{own}{}", std::process::id()));
+  workspace::fork_to_try(root, &dir)?;
+  // Only what was made here is removed: a fork refused, for something that stands there, made nothing.
+  let copy = Copy(dir);
   {
     let _held = workspace::lock(&copy.0)?;
     let mut ws = Workspace::open(&copy.0)?;
@@ -649,6 +711,12 @@ fn remove_copy(dir: &Path) {
 
 /// Remove the copies takings that were killed left beside the workspace, the half-made ones too.
 fn clear_dead(root: &Path) {
+  // And what the conditions said in takings before this one: it is kept until the next.
+  for entry in std::fs::read_dir(checks::logs_of_takes(root)).into_iter().flatten().flatten() {
+    if entry.file_name().to_str().and_then(|pid| pid.parse::<u32>().ok()).is_some_and(workspace::process_gone) {
+      let _ = std::fs::remove_dir_all(entry.path());
+    }
+  }
   let Ok((parent, own)) = copies_of(root) else { return };
   for entry in std::fs::read_dir(&parent).into_iter().flatten().flatten() {
     let name = entry.file_name();

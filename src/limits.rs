@@ -521,7 +521,12 @@ pub fn watch_the_clock(what: &str) {
 /// `undo-written`, `undo-head`), so that the implementation can be run to each place the design
 /// says a kill may come, and held to what the design says is left. Nothing else reads it.
 pub fn die_at(point: &str) {
-  if std::env::var_os("NV_DIE_AT").is_some_and(|at| at == point) {
+  use std::sync::atomic::{AtomicU32, Ordering};
+  static MET: AtomicU32 = AtomicU32::new(0);
+  let Some(at) = std::env::var("NV_DIE_AT").ok() else { return };
+  // `point:3`: the third time it is met.
+  let (name, nth) = at.rsplit_once(':').and_then(|(name, n)| Some((name, n.parse::<u32>().ok()?))).unwrap_or((&at, 1));
+  if name == point && MET.fetch_add(1, Ordering::Relaxed) + 1 == nth {
     // SAFETY: a signal to this process itself.
     unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
   }

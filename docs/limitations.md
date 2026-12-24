@@ -1749,6 +1749,8 @@
 - What each took in is kept in `.nv/taken`, the last 32 of each workspace,
   by the directory it was in: one that moved is met again by the commit both
   have, and what it changed twice then meets itself and is refused.
+- A taking killed after the files were written and before it was noted is noted
+  by the next one, where the other workspace is still where it was.
 - Two that each took in a third's work at different times, and never each
   other's, have only the commit in common for it: where the third changed a
   line twice, the two meet there and the taking is refused, with nothing

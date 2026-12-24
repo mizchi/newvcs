@@ -554,7 +554,7 @@ to before it, in … ms
   kill left behind is removed by the next `nv take`. With `--try` it stops
   there and only says how it went. Exit 1 is conditions that did not pass,
   or files written here while they ran; what a condition said is in
-  `.nv/checks/take/<name>.log`.
+  `.nv/checks/take/<pid>/<name>.log` until the next `nv take`.
 - **Changes that meet are refused, with nothing run** (exit 2), naming the
   files. A sync leaves both versions to settle, because the ref has to be
   caught up with; nobody has to take a checkpoint in.

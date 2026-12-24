@@ -261,8 +261,9 @@ fn files_changed_here_while_the_conditions_ran_are_not_what_passed() {
 
 #[test]
 fn a_take_killed_is_finished_by_the_next_and_its_copy_is_removed() {
-  for point in ["take-tried", "take-file", "take-head"] {
-    let dir = two(&format!("killed-{point}"));
+  // In the copy, which has the three files written first, and then here.
+  for point in ["take-file", "take-head", "take-tried", "take-pending", "take-file:4", "take-file:6", "take-head:2", "take-written"] {
+    let dir = two(&format!("killed-{}", point.replace(':', "-")));
     ok(&dir, THEIRS);
     ok(&dir, "echo mine > mine/my.part");
     let (code, _) = code_of(&dir, &format!("NV_DIE_AT={point} $NV take mine theirs 2>&1"));
@@ -272,6 +273,78 @@ fn a_take_killed_is_finished_by_the_next_and_its_copy_is_removed() {
     assert_eq!(beside(&dir), "", "{point}");
     assert!(!ok(&dir, "$NV checkpoint mine 2>&1").contains("cut short"));
   }
+}
+
+/// Killed once the files were written and before what was taken in was noted: the next checkpoint
+/// is still merged from the one that is here. And conditions that came with it wait to be read,
+/// without keeping what was cut short from being finished.
+#[test]
+fn what_a_killed_take_left_is_known_for_what_it_is() {
+  for (point, alone) in [("take-file:5", "take-file:2"), ("take-head:2", "take-head:2"), ("take-written", "take-written")] {
+    let dir = two(&format!("killed-noted-{}", point.replace(':', "-")));
+    ok(&dir, THEIRS);
+    ok(&dir, "cd mine && perl -pi -e 's/^9$/nine/' a.txt");
+    assert_ne!(code_of(&dir, &format!("NV_DIE_AT={point} $NV take mine theirs 2>&1")).0, 0);
+    ok(&dir, "cd theirs && perl -pi -e 's/^two$/TWO/' a.txt && $NV checkpoint . 2>&1");
+    let said = ok(&dir, "$NV take mine theirs 2>&1");
+    assert_eq!(ok(&dir, "sed -n '2p;9p' mine/a.txt | tr '\\n' ' '"), "TWO nine", "{point}: {said}");
+    // What came is an `nv.toml`: finished all the same, and held.
+    let dir = two(&format!("killed-held-{}", point.replace(':', "-")));
+    ok(&dir, "cd theirs && printf '[checks.few]\nrun = \"touch ../ran-theirs\"\n' > nv.toml && $NV checkpoint . 2>&1 && rm ../ran-theirs");
+    assert_ne!(code_of(&dir, &format!("NV_DIE_AT={alone} $NV take mine theirs 2>&1")).0, 0);
+    let (code, said) = code_of(&dir, "$NV take mine theirs 2>&1");
+    assert!(code == 2 && said.contains("nv trust"), "{point}: {code} {said}");
+    assert_eq!(beside(&dir), "", "{point}");
+    assert!(!dir.join("ran-theirs").exists());
+    ok(&dir, "$NV trust mine && $NV checkpoint mine 2>&1");
+  }
+  // Killed before anything was written, nothing is taken for what is here.
+  let dir = two("killed-before");
+  ok(&dir, THEIRS);
+  ok(&dir, "cd mine && perl -pi -e 's/^9$/nine/' a.txt");
+  assert_ne!(code_of(&dir, "NV_DIE_AT=take-pending $NV take mine theirs 2>&1").0, 0);
+  ok(&dir, "$NV take mine theirs 2>&1");
+  assert_eq!(ok(&dir, "sed -n '2p;9p' mine/a.txt | tr '\\n' ' '; ls mine/*.part"), "two nine mine/their.part");
+}
+
+/// A directory made a file on the other side, and a file made a directory, with nothing here in
+/// the way; and with something.
+#[test]
+fn a_directory_and_a_file_change_places() {
+  let dir = two("places");
+  ok(&dir, "cd mine && mkdir d && echo x > d/x && echo f > f && $NV commit . both --no-checks && rm -rf ../theirs && $NV fork . ../theirs");
+  ok(&dir, "cd theirs && rm -r d f && echo d > d && mkdir f && echo y > f/y && $NV checkpoint . 2>&1");
+  ok(&dir, "$NV fork mine edited && echo mine > edited/d/mine && $NV fork mine changed && echo mine > changed/f");
+  ok(&dir, "$NV take mine theirs 2>&1");
+  assert_eq!(ok(&dir, "cat mine/d mine/f/y"), "d\ny");
+  for (of, names) in [("edited", "d"), ("changed", "f")] {
+    let was = files(&dir, of);
+    let (code, said) = code_of(&dir, &format!("$NV take {of} theirs 2>&1"));
+    assert!(code == 2 && said.contains(&format!("not to be merged: {names}")), "{of}: {code} {said}");
+    assert_eq!(files(&dir, of), was);
+  }
+}
+
+/// What stands where the copy would go is not nv's to remove.
+#[test]
+fn a_directory_in_the_place_of_the_copy_is_left_alone() {
+  let dir = two("place");
+  ok(&dir, THEIRS);
+  // The number of the process is known before nv is: `exec` keeps the shell's.
+  let (code, said) = code_of(&dir, "sh -c 'mkdir .mine.nv-take-$$ && echo kept > .mine.nv-take-$$/file && exec $NV take mine theirs' 2>&1");
+  assert_eq!(code, 2, "{said}");
+  assert_eq!(ok(&dir, "cat .mine.nv-take-*/file"), "kept");
+}
+
+/// A directory of the tree that may not be written in: said before anything is run or written.
+#[test]
+fn a_directory_that_may_not_be_written_in_is_named_first() {
+  let dir = two("closed");
+  ok(&dir, "cd mine && mkdir d && echo x > d/x && echo y > d/y && $NV commit . d --no-checks && rm -rf ../theirs && $NV fork . ../theirs");
+  ok(&dir, "cd theirs && rm d/x && $NV checkpoint . 2>&1 && chmod a-w ../mine/d");
+  let said = not_taken(&dir, "$NV take mine theirs 2>&1", 2, "may not be written in");
+  assert!(!said.contains("few"), "{said}");
+  ok(&dir, "chmod u+w mine/d && $NV take mine theirs 2>&1 && test ! -e mine/d/x");
 }
 
 /// Workspaces on one store, which is in neither, and workspaces that share nothing but history.

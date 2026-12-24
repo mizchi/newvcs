@@ -6993,6 +6993,42 @@ impl Restored {
   }
 }
 
+/// Whether something can neither be made in a directory nor removed from it, or it cannot be listed.
+fn closed_to_writes(dir: &Path) -> bool {
+  use std::os::unix::fs::PermissionsExt;
+  // Listed is not gone into: one that may be read and not searched stopped a restore half-way
+  // (fifteenth round). What its mode says, and what the system says this process may do.
+  let may = |how| {
+    std::ffi::CString::new(dir.as_os_str().as_bytes()).is_ok_and(|c| {
+      // SAFETY: a path that is a C string for as long as the call.
+      unsafe { libc::access(c.as_ptr(), how) == 0 }
+    })
+  };
+  std::fs::read_dir(dir).is_err()
+    || std::fs::metadata(dir).is_ok_and(|meta| meta.permissions().mode() & 0o300 != 0o300)
+    || !may(libc::W_OK | libc::X_OK)
+}
+
+/// The directories of the workspace that writing these paths, or removing them, would have to
+/// write in, and may not.
+pub(crate) fn closed_on_the_way<'a>(ws: &Workspace, paths: impl Iterator<Item = &'a [u8]>) -> Vec<String> {
+  let mut asked: std::collections::HashMap<PathBuf, bool> = Default::default();
+  for path in paths {
+    let full = ws.root.join(to_path(path));
+    let dirs = full.ancestors().skip(1).take_while(|dir| dir.starts_with(&ws.root));
+    if let Some(dir) = dirs.into_iter().find(|dir| std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir())) {
+      asked.entry(dir.to_path_buf()).or_insert_with(|| closed_to_writes(dir));
+    }
+  }
+  let mut closed: Vec<String> = asked
+    .into_iter()
+    .filter(|(_, closed)| *closed)
+    .map(|(dir, _)| dir.strip_prefix(&ws.root).map_or_else(|_| dir.display().to_string(), |under| format!("{}/", under.display())))
+    .collect();
+  closed.sort();
+  closed
+}
+
 /// Make the files what they were at `target`, a snapshot or a commit.
 ///
 /// What is on disk is recorded first, so going back loses nothing: the state
@@ -7540,20 +7576,7 @@ fn restore_noted_as(
         if !meta.is_dir() {
           break;
         }
-        let closed = *unlistable.entry(dir.to_path_buf()).or_insert_with(|| {
-          use std::os::unix::fs::PermissionsExt;
-          // Listed is not gone into: one that may be read and not searched stopped a restore half-way
-          // (fifteenth round). What its mode says, and what the system says this process may do.
-          let may = |how| {
-            std::ffi::CString::new(dir.as_os_str().as_bytes()).is_ok_and(|c| {
-              // SAFETY: a path that is a C string for as long as the call.
-              unsafe { libc::access(c.as_ptr(), how) == 0 }
-            })
-          };
-          std::fs::read_dir(dir).is_err()
-            || std::fs::metadata(dir).is_ok_and(|meta| meta.permissions().mode() & 0o300 != 0o300)
-            || !may(libc::W_OK | libc::X_OK)
-        });
+        let closed = *unlistable.entry(dir.to_path_buf()).or_insert_with(|| closed_to_writes(dir));
         if closed {
           closed_dirs.push(dir.strip_prefix(&ws.root).unwrap_or(dir).as_os_str().as_bytes().to_vec());
         }

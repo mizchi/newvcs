@@ -226,7 +226,7 @@ pub fn trust(root: &Path) -> Result<Vec<String>> {
 /// The conditions a recorded state declares: its own `nv.toml`, as the store has it; where it has
 /// none, one the workspace keeps out of what it records (ignored), as it is on disk. Without
 /// either, none, and no commits either.
-fn declared_by(root: &Path, store: &mut Store, state: &Id) -> Result<Config> {
+pub(crate) fn declared_by(root: &Path, store: &mut Store, state: &Id) -> Result<Config> {
   let unrecorded = || Ok(load(root)?.unwrap_or_default());
   let Some(tree) = root_of(store, state)? else { return unrecorded() };
   let Some(entry) = crate::manifest::lookup(store, tree, FILE.as_bytes())?.filter(|e| !e.is_dir()) else { return unrecorded() };
@@ -633,8 +633,9 @@ fn note_passed(root: &Path, config: &Config, state: &Id) -> Result<()> {
   crate::write_whole(&runs_dir(root).join("passed"), hex(state))
 }
 
-/// Where what the conditions said of a state taken in from another workspace is kept.
-pub(crate) fn logs_of_a_take(root: &Path) -> PathBuf {
+/// Where what the conditions said of states taken in from other workspaces is kept, in a directory
+/// for each taking, by its process.
+pub(crate) fn logs_of_takes(root: &Path) -> PathBuf {
   runs_dir(root).join("take")
 }
 
