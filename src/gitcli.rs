@@ -104,6 +104,17 @@ fn bad_revision(name: &str, failed: Fail) -> Fail {
   }
 }
 
+/// What `ls-tree` says of a name that is no revision, or of a path its revision does not have: one
+/// thing for both (mizchi/newvcs#58: nv said what `rev-parse` says).
+fn no_such_object(name: &str, failed: Fail) -> Fail {
+  let unknown = failed.message.starts_with("fatal: ambiguous argument") && failed.message.contains("unknown revision");
+  if failed.code == 128 && (unknown || failed.message.starts_with("fatal: path '")) {
+    Fail { code: 128, message: format!("fatal: Not a valid object name {name}") }
+  } else {
+    failed
+  }
+}
+
 fn unsupported<T>(what: impl std::fmt::Display) -> Res<T> {
   // `what` is a command line, or one whose own closing mark is followed by words about it.
   let what = what.to_string();
@@ -4609,6 +4620,25 @@ fn add(mut repo: Repo, args: &[&str]) -> Res<i32> {
       break;
     }
   }
+  // Where the file system folds case, a name spelt as neither the disk nor the index has it is
+  // there, and is not what Git's walk finds: it matches nothing, and Git says nothing of it
+  // (mizchi/newvcs#64: `add .GITMODULES` of a link `.gitmodules` was refused). Its directories
+  // are opened as they are spelt, so only its last part counts.
+  if workspace::names_fold(&repo.ws) {
+    let otherwise_spelt = |path: &Vec<u8>| {
+      let last = |path: &[u8]| path.rsplit(|&b| b == b'/').next().map(<[u8]>::to_vec);
+      // (A name with other letters than ASCII's may only be composed otherwise, which Git evens out.)
+      path.is_ascii()
+        && !path.is_empty()
+        && !known.iter().any(|k| under(std::slice::from_ref(path), k))
+        && workspace::spelt_on_disk(&repo.ws.root, path).is_some_and(|spelt| last(&spelt) != last(path))
+    };
+    let passed_over: Vec<&str> = paths.iter().zip(&given).filter(|(path, _)| otherwise_spelt(path)).map(|(_, arg)| *arg).collect();
+    if !passed_over.is_empty() {
+      let rest: Vec<&str> = args.iter().copied().filter(|arg| !passed_over.contains(arg)).collect();
+      return if positional("add", &rest).is_empty() { Ok(0) } else { add(repo, &rest) };
+    }
+  }
   // Only what was named is looked at: adding a file does not walk the tree. A pattern is looked
   // for under the directory its beginning names, which for `*.rs` is all of it.
   let looked: Vec<Vec<u8>> = paths.iter().cloned().chain(patterns.iter().map(Pattern::root)).collect();
@@ -7306,8 +7336,8 @@ fn blame_configured(root: &Path) -> Res<(bool, bool)> {
   Ok((on("showemail"), on("blankboundary")))
 }
 
-/// `blame [-L <range>] <file>`, `blame [-L <range>] <rev> [--] <file>`: for each line (of the
-/// range, with `-L`), the commit that last changed it. As Git does without `-M` or `-C`: a
+/// `blame [-L <range>]... <file>`, `blame [-L <range>]... <rev> [--] <file>`: for each line (of the
+/// ranges, with `-L`), the commit that last changed it. As Git does without `-M` or `-C`: a
 /// commit's lines that a parent has, by a diff of the two, are that parent's to answer for, the
 /// first parent first; a parent with the very same file takes them all. A parent without the file
 /// answers under the name it had there when the commit moved it (`moved_to`), as Git's default
@@ -7325,9 +7355,6 @@ fn blame(mut repo: Repo, args: &[&str]) -> Res<i32> {
       "-L" => ranges.extend(it.next().copied()),
       _ => {}
     }
-  }
-  if ranges.len() > 1 {
-    return unsupported("blame` with more than one `-L");
   }
   let (revisions, paths) = if has(args, "--") {
     revisions_and_paths(&repo, "blame", args)?
@@ -7382,12 +7409,11 @@ fn blame(mut repo: Repo, args: &[&str]) -> Res<i32> {
   };
   let text = read(&mut repo.store, &blob)?;
   let count = textdiff::lines(&text).len();
-  // The lines shown, from 0, the last not included: all of them, or those `-L` names. Git reads
-  // the range once it has the file, so a file that is not there is said before a range that is wrong.
-  let (first, end) = match ranges.first() {
-    Some(spec) => blame_range(spec, count, &shown_path)?,
-    None => (0, count),
-  };
+  // The lines shown, from 0, the last not included: all of them, or those each `-L` names, in the
+  // order of the file and once each. Git reads the ranges once it has the file, so a file that is
+  // not there is said before a range that is wrong.
+  let ranges = blame_ranges(&repo, &ranges, &text, &path, &shown_path)?;
+  let end = ranges.last().map_or(0, |range| range.1);
   // Each commit and name still to answer: its file, and its lines as (line of the file blamed,
   // line here).
   let mut pending: Suspects = Default::default();
@@ -7414,7 +7440,7 @@ fn blame(mut repo: Repo, args: &[&str]) -> Res<i32> {
     }
     Ok(())
   };
-  hand(&mut repo.store, &mut queue, &mut pending, (start, path.clone()), blob, (first..end).map(|n| (n, n)).collect())?;
+  hand(&mut repo.store, &mut queue, &mut pending, (start, path.clone()), blob, shown_lines(&ranges).map(|n| (n, n)).collect())?;
   while let Some((_, _, commit, file)) = queue.pop() {
     let Some((blob, mut lines)) = pending.remove(&(commit, file.clone())) else { continue };
     let parents = Commit::parents_of(&mut repo.store, &commit)?;
@@ -7501,9 +7527,11 @@ fn blame(mut repo: Repo, args: &[&str]) -> Res<i32> {
   let digits = end.to_string().len();
   // A column for a boundary's `^` is kept only where a line shown is from one and is not left
   // blank (Git 2.56; Git 2.43 kept it always). A boundary left blank is as wide as the others.
-  let marked = !blank_boundary && blamed[first..end].iter().flatten().any(|(_, _, root)| *root);
+  let marked = !blank_boundary && blamed.iter().flatten().any(|(_, _, root)| *root);
   let mut written = Vec::new();
-  for (n, line) in textdiff::lines(&text).into_iter().enumerate().take(end).skip(first) {
+  let all = textdiff::lines(&text);
+  for n in shown_lines(&ranges) {
+    let line = all[n];
     let Some((id, file, root)) = &blamed[n] else { return Err("a line was left to no commit".to_string().into()) };
     let (oid, name, when) = &said[id];
     let hash = match *root {
@@ -7528,89 +7556,228 @@ fn blame(mut repo: Repo, args: &[&str]) -> Res<i32> {
   Ok(0)
 }
 
-/// The lines one `-L` of `blame` names in a file of `lines` lines, from 0 and the last not
-/// included, read as Git 2.43 reads a range of numbers (`line-range.c`, `builtin/blame.c`):
-/// `<start>,<end>`, `<start>,+<count>`, `<start>,-<count>` (the lines that end at `<start>`),
-/// either side left out (from the first line, to the last), an end before the start (the two
-/// swapped), an end past the last line (the last line). Numbers are read as C's `strtol` reads
-/// them, spaces and a sign before the digits included. A regular expression and `:<funcname>`
-/// are refused as not spoken.
-fn blame_range(spec: &str, lines: usize, path: &str) -> Res<(usize, usize)> {
-  // `strtol`: spaces, a sign, digits; and what comes after them. None where there are no digits.
-  fn number(text: &str) -> Option<(i64, &str)> {
-    let text = text.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);
-    let (negative, unsigned) = match text.as_bytes().first() {
-      Some(b'-') => (true, &text[1..]),
-      Some(b'+') => (false, &text[1..]),
-      _ => (false, text),
-    };
-    let digits = unsigned.bytes().take_while(u8::is_ascii_digit).count();
-    if digits == 0 {
-      return None;
-    }
-    let value = unsigned[..digits].bytes().fold(0i64, |n, d| n.saturating_mul(10).saturating_add(i64::from(d - b'0')));
-    Some((if negative { -value } else { value }, &unsigned[digits..]))
+/// The lines of these ranges, each from 0 and the last not included.
+fn shown_lines(ranges: &[(usize, usize)]) -> impl Iterator<Item = usize> + '_ {
+  ranges.iter().flat_map(|(first, end)| *first..*end)
+}
+
+/// The file a `-L` is read against, as Git's `line-range.c` sees it: its bytes with a zero after
+/// them, which is where a search ends, and where each line starts.
+struct Lined {
+  /// The bytes up to the first zero among them, ended by one: what a search goes over.
+  text: Vec<u8>,
+  /// Where each line starts, and last where the file ends.
+  at: Vec<usize>,
+}
+
+impl Lined {
+  fn lines(&self) -> i64 {
+    self.at.len() as i64 - 1
   }
-  let invalid = |n: i64| fatal(128, format!("fatal: -L invalid line number: {n}"));
-  if spec.starts_with(':') || spec.starts_with("^:") {
-    return unsupported(format_args!("blame -L {spec}` (a function's lines"));
+
+  /// What a search from this byte on goes over: up to the first zero after it.
+  fn from(&self, at: usize) -> &std::ffi::CStr {
+    std::ffi::CStr::from_bytes_until_nul(&self.text[at..]).unwrap_or_default()
   }
-  let regex = || unsupported(format_args!("blame -L {spec}` (a range found by a regular expression"));
-  // Git's start and end, from 1; 0 where the range leaves one out.
-  let (mut start, mut end) = (0i64, 0i64);
+
+  /// Whether a line is one a function starts at, where no driver says otherwise (`match_funcname`).
+  fn starts_a_function(&self, from: usize) -> bool {
+    self.text[from..].first().is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'_' | b'$'))
+  }
+}
+
+/// C's `strtol`: spaces, a sign, digits; and what comes after them. `None` where there are no digits.
+fn strtol(text: &str) -> Option<(i64, &str)> {
+  let text = text.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);
+  let (negative, unsigned) = match text.as_bytes().first() {
+    Some(b'-') => (true, &text[1..]),
+    Some(b'+') => (false, &text[1..]),
+    _ => (false, text),
+  };
+  let digits = unsigned.bytes().take_while(u8::is_ascii_digit).count();
+  if digits == 0 {
+    return None;
+  }
+  let value = unsigned[..digits].bytes().fold(0i64, |n, d| n.saturating_mul(10).saturating_add(i64::from(d - b'0')));
+  Some((if negative { -value } else { value }, &unsigned[digits..]))
+}
+
+/// A pattern as the C library takes it.
+fn compiled(pattern: &str) -> Result<crate::posix::Regex, String> {
+  // An argument has no zero in it.
+  let pattern = std::ffi::CString::new(pattern).map_err(|e| e.to_string())?;
+  crate::posix::Regex::new(&pattern)
+}
+
+/// One side of a range, read as Git's `parse_loc` reads it: the line it names, from 1 (`None`
+/// where it names none), and what comes after it. `begin` is, for a start, the line a search goes
+/// from, below zero; for an end, the line after the start.
+fn blame_side<'a>(spec: &'a str, file: &Lined, mut begin: i64) -> Res<(Option<i64>, &'a str)> {
   let mut rest = spec;
-  if let Some((n, after)) = number(rest) {
+  // An end of `+<count>` or `-<count>` counts from the start.
+  if begin >= 1
+    && let Some(&sign @ (b'+' | b'-')) = rest.as_bytes().first()
+  {
+    let Some((n, after)) = strtol(&rest[1..]) else { return Ok((None, rest)) };
+    if n == 0 {
+      return fatal(128, "fatal: -L invalid empty range");
+    }
+    let n = if sign == b'-' { n.saturating_neg() } else { n };
+    return Ok((Some(if n > 0 { begin.saturating_add(n) - 2 } else { begin.saturating_add(n).max(1) }), after));
+  }
+  if let Some((n, after)) = strtol(rest) {
     if n <= 0 {
-      return invalid(n);
+      return fatal(128, format!("fatal: -L invalid line number: {n}"));
     }
-    (start, rest) = (n, after);
-  } else {
-    // A `^` before the start is taken whatever follows; before a `/`, it anchors a search.
-    rest = rest.strip_prefix('^').unwrap_or(rest);
-    if rest.starts_with('/') {
-      return regex();
-    }
+    return Ok((Some(n), after));
   }
-  if let Some(after) = rest.strip_prefix(',') {
-    rest = after;
-    // An end of `+<count>` or `-<count>` counts from the start (from the first line where none was given).
-    let from = start + 1;
-    match rest.as_bytes().first() {
-      Some(&sign @ (b'+' | b'-')) => {
-        if let Some((n, after)) = number(&rest[1..]) {
-          if n == 0 {
-            return fatal(128, "fatal: -L invalid empty range");
-          }
-          let n = if sign == b'-' { n.saturating_neg() } else { n };
-          end = if n > 0 { from.saturating_add(n) - 2 } else { (from + n).max(1) };
-          rest = after;
-        }
+  if begin < 0 {
+    // A `^` before the start is taken whatever follows; before a `/`, the search is from the top.
+    begin = match rest.strip_prefix('^') {
+      Some(after) => {
+        rest = after;
+        1
       }
-      _ => {
-        if let Some((n, after)) = number(rest) {
-          if n <= 0 {
-            return invalid(n);
-          }
-          (end, rest) = (n, after);
-        } else if rest.starts_with('/') {
-          return regex();
-        }
+      None => -begin,
+    };
+  }
+  let Some(pattern) = rest.strip_prefix('/') else { return Ok((None, rest)) };
+  // Up to the next `/` with no backslash before it. One that is not there is no pattern.
+  let bytes = pattern.as_bytes();
+  let mut end = 0;
+  while end < bytes.len() && bytes[end] != b'/' {
+    end += if bytes[end] == b'\\' { 2 } else { 1 };
+  }
+  if end >= bytes.len() {
+    return Ok((None, rest));
+  }
+  let (pattern, after) = (&pattern[..end], &pattern[end + 1..]);
+  begin -= 1;
+  let from = file.at[usize::try_from(begin).unwrap_or(0).min(file.at.len() - 1)];
+  let found = compiled(pattern).and_then(|regex| regex.find(file.from(from)));
+  let at = match found {
+    Ok((at, _)) => from + at,
+    Err(why) => return fatal(128, format!("fatal: -L parameter '{pattern}' starting at line {}: {why}", begin + 1)),
+  };
+  // The line the match starts in; past the last line, the one after it.
+  let line = file.at[1..].iter().position(|next| at < *next).map_or(file.lines() + 1, |line| line as i64 + 1);
+  Ok((Some(line), after))
+}
+
+/// The lines `:<name>` names, read as Git's `parse_range_funcname` reads it: from the first line
+/// that starts a function and matches, to the next that starts one. `None` where nothing is named.
+fn blame_function(spec: &str, file: &Lined, mut anchor: i64) -> Res<Option<(i64, i64)>> {
+  let spec = match spec.strip_prefix('^') {
+    Some(after) => {
+      anchor = 1;
+      after
+    }
+    None => spec,
+  };
+  let pattern = spec.strip_prefix(':').unwrap_or(spec);
+  let bytes = pattern.as_bytes();
+  let mut end = 0;
+  while end < bytes.len() && bytes[end] != b':' {
+    end += if bytes[end] == b'\\' && end + 1 < bytes.len() { 2 } else { 1 };
+  }
+  // Nothing named, or something after a second `:`, is no range.
+  if end == 0 || end < bytes.len() {
+    return Ok(None);
+  }
+  let regex = match compiled(pattern) {
+    Ok(regex) => regex,
+    Err(why) => return fatal(128, format!("fatal: -L parameter '{pattern}': {why}")),
+  };
+  anchor -= 1;
+  let mut from = file.at[usize::try_from(anchor).unwrap_or(0).min(file.at.len() - 1)];
+  let begin = loop {
+    let rest = file.from(from).to_bytes();
+    let found = if rest.is_empty() { None } else { regex.find(file.from(from)).ok() };
+    let Some((at, to)) = found else {
+      return fatal(128, format!("fatal: -L parameter '{pattern}' starting at line {}: no match", anchor + 1));
+    };
+    // The lines the match is in: from where the first starts, to after the last.
+    let start = rest[..at].iter().rposition(|&b| b == b'\n').map_or(0, |nl| nl + 1);
+    let stop = rest[to..].iter().position(|&b| b == b'\n').map_or(rest.len(), |nl| to + nl + 1);
+    if start < stop && file.starts_a_function(from + start) {
+      break file.at.iter().position(|&line| line >= from + start).unwrap_or(file.at.len() - 1);
+    }
+    from += stop;
+  };
+  let lines = file.at.len() - 1;
+  if begin >= lines {
+    return fatal(128, format!("fatal: -L parameter '{pattern}' matches at EOF"));
+  }
+  let end = (begin + 1..lines).find(|&line| file.starts_a_function(file.at[line])).unwrap_or(lines);
+  Ok(Some((begin as i64 + 1, end as i64)))
+}
+
+/// The lines the `-L`s of `blame` name in a file, each range from 0 and the last not included, in
+/// the order of the file, those that meet as one: read as Git reads them (`line-range.c`,
+/// `builtin/blame.c`). `<start>,<end>`, `<start>,+<count>`, `<start>,-<count>` (the lines that end
+/// at `<start>`), either side left out (from the first line, to the last), an end before the start
+/// (the two swapped), an end past the last line (the last line); either side a `/<pattern>/`, the
+/// first line from there on that matches; and `:<name>`, a function's lines. A search goes on from
+/// the line after the range before it, or from the top after a `^`. A function's lines in a file
+/// the attributes give a diff driver are refused: which lines start one is the driver's to say.
+fn blame_ranges(repo: &Repo, specs: &[&str], text: &[u8], path: &[u8], shown: &str) -> Res<Vec<(usize, usize)>> {
+  let mut at = vec![0];
+  for line in textdiff::lines(text) {
+    at.push(at.last().copied().unwrap_or(0) + line.len());
+  }
+  let count = at.len() - 1;
+  if specs.is_empty() {
+    return Ok(vec![(0, count)]);
+  }
+  let mut file = Lined { text: text.to_vec(), at };
+  file.text.push(0);
+  let lines = file.lines();
+  let mut ranges: Vec<(usize, usize)> = Vec::new();
+  let mut anchor = 1;
+  for spec in specs {
+    let from = if anchor > lines { lines + 1 } else { anchor };
+    let usage = || fatal(129, "usage: git blame [<options>] [<rev-opts>] [<rev>] [--] <file>");
+    let (start, end) = if spec.starts_with(':') || spec.starts_with("^:") {
+      if let Some(driver) = crate::drivers::diff_driver(&repo.ws.root, &repo.store.dir, path) {
+        return unsupported(format_args!("blame -L {spec}` (a function's lines, in a file whose diff driver is `{driver}`)"));
       }
+      match blame_function(spec, &file, from)? {
+        Some((start, end)) => (start, end),
+        None => return usage(),
+      }
+    } else {
+      let (start, mut rest) = blame_side(spec, &file, -from)?;
+      let mut start = start.unwrap_or(0);
+      let mut end = 0;
+      if let Some(after) = rest.strip_prefix(',') {
+        let (found, after) = blame_side(after, &file, start.saturating_add(1))?;
+        (end, rest) = (found.unwrap_or(0), after);
+      }
+      if !rest.is_empty() {
+        return usage();
+      }
+      if start != 0 && end != 0 && end < start {
+        std::mem::swap(&mut start, &mut end);
+      }
+      (start, end)
+    };
+    if (lines == 0 && (start != 0 || end != 0)) || lines < start {
+      let plural = if lines == 1 { "" } else { "s" };
+      return fatal(128, format!("fatal: file {shown} has only {lines} line{plural}"));
+    }
+    let last = if end < 1 || lines < end { lines } else { end };
+    ranges.push(((start.max(1) - 1) as usize, last as usize));
+    anchor = last + 1;
+  }
+  ranges.sort_unstable();
+  let mut joined: Vec<(usize, usize)> = Vec::new();
+  for (first, end) in ranges {
+    match joined.last_mut() {
+      Some(before) if first <= before.1 => before.1 = before.1.max(end),
+      _ => joined.push((first, end)),
     }
   }
-  if !rest.is_empty() {
-    return fatal(129, "usage: git blame [<options>] [<rev-opts>] [<rev>] [--] <file>");
-  }
-  if start != 0 && end != 0 && end < start {
-    std::mem::swap(&mut start, &mut end);
-  }
-  let count = i64::try_from(lines).unwrap_or(i64::MAX);
-  if (count == 0 && (start != 0 || end != 0)) || count < start {
-    let plural = if count == 1 { "" } else { "s" };
-    return fatal(128, format!("fatal: file {path} has only {count} line{plural}"));
-  }
-  let last = if end < 1 || count < end { count } else { end };
-  Ok(((start.max(1) - 1) as usize, last as usize))
+  Ok(joined)
 }
 
 /// Commits still to answer in a `blame`, each with the name the file had there: its content, and
@@ -8676,7 +8843,7 @@ fn ls_tree(mut repo: Repo, args: &[&str]) -> Res<i32> {
     if repo.gitlink_named(spec).is_some() {
       return fatal(128, "fatal: not a tree object");
     }
-    let id = repo.resolve_any(spec)?;
+    let id = repo.resolve_any(spec).map_err(|f| no_such_object(spec, f))?;
     if repo.store.kind_of(&id)? != Some(Kind::Tree) {
       return fatal(128, "fatal: not a tree object");
     }
@@ -8684,7 +8851,7 @@ fn ls_tree(mut repo: Repo, args: &[&str]) -> Res<i32> {
   } else if is_empty_tree(spec) {
     None
   } else {
-    let commit = repo.resolve(spec)?;
+    let commit = repo.resolve(spec).map_err(|f| no_such_object(spec, f))?;
     root_of(&mut repo.store, &commit)?
   };
   // Run below the top with no path given, Git lists where it was run, with names from there.

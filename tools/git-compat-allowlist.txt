@@ -191,3 +191,5 @@
 190-an-eighty-seventh-round.sh
 191-a-stored-crlf-under-each-line-ending-rule.sh
 192-a-pattern-that-is-also-a-name.sh
+193-blame-ranges-found-by-a-pattern.sh
+194-ls-tree-of-what-is-not-there.sh

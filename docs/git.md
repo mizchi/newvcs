@@ -38,7 +38,7 @@ refused as it was written:
 | `commit` | `-m` (more than once, a paragraph each) `-F <file>` (`-` for standard input) `-a` `-q` `--allow-empty` `--amend` `--no-edit` `--no-verify` (`-n`) |
 | `status` | the long form, `--porcelain`, `--short`, `-b` (`-sb`) |
 | `log` | `--oneline` `--format=` `--pretty=format:` `--pretty=tformat:` `-n`, a revision; the default format. Placeholders: `%H %h %T %t %P %p %s %b %B %an %ae %at %cn %ce %ct %n %%`. `-p` (`--patch`), `--stat`, `--name-only` or `--name-status` for each commit (a merge shows none, as Git's default); `-S <text>`; paths after `--`, or named without it, simplified as Git's default (a merge with the same at those paths as a parent is followed down that parent alone) |
-| `blame` | a file, at a revision (`blame <rev> [--] <file>`): Git's default output. Followed across a commit that moved the whole file, as Git follows it without `-M` or `-C`, with each line's name in a column of its own where any came from another name. `-L` once, a range of numbers: `<start>,<end>`, `<start>,+<count>`, `<start>,-<count>`, `<start>,` (to the end), `,<end>`, read as Git reads them. Not several `-L`, a range found by a regular expression (`/re/`) or a function's (`:<name>`); not a file with changes not committed (`blame HEAD -- <file>` blames it as committed) |
+| `blame` | a file, at a revision (`blame <rev> [--] <file>`): Git's default output. Followed across a commit that moved the whole file, as Git follows it without `-M` or `-C`, with each line's name in a column of its own where any came from another name. `-L`, once or several times: `<start>,<end>`, `<start>,+<count>`, `<start>,-<count>`, `<start>,` (to the end), `,<end>`, either side a pattern (`/re/`, or `^/re/` from the top), or a function's lines (`:<name>`), read as Git reads them; `:<name>` not in a file the attributes give a diff driver (`diff=<name>`), whose functions are the driver's to find; not a file with changes not committed (`blame HEAD -- <file>` blames it as committed) |
 | `show` | the same formats, `--name-status` `--name-only` `--stat`, a revision, an annotated tag, or `<rev>:<path>`; a commit kept to paths after `--` |
 | `diff` | patches, `--name-status`, `--name-only`, `--stat`, `--diff-filter=`: two revisions, one revision against the files (or with `--cached` against the index), the working tree against the index, `--cached`; each kept to paths after `--`, or named without it where Git would take them for paths |
 | `rev-parse` | a revision, `<rev>^{tree}`, `<rev>:<path>`, `--short`, `--abbrev-ref HEAD`, `--show-toplevel` |
@@ -344,7 +344,7 @@ Where it is not Git even inside those commands:
 
 What is not spoken at all is a long list, and an ordinary day runs into
 it: `log --graph`, `log --all`, `stash`,
-`rebase`, `cherry-pick`, `blame -L /re/`, `switch -`, a detached `HEAD`,
+`rebase`, `cherry-pick`, `switch -`, a detached `HEAD`,
 and so a `clone` of a repository whose HEAD is detached, which is
 refused with nothing made (thirty-second round: an empty, unborn
 `master`, exit 0). A
@@ -394,8 +394,8 @@ all of Git has it by keeping Git in the directory.
   `GIT_CONFIG_PARAMETERS`, which is how `git -c` hands configuration on), the
   repository's `.git/config` beside Git or what `nv git config` set where
   there is none, then the user's files, then the system's
-  (`GIT_CONFIG_SYSTEM`, or `/etc/gitconfig` as a distribution's Git has
-  it, and not at all under `GIT_CONFIG_NOSYSTEM`), and with each the files it
+  (`GIT_CONFIG_SYSTEM`, or where the Git on `PATH` keeps it, and not at
+  all under `GIT_CONFIG_NOSYSTEM`), and with each the files it
   includes (`include.path`, and `includeIf` where the repository is at a
   place `gitdir:` or `gitdir/i:` names, on a branch `onbranch:` names, or
   has a remote whose address `hasconfig:remote.*.url:` names: with no Git
@@ -406,12 +406,16 @@ all of Git has it by keeping Git in the directory.
   `.gitattributes` on disk from the file's directory up, then in the
   user's own file (`core.attributesFile`, or `git/attributes` under
   `$XDG_CONFIG_HOME` or `~/.config`), then in the system's
-  (`/etc/gitattributes`, not under `GIT_ATTR_NOSYSTEM`). Only the tree's
+  (not under `GIT_ATTR_NOSYSTEM`). Only the tree's
   `.gitattributes` decide what the server merges: it cannot read the
-  others, and a push states none of them. A Git built with a prefix of its own keeps
-  its system files under that prefix, where nv does not look: there only
-  `GIT_CONFIG_SYSTEM` tells nv where the configuration is, and nothing
-  where the attributes are. Reading the system's configuration costs a
+  others, and a push states none of them. The system's two files are in
+  `/etc` for a Git in `/usr/bin`, and where no Git is found; one built
+  with another prefix has them in `etc` under it, beside its `bin`
+  (mizchi/newvcs#65). Where the one looked for is not there and `/etc` has
+  one, that Git may read `/etc` all the same, or neither: it is asked
+  (`git var GIT_CONFIG_SYSTEM`, `GIT_ATTR_SYSTEM`), a process more for the
+  command. Apple's Git, which is `/usr/bin/git` too and
+  reads a file of Xcode's besides, is not asked. Reading the system's configuration costs a
   command that finds a key in no other file one more file read, about
   10 µs (seven system calls more for `snapshot --recorded` on 20,000
   files beside Git, 2.5–2.7 ms either way). Line endings (`text`, `eol`) are asked of the same three places

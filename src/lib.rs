@@ -30,6 +30,7 @@ pub mod links;
 pub mod manifest;
 pub mod mirror;
 pub mod output;
+pub mod posix;
 pub mod remote;
 pub mod renames;
 pub mod safe;

@@ -3568,6 +3568,36 @@ fn on_a_file_system_that_folds_case_a_name_dot_git_in_capitals_is_passed_over() 
   assert_eq!(said("$NV git", "by-nv"), said("git", "by-git"));
 }
 
+/// There, a name given to `git add` in other letters than the disk and the index have it is no
+/// file Git's walk finds: nothing is added, and Git says nothing, a link at `.gitmodules` named so
+/// among them (mizchi/newvcs#64: nv refused that one). Real Git, in a twin directory, is the oracle.
+#[test]
+fn on_a_file_system_that_folds_case_add_passes_over_a_name_in_other_letters() {
+  let top = fresh("fold-add");
+  if ok(&top, "touch probe && test -e PROBE && echo yes || echo no") != "yes" {
+    return;
+  }
+  let make = "echo a > a.txt && mkdir sub && echo s > sub/s.txt";
+  ok(
+    &top,
+    &format!(
+      "mkdir by-git by-nv && cd by-git && git init -q -b main . && {make} && git add . && git commit -qm one && cd ../by-nv && $NV git init -q -b main . && {make} && $NV git add . && $NV git commit -qm one"
+    ),
+  );
+  let said = |git: &str, dir: &str| {
+    ok(
+      &top.join(dir),
+      &format!(
+        "echo b > a.txt; echo n > new.txt; mkdir dir; echo d > dir/d.txt; echo t >> sub/s.txt; ln -s a.txt .gitmodules
+         for name in .GITMODULES A.TXT NEW.TXT DIR SUB SUB/s.txt 'NEW.TXT a.txt'; do
+           echo \"== $name\"; {git} add $name 2>&1; echo \"exit $?\"; {git} status --porcelain; {git} reset -q
+         done"
+      ),
+    )
+  };
+  assert_eq!(said("$NV git", "by-nv"), said("git", "by-git"));
+}
+
 /// A hook given a path that is not there, below a file, through a link or past a link that
 /// leads nowhere records nothing it was not told of and takes nothing out of the state (fifteenth
 /// round, once and not made again); in a workspace with no commit, the first state it makes
@@ -6122,4 +6152,49 @@ fn a_file_made_again_after_a_restore_was_cut_short_twice_is_named() {
     assert!(said.contains("e/p"), "{target}: the link left is named: {said}");
     assert_eq!(ok(&dir, "readlink e/p && cat e/s"), format!("{target}\ns"), "{target}: {said}");
   }
+}
+
+/// mizchi/newvcs#60: `blame -L :<name>` finds a function by the line that starts one, which a diff
+/// driver the attributes name says in its own way (Git has thirty built in): refused, and nothing
+/// guessed. A range found by a pattern does not depend on it.
+#[test]
+fn blame_of_a_function_in_a_file_with_a_diff_driver_is_refused() {
+  let dir = workspace("blame-driver");
+  ok(&dir, "printf 'fn one() {\\n  1\\n}\\n' > a.rs && echo '*.rs diff=rust' > .gitattributes && $NV commit . one");
+  let (code, said) = code_of(&dir, "$NV git blame -L :one a.rs");
+  assert_eq!(code, 125, "{said}");
+  assert!(said.contains("diff driver is `rust`"), "{said}");
+  let (code, said) = code_of(&dir, "$NV git blame -L /one/,/}/ a.rs");
+  assert_eq!((code, said.lines().count()), (0, 3), "{said}");
+}
+
+/// mizchi/newvcs#65: a Git built with a prefix of its own keeps its system files under that prefix,
+/// and nv read `/etc` whatever Git was found: its configuration and its attributes are read there,
+/// and no process is started to learn it. Where it has none there and `/etc` has one, that Git is
+/// asked which it reads (seen only on a machine with an `/etc/gitconfig`).
+#[test]
+fn the_system_s_files_are_those_of_the_git_that_is_found() {
+  let dir = workspace("system-prefix");
+  let top = fresh("system-prefix-git");
+  for part in ["bin", "etc", "elsewhere"] {
+    std::fs::create_dir_all(top.join(part)).unwrap();
+  }
+  let fake =
+    format!("#!/bin/sh\necho \"$@\" >> {0}/asked\n[ \"$*\" = 'var GIT_CONFIG_SYSTEM' ] && echo {0}/elsewhere/gitconfig\n", top.display());
+  std::fs::write(top.join("bin/git"), fake).unwrap();
+  let env = format!("chmod +x {0}/bin/git; unset GIT_CONFIG_SYSTEM; export PATH={0}/bin:$PATH", top.display());
+  ok(&dir, "printf 'one() {\\n  1\\n}\\n' > f.zz && echo x > left.out && $NV commit . f >/dev/null && echo y > new.out");
+  ok(
+    &top,
+    "echo '*.out' > ignored && printf '[core]\\n\\texcludesFile = %s/ignored\\n' \"$PWD\" > etc/gitconfig && echo '*.zz diff=mine' > etc/gitattributes",
+  );
+  assert_eq!(ok(&dir, &format!("{env}; $NV git status --short")), "", "the system's configuration");
+  let (code, said) = code_of(&dir, &format!("{env}; $NV git blame -L :one f.zz"));
+  assert!(code == 125 && said.contains("diff driver is `mine`"), "the system's attributes: {code} {said}");
+  assert!(!top.join("asked").exists(), "Git was started to learn where they are");
+  // Not there: asked, where `/etc` has one.
+  ok(&top, "mv etc/gitconfig elsewhere/");
+  let there = Path::new("/etc/gitconfig").exists();
+  assert_eq!(ok(&dir, &format!("{env}; $NV git status --short")), if there { "" } else { "?? new.out" });
+  assert_eq!(top.join("asked").exists(), there);
 }

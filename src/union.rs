@@ -200,6 +200,14 @@ pub fn diff_unset(attributes: impl FnMut(&[u8]) -> Option<Vec<u8>>, beyond: &Bey
   matches!(state_of(attributes, beyond, path, "diff"), Some(State::Unset))
 }
 
+/// The driver `diff=<name>` names for a path, if any.
+pub fn diff_driver_of(attributes: impl FnMut(&[u8]) -> Option<Vec<u8>>, beyond: &Beyond, path: &[u8]) -> Option<String> {
+  match state_of(attributes, beyond, path, "diff") {
+    Some(State::Value(name)) => Some(name),
+    _ => None,
+  }
+}
+
 /// What the attribute files say `want` is for a path; `None` where no line that matches the path
 /// says anything of it.
 fn state_of(mut attributes: impl FnMut(&[u8]) -> Option<Vec<u8>>, beyond: &Beyond, path: &[u8], want: &str) -> Option<State> {

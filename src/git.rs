@@ -76,8 +76,7 @@ pub fn with_users_pathspecs(c: &mut Command) -> &mut Command {
 /// `GIT_CONFIG_PARAMETERS`), the repository's
 /// `.git/config`, then the user's. Read from the files; no process is started. A file one of
 /// them includes (`include.path`, or `includeIf` where its condition holds) is read where it is
-/// named. The system's file is read last (`GIT_CONFIG_SYSTEM`, or `/etc/gitconfig`, as the Git
-/// of a distribution has it), unless `GIT_CONFIG_NOSYSTEM` says not to.
+/// named. The system's file is read last (`system_config`), unless `GIT_CONFIG_NOSYSTEM` says not to.
 pub fn config_value(root: &Path, section: &str, key: &str) -> Option<String> {
   configured(root, section, key, || None)
 }
@@ -1081,11 +1080,54 @@ fn env_failure() -> Option<String> {
   }
 }
 
-/// The system's configuration file, read under every other. Git built for a distribution keeps it
-/// in `/etc`; one built with another prefix keeps it under that, and there only
-/// `GIT_CONFIG_SYSTEM` says where.
+/// The system's configuration file, read under every other: the one `GIT_CONFIG_SYSTEM` names, or
+/// that of the Git that would be run (`system_file`).
 fn system_config() -> Option<std::path::PathBuf> {
-  (!env_true("GIT_CONFIG_NOSYSTEM")).then(|| std::env::var_os("GIT_CONFIG_SYSTEM").map_or_else(|| "/etc/gitconfig".into(), Into::into))
+  static FOUND: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+  if env_true("GIT_CONFIG_NOSYSTEM") {
+    return None;
+  }
+  let named = std::env::var_os("GIT_CONFIG_SYSTEM").map(Into::into);
+  Some(named.unwrap_or_else(|| FOUND.get_or_init(|| system_file("GIT_CONFIG_SYSTEM", "gitconfig")).clone()))
+}
+
+/// Where the Git that would be run keeps a file of the system's. A distribution's Git, in
+/// `/usr/bin`, keeps it in `/etc`, and so it is where no Git is found. One built with another
+/// prefix keeps it in `etc` under that (mizchi/newvcs#65). Where that file is not there and `/etc`
+/// has one, the Git may have been built to read `/etc` (Nix's) or to read neither, and is asked
+/// (`git var <var>`), which costs the command a process; nothing else does.
+fn system_file(var: &str, name: &str) -> std::path::PathBuf {
+  const ASKING: &str = "NV_ASKING_GIT";
+  let etc = Path::new("/etc").join(name);
+  let real = std::env::var_os("NV_REAL_GIT").unwrap_or_else(|| "git".into());
+  let found = if Path::new(&real).components().count() > 1 {
+    Some(std::path::PathBuf::from(&real))
+  } else {
+    std::env::var_os("PATH").and_then(|dirs| std::env::split_paths(&dirs).map(|dir| dir.join(&real)).find(|at| at.is_file()))
+  };
+  // Asked by a Git that is nv again, it is not asked in turn.
+  let Some(git) = found.filter(|_| std::env::var_os(ASKING).is_none()) else { return etc };
+  if git.parent() == Some(Path::new("/usr/bin")) || git.parent() == Some(Path::new("/bin")) {
+    return etc;
+  }
+  let beside = |git: &Path| git.parent().and_then(Path::parent).map(|prefix| prefix.join("etc").join(name)).filter(|file| file.exists());
+  // A Git reached through a link (Homebrew's) has its files beside the link; one linked to from
+  // elsewhere (`~/bin/git`), beside what the link leads to.
+  let own = beside(&git).or_else(|| std::fs::canonicalize(&git).ok().and_then(|git| beside(&git)));
+  if let Some(own) = own {
+    return own;
+  }
+  if !etc.exists() {
+    return etc;
+  }
+  let said = Command::new(&git).args(["var", var]).env(ASKING, "1").stdin(Stdio::null()).stderr(Stdio::null()).output();
+  let said = said.ok().filter(|out| out.status.success()).and_then(|out| {
+    use std::os::unix::ffi::OsStrExt;
+    let line = out.stdout.split(|&b| b == b'\n').next().unwrap_or_default().to_vec();
+    (!line.is_empty()).then(|| std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&line)))
+  });
+  // One from before `git var` said it (2.41) is taken to read `/etc`.
+  said.unwrap_or(etc)
 }
 
 /// The directory below which Git stops looking for a repository from `start` (a directory as the
@@ -1167,10 +1209,13 @@ fn canonical_name(host: &str) -> Option<String> {
 }
 
 /// The attributes Git reads for every repository, under the tree's own: the system's file
-/// (`/etc/gitattributes`, unless `GIT_ATTR_NOSYSTEM` says not to), then the user's, which says
-/// over it. `None` where there is neither.
+/// (`system_file`, unless `GIT_ATTR_NOSYSTEM` says not to), then the user's, which says over it.
+/// `None` where there is neither.
 pub fn outer_attributes(root: &Path) -> Option<Vec<u8>> {
-  let system = (!env_true("GIT_ATTR_NOSYSTEM")).then(|| std::fs::read("/etc/gitattributes").ok()).flatten();
+  static FOUND: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+  let system = (!env_true("GIT_ATTR_NOSYSTEM"))
+    .then(|| std::fs::read(FOUND.get_or_init(|| system_file("GIT_ATTR_SYSTEM", "gitattributes"))).ok())
+    .flatten();
   joined_attributes(system, global_attributes(root).and_then(|file| std::fs::read(file).ok()))
 }
 

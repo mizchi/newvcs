@@ -828,12 +828,6 @@ binary; each item gets a failing test or Git case before its fix.
 
 ### Differs from Git (`nv git`)
 
-- [ ] `add` of a file the index has, under a directory ignored since: Git 2.43 stages it and
-  then exits 1, naming the directory as ignored; nv stages it and exits 0. Not copied until it is
-  seen on a newer Git too (the CI's): it reads as something Git may stop doing.
-- [ ] `ls-tree <rev>:<path>` of a path the revision does not have: Git says "fatal: Not a valid
-  object name HEAD:nosuch", nv says what `rev-parse` says there ("fatal: path 'nosuch' does not
-  exist in 'HEAD'"). Both exit 128. Found comparing outputs for mizchi/newvcs#57; no case yet.
 - [ ] Speed, on 5,000 files and 43 commits (`docs/performance.md`, "`nv git` against Git on the
   same commands", tmpfs, 4-core Linux VM): `ls-tree -r` 5.5 ms against Git's 4.3, `switch` that
   writes 2,000 files 44.6 against 39.2, `reset --hard` 41.6 against 29.5, `show --stat` 3.2
@@ -842,26 +836,11 @@ binary; each item gets a failing test or Git case before its fix.
   rename for the index, and the check for untracked files before anything is written; of
   `ls-tree`, reading each directory, hashing it and checking each name.
 
-- [ ] On a file system that folds case (seen on macOS in CI, case 69 as first written): `git add
-  .GITMODULES` of a link `.gitmodules` exits 0 there, where nv refuses it. Not looked into
-  further: no such file system was at hand. (An entry `.GIT` is now passed over where names fold, as
-  Git passes it over, and the rest of its directory is added; checked against Git by a test
-  that runs on macOS, with a `.GIT` that names no repository. One that names a repository Git
-  can open has not been compared.)
-
-### Merge drivers
-
-- [ ] Where Git defines a driver or an attribute that nv still does not read: the system's files
-  of a Git built with a prefix other than `/usr`; and `text` and
-  `eol` from the user's attributes file in a workspace with no Git beside it (a checkout there
-  is a clone of a tree written by the tree's rules; beside Git both files are read).
-- [ ] `merge_cst.py`: a unit one side moved to another section and the other changed (8 of 1,600
-  random merges).
+- [ ] On a file system that folds case, a `.GIT` that names a repository Git can open has not been
+  compared (one that names none is passed over by both, checked by a test that runs on macOS).
 
 ### From the third pass
 
-- [ ] `merge_cst.py` can run a comment into the statement before it (`print(x)# comment`): the
-  read-back takes it, as the comment is still a unit of its own (1 of 2,800 random merges).
 - [ ] Several pushes at once, to different repositories, hold an unrelated repository's reads on
   the local runtime (`cf dev`, a 4-core Linux VM). Five merged by union at once: the longest read
   0.87–0.99 s, 0.47 s since a push lets other requests go between each megabyte it hashes. Five
@@ -965,10 +944,8 @@ Nothing known: case 33 covers what was found, and everything listed before is fi
 
 ## Checkpoints
 
-- [ ] Checkpoints were tried by one fresh reviewer (fourteenth round; its five findings fixed).
-  What it left unclear in the documentation: whether `nv pending --wait`'s "on disk" is what is on disk
-  or what is recorded, what becomes of untracked files a condition writes, and that `nv pending
-  --wait` exits 2 when it gives up. Ask again with a random tester of their own.
+- [ ] Checkpoints were tried by one fresh reviewer (fourteenth round; its five findings fixed, and
+  what it left unclear is said in `docs/agents.md`). Ask again with a random tester of their own.
 - [ ] Conditions run in the workspace, not a copy: a write made while they run makes the run
   about no state, and it is run again.
 - [ ] Share checkpoints with other workspaces, and run one's own conditions on another writer's

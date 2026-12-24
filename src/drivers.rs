@@ -58,6 +58,16 @@ pub fn not_diffed<'a>(root: &Path, store: &Path, paths: impl IntoIterator<Item =
   found
 }
 
+/// The driver the attributes Git would read in the workspace name for a path's diffs
+/// (`diff=<name>`), which says, among other things, which lines start a function.
+pub fn diff_driver(root: &Path, store: &Path, path: &[u8]) -> Option<String> {
+  let mut in_index = crate::eol::AttributesInIndex::of_workspace(root, store);
+  let file = |dir: &[u8]| {
+    crate::workspace::read_regular(&root.join(crate::workspace::to_path(dir)).join(".gitattributes")).or_else(|| in_index.read(dir))
+  };
+  crate::union::diff_driver_of(file, &beyond(root), path)
+}
+
 /// How long the conflict markers of a path are (`conflict-marker-size`), by the same files.
 pub fn marker_size(root: &Path, path: &[u8]) -> usize {
   let file = |dir: &[u8]| crate::workspace::read_regular(&root.join(crate::workspace::to_path(dir)).join(".gitattributes"));
