@@ -203,3 +203,23 @@ test("a merge promoted to another ref takes its side commits with it, and Git's 
   const shas = await commitShas(reading("prom"), idOf(m), [idOf(m), idOf(x)]);
   assert.equal(shas.size, 2);
 });
+
+test("a side commit the ref has on the line it was started on is not kept as the merge's: a Git walk of the ref goes on below it", async () => {
+  const r = await nvPush("inh", "main", [[["r.txt", "r\n"]]]);
+  const a = commit(r.at.id, [["a.txt", "a\n"]], "a");
+  const b = commit(idOf(a), [["b.txt", "b\n"]], "b");
+  const landed = await push("inh", r.at.seq, [a, b], ["a\n", "b\n"]);
+  assert.equal(landed.status, 200, await landed.clone().text());
+  // `dev` starts on `main`'s `b` with a merge of `a`, which `main` has, sent again with it.
+  const m = merge([idOf(b), idOf(a)], []);
+  const pushed = await ask(`/o/inh/push/dev?after=0&commits=2`, { method: "POST", body: frame(a, m, text("a\n")) });
+  assert.equal(pushed.status, 200, await pushed.clone().text());
+  assert.deepEqual(((await (await ask(`/o/inh/sides/${hexOf(idOf(m))}`)).json()) as { sides: unknown[] }).sides, [], "`a` is the line's, not the merge's");
+  // A fresh Git reader of `dev` is handed every commit down to the first.
+  const reader = reading("inh");
+  await commitShas(reader, idOf(m), [idOf(m)]);
+  const walk = await reader.repo.gitWalk([idOf(m)], []);
+  const ids = new Set(Array.from({ length: walk.ids.length / 32 }, (_, k) => hexOf(walk.ids.subarray(32 * k, 32 * k + 32))));
+  for (const c of [m, b, a]) assert.ok(ids.has(hexOf(idOf(c))));
+  assert.ok(ids.has(hexOf(r.at.id)), "the walk stopped above the first commit");
+});

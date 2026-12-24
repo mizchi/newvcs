@@ -694,9 +694,12 @@ and decide the questions above before the mirror is turned on.
      the push nor the ref has, or one that sets a directory whole is
      refused. Behind the tip, a merge is rebased on its first parent and
      keeps the others, as a rebase always did, unless a side commit stands
-     on a commit of the push's own line (409, "moved": the rebase would
-     give that commit another id). A conflict keeps the side commits aside
-     with the rest.
+     on a commit of the push's own line, or another parent of a merge is
+     one, side commits or none (409, "moved": the rebase would give that
+     commit another id). A side commit the ref has already, on its line or
+     a merge's, through the refs it was started on too, is not kept again
+     as the new merge's. A conflict keeps the side commits aside with the
+     rest.
    - **Following a merge:** the line is the advertised tip's first
      parents back to `sent`. Each merge's other parents bring the
      commits of the pack they reach that no merge before it brought,

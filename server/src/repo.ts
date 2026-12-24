@@ -1034,24 +1034,32 @@ export class Repo extends DurableObject<Env> {
       // What a merge's lines stand on and the push does not bring is the ref's: on its line, or a
       // side commit of a merge on it, through the refs it was started on (or is being started on)
       // up to where it was.
+      // Worked out only for a push with a merge: one without asks nothing more (`repo.test.ts`).
+      let line: { ref: string; lo: number; hi: number }[] | undefined;
+      const ofTheRef = (id: Uint8Array) =>
+        (line ??= at ? this.lineOf(ref)! : startedOn ? this.lineFrom(startedOn.ref, startedOn.seq) : []).some(
+          (s) =>
+            sql
+              .exec(
+                "SELECT 1 FROM history WHERE ref = ?1 AND id = ?2 AND seq BETWEEN ?3 AND ?4 UNION ALL SELECT 1 FROM sides x JOIN history h ON h.ref = x.ref AND h.id = x.merge WHERE x.ref = ?1 AND x.id = ?2 AND h.seq BETWEEN ?3 AND ?4 LIMIT 1",
+                s.ref,
+                id,
+                s.lo,
+                s.hi,
+              )
+              .toArray().length > 0,
+        );
       if (outside.size > 0) {
-        const line = at ? this.lineOf(ref)! : startedOn ? this.lineFrom(startedOn.ref, startedOn.seq) : [];
         for (const p of outside.values()) {
-          const had = line.some(
-            (s) =>
-              sql
-                .exec(
-                  "SELECT 1 FROM history WHERE ref = ?1 AND id = ?2 AND seq BETWEEN ?3 AND ?4 UNION ALL SELECT 1 FROM sides x JOIN history h ON h.ref = x.ref AND h.id = x.merge WHERE x.ref = ?1 AND x.id = ?2 AND h.seq BETWEEN ?3 AND ?4 LIMIT 1",
-                  s.ref,
-                  p,
-                  s.lo,
-                  s.hi,
-                )
-                .toArray().length > 0,
-          );
+          const had = ofTheRef(p);
           if (!had) throw new Error(`a merge of the push names ${hex(p)} as a parent, or a line it merges stands on it, and it is neither in the push nor of the ref: a merge brings its side commits down to commits the ref has`);
         }
       }
+
+      // A side commit the push brings that the ref has already, there too, is the ref's: kept again
+      // as the merge's, a Git walk of the ref took it for a commit seen and left out what it stands
+      // on (a review of mizchi/newvcs#117).
+      const sidesKept = sideAt.length === 0 ? sidesFrom : sidesFrom.map((group) => group.filter((c) => !ofTheRef(c.id)));
 
       // Landed before, as it was or moved: the same answer again, and whether this sending landed it.
       const again = at ? this.landedBefore(ref, sent, first, chain.length, since) : null;
@@ -1090,7 +1098,7 @@ export class Repo extends DurableObject<Env> {
           sent,
           since,
           { submitted: (i) => chain[i]!, asker, ...(comm ? { comm } : {}) },
-          (i) => sidesFrom[i]!,
+          (i) => sidesKept[i]!,
         )));
       // A new ref starts wherever its first commit says.
       if (!tip || !at || (parent && hex(parent) === hex(tip))) {
@@ -1118,7 +1126,7 @@ export class Repo extends DurableObject<Env> {
       if (clash.length > 0) {
         // Kept aside once, however often it is sent, and the newest of those kept.
         this.dropAside(ref, sent);
-        for (const bytes of [...sidesFrom.flat().map((c) => c.bytes), ...chain]) {
+        for (const bytes of [...sidesKept.flat().map((c) => c.bytes), ...chain]) {
           this.putCommit(idOf(bytes), bytes);
           sql.exec("INSERT OR IGNORE INTO aside (ref, sent, id) VALUES (?, ?, ?)", ref, sent, idOf(bytes));
         }
@@ -1134,7 +1142,7 @@ export class Repo extends DurableObject<Env> {
       // at all.
       const rewritten = new Set(chain.map((c) => hex(idOf(c))));
       const standsOnLine =
-        sidesFrom.flat().some((c) => everyParent(c.bytes).some((p) => rewritten.has(hex(p)))) || chain.some((c) => everyParent(c).slice(1).some((p) => rewritten.has(hex(p))));
+        sidesKept.flat().some((c) => everyParent(c.bytes).some((p) => rewritten.has(hex(p)))) || chain.some((c) => everyParent(c).slice(1).some((p) => rewritten.has(hex(p))));
       if (standsOnLine) return { status: "moved", tip: hex(tip) };
       return accept(tip, "rebased", behind);
     });

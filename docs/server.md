@@ -1104,8 +1104,11 @@ What the fifteenth round's server reviewer asked to have written down:
   first parent, its other parents kept, unless a side commit or another
   parent is a commit of the push's own line, which the rebase would give
   another id: that push is answered 409 `{ status: "moved" }`, and
-  nothing lands. A merge promoted to another ref takes its side commits
-  with it. `comm` takes no merge, not even one that brings nothing. Git's ids
+  nothing lands. A side commit the ref has already, on its line or a
+  merge's, is the ref's and not kept again as the new merge's. A merge
+  promoted to another ref takes its side commits with it. A server or a
+  client built before merges cannot read a ref that has one: the client
+  refuses it, and the server would hand Git a merge of one parent. `comm` takes no merge, not even one that brings nothing. Git's ids
   of a merge and its side commits name every parent, and a fetch, a
   clone and the mirror send the side commits with the merge. A sync
   asks for the side commits of each merge it is handed before it keeps
