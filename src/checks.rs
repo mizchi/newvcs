@@ -190,7 +190,8 @@ pub fn hold_arriving(root: &Path, url: &str) -> Result<()> {
   let before =
     held_note(root, now.as_deref().unwrap_or_default()).map_or_else(|| now.map(|text| blake3::hash(&text)), |(_, before)| before);
   let before = before.map(|id| format!("{}\n", id.to_hex())).unwrap_or_default();
-  crate::write_whole(&arrived_note(root), format!("{url}\n{before}"))
+  // On one line whatever it is named: the next line is what lets a file run.
+  crate::write_whole(&arrived_note(root), format!("{}\n{before}", crate::visible(url)))
 }
 
 /// Where the `nv.toml` that is held came from, and the one that was here before it; none where

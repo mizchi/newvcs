@@ -9278,6 +9278,18 @@ binary, or by the reviewer's own script run again.
   command than the one that would run. They are escaped, in what a taking prints as well.
 - **One file that could not be read was "cp failed".** The message is `cp`'s own.
 
+**What was found on reading the fixes.**
+
+- **A workspace named with a line end and a hash in it had its `nv.toml` run unread.** Where a file
+  came from is noted on one line and what was here before on the next, and the name of the other
+  directory was written as it is. That second line became what lets a file run in this very round.
+- **A pipe named as a copy left behind was waited on,** and so was one put where a file had just been
+  looked at. Neither is.
+- **Of what a condition left running, each in a session of its own, eight levels were stopped.** All
+  are now, and what starts others faster than that is an error after five seconds.
+- **Notes over 4 MB of what the other had taken were written and then not read.** They are read up to
+  64 MB, and refused before anything is run beyond that.
+
 **Decided, and not changed.** The model had what is taken out by hand and not committed so as meant,
 and the first reviewer had it as lost work. It is taken again, and said (`docs/agents.md`).
 

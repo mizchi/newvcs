@@ -27,7 +27,6 @@ pub(crate) type Key = Id;
 
 /// How much of what somebody else wrote is read of one file, and of how many files.
 const NOTE_UP_TO: u64 = 64 << 20;
-const POINT_UP_TO: u64 = 4 << 20;
 const POINTS_UP_TO: usize = 512;
 /// How many states of its line a point says: older ones are met by the commit both have.
 const STATES_OF_A_POINT: usize = 4096;
@@ -170,7 +169,7 @@ pub(crate) fn note(ws: &Workspace, event: Event) -> Result<()> {
 
 impl Point {
   fn read(root: &Path, key: &Key) -> Option<Point> {
-    let text = read_up_to(&point_file(root, key), POINT_UP_TO)?;
+    let text = read_up_to(&point_file(root, key), NOTE_UP_TO)?;
     let mut lines = text.lines();
     if lines.next() != Some("nv take 1") {
       return None;
@@ -213,6 +212,11 @@ impl Point {
       }
     }
     text.push_str("whole\n");
+    // One that would not be read again is as if it were not there, and the next taking would meet
+    // what this one brought.
+    if text.len() as u64 > NOTE_UP_TO {
+      return Err("what the other workspace took in and put back since is more than can be noted (64 MB). Nothing was touched".to_string());
+    }
     let file = point_file(root, key);
     let dir = file.parent().expect("in a directory");
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;

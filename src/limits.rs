@@ -240,7 +240,9 @@ fn run_as(
     let status = child.wait().map_err(|e| e.to_string())?;
     if whole && !stopped {
       // And what it started in a session of its own, which is this process's by now.
-      stop_new_children(&before);
+      if !stop_new_children(&before) {
+        return Err(format!("{what} ended, and what it had started goes on starting more: it could not all be stopped"));
+      }
     }
     if stopped {
       stop_new_children(&before);
@@ -503,12 +505,17 @@ pub(crate) fn stop_all_started() {
 }
 
 /// Stop the children this process has that it did not have `before`, and theirs as they come back
-/// to it, a few rounds over.
-fn stop_new_children(before: &[i32]) {
-  for _ in 0..8 {
+/// to it, one round for each that started another in a session of its own; whether none is left.
+/// What starts others faster than they are stopped is given five seconds.
+fn stop_new_children(before: &[i32]) -> bool {
+  let start = std::time::Instant::now();
+  loop {
     let new: Vec<i32> = children().into_iter().filter(|pid| !before.contains(pid)).collect();
     if new.is_empty() {
-      return;
+      return true;
+    }
+    if start.elapsed() > Duration::from_secs(5) {
+      return false;
     }
     for pid in new {
       // SAFETY: signals to a process this one is the parent of, and its group; then reaping it.

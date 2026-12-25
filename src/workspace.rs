@@ -3576,7 +3576,20 @@ fn read_content(path: &Path, meta: &std::fs::Metadata) -> Result<Content> {
     return Ok((MODE_LINK, to.into_os_string().into_vec()));
   }
   let mode = if meta.permissions().mode() & crate::manifest::OWNER_RUNS != 0 { 0o100755 } else { 0o100644 };
-  Ok((mode, std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?))
+  // It was a file when it was looked at. A pipe put there since is not waited on, and a link not
+  // followed.
+  let read = || {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::File::options().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW).open(path)?;
+    let now = file.metadata()?;
+    if !now.is_file() {
+      return Err(std::io::Error::other("it is no file any more"));
+    }
+    let mut bytes = Vec::with_capacity(now.len() as usize);
+    std::io::Read::read_to_end(&mut file, &mut bytes)?;
+    Ok(bytes)
+  };
+  Ok((mode, read().map_err(|e| format!("cannot read {}: {e}", path.display()))?))
 }
 
 /// Whether a file was the same, by its size and times, before and after `read` bytes were read of

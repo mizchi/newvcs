@@ -170,7 +170,7 @@ def one(seed):
           counts["take"] += 1
           for owner, version in passed[x].items():
             have[w][owner] = max(have[w][owner], version)
-        elif code == 2 and "not to be merged" in out and any(
+        elif code == 2 and "not to be merged" in out and tree(have[w]) != tree(passed[x]) and any(
           # A third writer's work in both, which may have come by ways that crossed.
           have[w][o][0] and passed[x][o][0] for o in names if o not in (w, x)
         ):

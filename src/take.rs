@@ -620,7 +620,7 @@ fn clear_dead(root: &Path) {
     let gone = |pid: &str| pid.parse::<u32>().is_ok_and(workspace::process_gone);
     let dir = entry.path();
     let held = || {
-      std::fs::File::open(dir.join(META).join(workspace::TRYING)).is_ok_and(|note| match note.try_lock() {
+      crate::store::open_regular(&dir.join(META).join(workspace::TRYING)).is_ok_and(|note| match note.try_lock() {
         Ok(()) => false,
         Err(why) => matches!(why, std::fs::TryLockError::WouldBlock),
       })
