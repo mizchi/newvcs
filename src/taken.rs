@@ -22,6 +22,7 @@ use crate::commit::{Commit, root_of};
 use crate::manifest::{Entry, diff_within, expand};
 use crate::store::{Kind, Store, open_regular};
 use crate::versions::{At, Below, Graph, Known, Live, Ref, State, Step, Versions, in_tree};
+use crate::warrant::Warrant;
 use crate::workspace::{META, Workspace};
 use crate::{Id, Result, hex, unhex};
 use std::cell::RefCell;
@@ -80,6 +81,8 @@ pub(crate) struct Point {
   chain: Vec<Id>,
   /// The commits the workspace stood on, from where in the log.
   pub bases: Vec<(usize, Id)>,
+  /// How long the note was.
+  size: usize,
   /// The files that had versions of the workspace's own, those since the point this goes on from.
   pub files: HashMap<Vec<u8>, Versions>,
 }
@@ -210,7 +213,7 @@ impl Point {
       return None;
     }
     let (tree, line, bases) = (None, Vec::new(), Vec::new());
-    let mut point = Point { tree, end: 0, line, after: None, chain: Vec::new(), bases, files: HashMap::new() };
+    let mut point = Point { tree, end: 0, line, after: None, chain: Vec::new(), bases, size: text.len(), files: HashMap::new() };
     let (mut whole, mut file): (bool, Vec<u8>) = (false, Vec::new());
     for line in lines {
       let fields: Vec<&str> = line.split(' ').collect();
@@ -427,6 +430,38 @@ fn states_of(store: &mut Store, side: &Side, taken: &[Event], private: &HashSet<
       said.insert(n, (event.at, event.into, "commit", 0));
     }
   }
+  // A state recorded on top of another than the last that was said, and than a commit made on top
+  // of that: Git moved the workspace to another branch, or back, and no line says so.
+  let mut unsaid = Vec::new();
+  for n in 1..said.len() {
+    let ((at, last, _, _), (place, id, what, _)) = (said[n - 1], said[n]);
+    if what == "snapshot"
+      && at + 1 < place
+      && store.kind_of(&id)? == Some(Kind::Commit)
+      && let Some(on) = first_parent(store, &id)?.filter(|on| *on != last)
+    {
+      let mut was = Some(last);
+      while let Some(id) = was.filter(|id| private.contains(id)) {
+        was = if store.kind_of(&id)? == Some(Kind::Commit) { first_parent(store, &id)? } else { None };
+      }
+      let made_since = match was {
+        Some(was) => was != on && meet(store, on, was)? == Some(was),
+        None => false,
+      };
+      if !made_since || private.contains(&on) {
+        unsaid.push((n, (place - 1, on, "commit", 0)));
+      }
+    }
+  }
+  if !unsaid.is_empty() {
+    let mut all = Vec::with_capacity(said.len() + unsaid.len());
+    let mut unsaid = unsaid.into_iter().peekable();
+    for (n, state) in said.into_iter().enumerate() {
+      all.extend(unsaid.next_if(|(before, _)| *before == n).map(|(_, state)| state));
+      all.push(state);
+    }
+    said = all;
+  }
   let view = said.iter().rposition(|(_, id, _, _)| id == state).expect("put in");
   if let Some(git) = side.git.filter(|git| side.ws.base != Some(*git)) {
     said.push((2 * log.len() + 2, git, "commit", 0));
@@ -444,7 +479,18 @@ fn states_of(store: &mut Store, side: &Side, taken: &[Event], private: &HashSet<
       false => hashed(&[&id, &time.to_le_bytes(), &place.to_le_bytes()]),
     };
     seen.entry(id).or_insert(key);
-    out.push(State { place, id, key, time, restored, forked: forked.then(|| first.unwrap_or(id)), base: None, passed: Vec::new() });
+    out.push(State {
+      place,
+      id,
+      key,
+      time,
+      restored,
+      fork: what == "fork",
+      commit: what == "commit",
+      forked: forked.then(|| first.unwrap_or(id)),
+      base: None,
+      passed: Vec::new(),
+    });
   }
   Ok((out, view))
 }
@@ -646,6 +692,36 @@ impl Between {
     graph.bases(ours, theirs, on, 0)
   }
 
+  /// What of a change to a file may be made here (`warrant`): `bytes` where no store has what the
+  /// file comes to be.
+  pub fn warrant(
+    &self,
+    store: &mut Store,
+    path: &[u8],
+    ours: Option<Entry>,
+    becomes: Option<Entry>,
+    bytes: Option<&[u8]>,
+  ) -> Result<Warrant> {
+    crate::warrant::asked(&self.known, store, (self.on, self.tree), path, ours, becomes, bytes)
+  }
+
+  /// What a file comes to be without what its own writer took out again.
+  pub fn withdrawn(
+    &self,
+    store: &mut Store,
+    path: &[u8],
+    both: [Option<Entry>; 2],
+    becomes: Option<Entry>,
+    bytes: Option<&[u8]>,
+  ) -> Result<Option<crate::warrant::Made>> {
+    crate::warrant::withdrawn(&self.known, store, (self.on, self.tree), path, both, becomes, bytes)
+  }
+
+  /// The file in the last commit both have.
+  pub fn in_common(&self, store: &mut Store, path: &[u8]) -> Result<Option<Entry>> {
+    in_tree(store, self.tree, path)
+  }
+
   /// Which of the two went on from what the other still has, byte for byte: said where they are not
   /// to be merged. It came by a way that nothing says, as through a third workspace and Git.
   pub fn went_on(&self, store: &mut Store, path: &[u8], ours: Option<Entry>, theirs: Option<Entry>) -> Result<Option<usize>> {
@@ -727,7 +803,7 @@ impl Between {
         files.insert(path, versions);
       }
     }
-    let point = Point { tree, end: state.place, line, after: after.map(|state| state.key), chain, bases, files };
+    let point = Point { tree, end: state.place, line, after: after.map(|state| state.key), chain, bases, size: 0, files };
     // The trees before what names them.
     copy_tree(reader, store, self.tree, tree)?;
     others.retain(|key| !point_file(&ws.root, key).exists());
@@ -755,9 +831,7 @@ fn points_of(sides: &[Side; 2], taken: &[Vec<Event>; 2]) -> HashMap<Key, Point> 
       continue;
     }
     if let Some(point) = sides.iter().find_map(|side| Point::read(&side.ws.root, &key)) {
-      let steps =
-        point.files.iter().map(|(path, versions)| path.len() + versions.steps.iter().map(|s| 80 + 40 * s.parents.len()).sum::<usize>());
-      size += 40 * point.line.len() + steps.sum::<usize>();
+      size += point.size;
       next.extend(point.leads_to());
       points.insert(key, point);
     }
@@ -872,7 +946,8 @@ fn live(store: &mut Store, side: &Side, taken: Vec<Event>, private: &HashSet<Id>
     }
   }
   let at = states.iter().enumerate().map(|(at, state)| (state.key, at)).collect();
-  Ok(Live { states, cut: from > 0, at, events, changed, moved, view: view - from })
+  let whose = hex(std::os::unix::ffi::OsStrExt::as_bytes(side.ws.root.as_os_str()));
+  Ok(Live { whose, states, cut: from > 0, at, events, changed, moved, view: view - from })
 }
 
 /// The versions of a file two others are merged from (`Between::at`).

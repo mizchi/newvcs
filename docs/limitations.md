@@ -1755,14 +1755,35 @@
   (`docs/agents.md` has why, and how to keep it out). Going back is by the
   file: where one file loses what was taken and something of the writer's own
   at once, all of it counts as put back, and the other workspace, taking this
-  one, keeps the file's lines as it has them and says so. After `nv restore`
+  one, keeps the file's lines as it has them and says so. An edit made to the
+  very lines that were just put back, before nv looked, is not told from the
+  putting back, and the taking brings the other's over it or is refused. After `nv restore`
   to before a taking, what was taken comes again and one's own work that was
   gone back from does not.
 - **Three or more workspaces may be refused where nobody disagrees.** Where a
   third's work came to the two by ways that crossed, what they are merged from
   is itself a merge, and where that has no one answer the taking is refused,
-  with nothing touched. Taking from the third first settles it.
-  `tools/take-random.py` counts these: about one taking in a thousand.
+  with nothing touched. Taking from the third first settles it. How often that
+  is depends on what they write: writers who each keep to lines of their own
+  met it 5 times in 26,000 takings (`tools/take-random.py`), writers who edit
+  the same lines, stash and rename in 41 of 913.
+- **In doubt a change stays.** What this workspace has and the other had is
+  taken out here only for a reason (`docs/agents.md`), so that a line, a file
+  or a mode may stay that both writers thought gone, or the taking be refused.
+  The message names the files.
+- **`git commit --amend`, `git reset` and `git rebase` do not say that something
+  is to go.** A line of one's own committed and then amended away, or a commit
+  of it dropped, comes back from whoever has it. A new commit without the line
+  is what says so. And of a taken change that was gone on with, an amended
+  commit of it is a second change to the same lines: refused.
+- **A line put in on one side, and changed by the other together with the lines
+  beside it,** is refused in both directions as the same lines changed in both.
+  Commit both and settle it with `nv sync` or `git merge`.
+- **A path that went from a file to a directory and back** on one side may be
+  refused as a directory in one and a file in the other.
+- **To remove something is not settled by copying.** After a refusal where one
+  side removed a line or a file, copying the other's over one's own and removing
+  it again meets them again until the removal is committed.
 - **A third writer's work that comes by Git to one and by a taking to the
   other is two changes, as far as nv can tell.** A commit does not say whose
   uncommitted work is in it. Where B took A's line in and committed it, C

@@ -9365,8 +9365,56 @@ other by a taking. `tools/take-random.py`, 24 new seeds of 40 steps, finds nothi
 `tests/take.rs` that failed before, but for the race with a pipe and the two about removing the copy,
 where the reviewer's scripts were run again.
 
+**The third pass.** Three reviewers who had seen neither, given b9ad6af: one read the code that
+merges and wrote a reproduction for each doubt, one wrote a random tester with a model of lines,
+files, links and modes under every command of Git's a writer uses, and one killed, raced and forged.
+They had 29 findings. The graph of versions said rightly which version was made on top of which, and
+that was not enough: **a file as it was before a taking is on top of the taking, and so counted as a
+removal of what had come in.** Nothing asked whether anybody had meant one.
+
+A taking now asks it of each change of this workspace's that no commit of both has
+(`src/warrant.rs`). It goes only where the other wrote it, or committed without it, or had it and put
+something new in its place. Otherwise it stays and is named, or the two are merged from their last
+common commit instead, and refused if they meet. What lost work before:
+
+- **A `git stash`, `git checkout -- <file>` or `nv restore` by the one, after going on with what had
+  come in, took it out of its writer's files** at their next taking. So did a switch to a branch that
+  never had it, and a fork that began from the commit.
+- **A line both files have many times (`}`, an empty one) counted as the other's being in,** so that a
+  taking put back was "in already".
+- **What was copied to settle a refusal, and then gone back from,** went from its writer's files.
+- **What had been given up here and was then committed by the other did not come again.**
+- **A line that its writer took out stayed with a third,** and came back from there.
+- **A taking killed half-way was not finished where the other workspace was gone since;** the files
+  stayed half one and half the other. It is finished from what was recorded.
+- **One taking in some thirty failed while a build was writing,** as "cp failed". The copy is made
+  again, up to four times, and then says why.
+- **What a killed command had left in `.nv/writing` came into every copy,** and was said to be work
+  saved there.
+- **A long chain of notes in the other's `.nv` exhausted the stack.** It is followed to a depth.
+- **A thousand states of one large file took 4.7 s with nothing new there.** See
+  [Performance](performance.md).
+
+The first versions of this rule were too careful, and the testers said so: a link or a binary its
+writer went on with was refused, a line put back after a committed removal was removed, a file gone
+back to as committed was held for its own writer's, and `tools/take-random.py` failed in one seed of a
+hundred, most of them a workspace removed and forked again under its name, whose log is another's. Each
+was fixed, with a test.
+
+In the last runs `tools/take-random.py`, 1,440 new seeds of 40 steps (some 17,600 takings, 1,150 more
+killed), finds nothing. In the 720 that had found those it finds one, a refusal, which the binary from before
+has too. The code reader's tester, 36 seeds, finds nothing. Of the second reviewer's, 48 seeds of
+100 steps, 40 pass: the 14 without Git, and 26 of 34 with it. Two of the eight stop on an error of the
+tester's own. In the other six a taking is refused, or something stays or comes again that the model
+has gone, as after a `git reset` below a commit; none loses a writer's own work, and the binary from
+before does not pass those seeds either.
+
+Not fixed, and written down (`docs/limitations.md`): an amended or reset commit does not say that
+something is to go; a line put in and then rewritten with its neighbours by the other, and a path that
+was a file, a directory and a file again, are refused; a removal is not settled by copying.
+
 `nv take` stays outside the safe range: the rule is that a review finds nothing that loses work, and
-this one did.
+none of the three was that.
 
 ## The open issues, gone through
 

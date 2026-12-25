@@ -581,8 +581,15 @@ to before it, in … ms
   other writer's work out of their own files at their next taking. To keep it
   out, commit with it in and then commit without it: that says so, and is
   followed by everybody. Part of it taken out is an edit like any other.
-- **What the other writer took back goes.** A line they took out themselves
-  is taken out here. Where they went back with `nv restore` since their last
+- **What the other writer took back goes.** A line they wrote and took out
+  themselves is taken out here, and in whoever has it from here.
+- **What is yours leaves your files only for a reason.** Where the other had a
+  change of this workspace's and has it no more, that takes it out here only if
+  a commit of theirs says so, if they had written it themselves, or if they put
+  something new in its place. A `git checkout`, `git stash` or `nv restore` of
+  theirs is none of these: what is here stays, and the message names the files.
+  To have a change of another's taken out of their files, commit without it.
+- **Gone back is not checked.** Where they went back with `nv restore` since their last
   checkpoint, the taking is refused until they have run `nv checkpoint`: what
   they stand on now was not checked.
 - **Record before forking.** `nv snapshot` a workspace with edits before

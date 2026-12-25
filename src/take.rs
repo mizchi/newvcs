@@ -15,6 +15,7 @@ use crate::commit::root_of;
 use crate::manifest::{Change, Entry, MODE_GITLINK, in_view, lookup};
 use crate::store::{Kind, Store};
 use crate::taken::{self, Bases, Between, Event, Side};
+use crate::warrant::Warrant;
 use crate::workspace::{self, Look, META, Workspace};
 use crate::{Id, Result, hex, unhex};
 use std::os::unix::ffi::OsStrExt;
@@ -89,8 +90,6 @@ impl Other {
 /// Take the last checkpoint of the workspace at `other` into the one at `root`, or only try it.
 pub fn take(root: &Path, other: &Path, only_try: bool, author: &str) -> Result<Taken> {
   let root = &std::fs::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
-  let other = Other::at(other, root)?;
-  let state = other.state;
   // What nv writes here, and removes, is in directories of its own (a review: `.nv/takings` a link
   // to a directory of somebody's, whatever there had the name of a state was removed).
   for dir in ["takings", "checks", "checks/take", "writing", "aside"].map(|dir| root.join(META).join(dir)) {
@@ -99,15 +98,22 @@ pub fn take(root: &Path, other: &Path, only_try: bool, author: &str) -> Result<T
     }
   }
   clear_dead(root);
+  // One cut short while it wrote the files here is finished first, whatever became of the other.
+  if workspace::taking(&Workspace::open(root)?).exists() {
+    let _held = workspace::lock(root)?;
+    let (mut ws, mut store) = opened(root)?;
+    finish(&mut store, &mut ws)?;
+    settle_pending(&ws, &mut store)?;
+  }
+  let other = Other::at(other, root)?;
+  let state = other.state;
   // What the two come to is worked out before anything is copied or run: most often nothing is
   // new there, or their changes meet, and either is said at once.
   let (files, changes, config, key, on) = {
     let _held = workspace::lock(root)?;
     let (mut ws, mut store) = opened(root)?;
     // One cut short while it wrote the files here is what the other's checkpoint was already.
-    if workspace::finish_taking(&mut store, &mut ws)? {
-      eprintln!("nv: finished the change that was cut short while it was writing files here");
-    }
+    finish(&mut store, &mut ws)?;
     settle_pending(&ws, &mut store)?;
     standing_still(&mut store, &ws)?;
     let none = || format!("{} declares no conditions here ([checks.<name>]): there is nothing to try the two together with", checks::FILE);
@@ -198,6 +204,13 @@ pub fn take(root: &Path, other: &Path, only_try: bool, author: &str) -> Result<T
   settle_pending(&ws, &mut store)?;
   let held = if configured { checks::arrived(root) } else { None };
   Ok(Taken::Passed { state, run, files: listed, before: Some(before), held })
+}
+
+fn finish(store: &mut Store, ws: &mut Workspace) -> Result<()> {
+  if workspace::finish_taking(store, ws)? {
+    eprintln!("nv: finished the change that was cut short while it was writing files here");
+  }
+  Ok(())
 }
 
 /// Each file of these changes, with whether it is added, changed or removed.
@@ -323,7 +336,7 @@ fn together(
   let converted = || *some_converted.get_or_init(|| crate::eol::converted_somewhere(&ws.root, true));
   let mut changes: Vec<Change> = Vec::new();
   let (mut clash, mut outside): (Vec<(Vec<u8>, &str)>, Vec<String>) = (Vec::new(), Vec::new());
-  let (mut again, mut kept) = (Vec::new(), Vec::new());
+  let (mut again, mut kept, mut stays) = (Vec::new(), Vec::new(), Vec::new());
   for path in paths {
     let (ours, their) = (at(reader, our_root, &path)?, at(reader, their_root, &path)?);
     if ours == their {
@@ -335,6 +348,16 @@ fn together(
       kept.push(name(&path));
     }
     if their == was.entry {
+      // Only this workspace has what is another here: but for what is the other's own, and gone there.
+      if let Some((entry, bytes)) = between.withdrawn(reader, &path, [ours, their], ours, None)?
+        && in_view(&ws.prefixes, &path, false)
+      {
+        if let Some(bytes) = bytes {
+          store.put(Kind::Blob, &bytes, ours.map(|e| e.id))?;
+        }
+        kept.retain(|kept| *kept != name(&path));
+        changes.push((path, entry));
+      }
       continue;
     }
     if !in_view(&ws.prefixes, &path, false) {
@@ -344,31 +367,61 @@ fn together(
     if between.undone[0].contains(&path) {
       again.push(name(&path));
     }
-    if ours == was.entry {
-      changes.push((path, their));
-      continue;
-    }
-    match merged(ws, reader, &path, &was, ours, their)? {
-      Ok(both) => {
-        if both.entry != ours
-          && let Some(entry) = both.entry
-        {
-          if let Some(bytes) = both.bytes {
-            store.put(Kind::Blob, &bytes, ours.map(|e| e.id))?;
-          }
-          changes.push((path, Some(entry)));
-        }
-      }
+    let whole = |entry| Version { entry, bytes: None };
+    let both = match ours == was.entry {
+      true => Ok(whole(their)),
+      false => merged(ws, reader, &path, &was, &whole(ours), their)?,
+    };
+    let becomes = match both {
+      Ok(both) => both,
       // A file Git writes through a filter, or with `ident`, is recorded as it is on disk: other
       // bytes than the commit's, and changed by nobody.
-      Err(_) if converted() && as_the_commit(ws, reader, &path, &was, ours)? => changes.push((path, their)),
-      Err(_) if converted() && as_the_commit(ws, reader, &path, &was, their)? => {}
+      Err(_) if converted() && as_the_commit(ws, reader, &path, &was, ours)? => whole(their),
+      Err(_) if converted() && as_the_commit(ws, reader, &path, &was, their)? => continue,
       Err(why) => match between.went_on(reader, &path, ours, their)? {
-        Some(0) => {}
-        Some(_) => changes.push((path, their)),
-        None => clash.push((path, why)),
+        Some(0) => continue,
+        Some(_) => whole(their),
+        None => {
+          clash.push((path, why));
+          continue;
+        }
       },
+    };
+    // What it would undo here is asked about once more: where nothing says that it was meant to be,
+    // it stays, or the two are merged as if neither had seen the other's.
+    let becomes = match between.warrant(reader, &path, ours, becomes.entry, becomes.bytes.as_deref())? {
+      Warrant::Whole => becomes,
+      Warrant::Without(entry, bytes) => {
+        stays.push(name(&path));
+        Version { entry, bytes }
+      }
+      Warrant::Doubt => {
+        let common = whole(between.in_common(reader, &path)?);
+        if converted() && as_the_commit(ws, reader, &path, &common, ours)? {
+          becomes
+        } else {
+          match merged(ws, reader, &path, &common, &whole(ours), their)? {
+            Ok(both) => both,
+            Err(why) => {
+              clash.push((path, why));
+              continue;
+            }
+          }
+        }
+      }
+    };
+    let becomes = match between.withdrawn(reader, &path, [ours, their], becomes.entry, becomes.bytes.as_deref())? {
+      Some((entry, bytes)) => Version { entry, bytes },
+      None => becomes,
+    };
+    if becomes.entry == ours {
+      again.retain(|again| *again != name(&path));
+      continue;
     }
+    if let Some(bytes) = becomes.bytes {
+      store.put(Kind::Blob, &bytes, ours.map(|e| e.id))?;
+    }
+    changes.push((path, becomes.entry));
   }
   // A file where the other side has a directory, and a name this file system, or somebody's,
   // takes for another one here.
@@ -397,15 +450,20 @@ fn together(
   if !clash.is_empty() {
     let before = |path: &Vec<u8>| match (between.undone[0].contains(path), between.undone[1].contains(path)) {
       (false, false) => "",
-      (true, _) => "; taken in before, put back here since, and not committed so",
-      (_, true) => "; taken in there before, put back there since, and not committed so",
+      (true, _) => "; it was taken in here before, is not as it was then, and no commit says so",
+      (_, true) => "; it was taken in there before, is not as it was then, and no commit there says so",
     };
     let named: Vec<String> = clash.iter().map(|(path, why)| format!("{} ({why}{})", name(path), before(path))).collect();
     let there = other.root().display();
     return Err(format!(
-      "changed here and in {there}, and not to be merged: {}. Nothing was run or touched.\nLeave it, and the two meet once both are committed, where `nv sync` or `git merge` has you settle them. Or settle it now: put each of these files here as {there} has it (yours is kept: `nv snapshot {}` first), take it, and make your change again on top",
+      "changed here and in {there}, and not to be merged: {}. Nothing was run or touched.\nLeave it, and the two meet once both are committed, where `nv sync` or `git merge` has you settle them. Or settle it now: put each of these files here as the checkpoint of {there} has it (yours is kept: `nv snapshot {}` first), take it, and make your change again on top{}",
       named.join(", "),
-      ws.root.display()
+      ws.root.display(),
+      if clash.iter().any(|(_, why)| why.contains("removed")) {
+        ". A removal is not settled so: remove the file in both, or leave it as it was put"
+      } else {
+        ""
+      }
     ));
   }
   if !outside.is_empty() {
@@ -432,9 +490,17 @@ fn together(
   }
   if !kept.is_empty() {
     eprintln!(
-      "nv: taken in by {} from here before, and put back there since, not committed so: {}. What is here of it stays",
+      "nv: once in {} as here and out again there, and no commit there says so: {}. What is here of it stays",
       other.root().display(),
       kept.join(", ")
+    );
+  }
+  stays.retain(|path| !kept.contains(path));
+  if !stays.is_empty() {
+    eprintln!(
+      "nv: once in {} as here and not any more, with nothing to say that it was taken out on purpose: {}. What is here of it stays",
+      other.root().display(),
+      stays.join(", ")
     );
   }
   Ok(changes)
@@ -474,11 +540,7 @@ fn settled(ws: &Workspace, store: &mut Store, path: &[u8], bases: Bases) -> Resu
       version = Version { entry, bytes: None };
       continue;
     }
-    version = match version.bytes {
-      // Put together already of two others, it is in no store to be read again.
-      Some(_) => from,
-      None => merged(ws, store, path, &from, version.entry, entry)?.unwrap_or(from),
-    };
+    version = merged(ws, store, path, &from, &version, entry)?.unwrap_or(from);
   }
   Ok(version)
 }
@@ -496,10 +558,11 @@ fn merged(
   store: &mut Store,
   path: &[u8],
   was: &Version,
-  ours: Option<Entry>,
+  ours: &Version,
   theirs: Option<Entry>,
 ) -> Result<std::result::Result<Version, &'static str>> {
-  let (ours, theirs) = match (ours, theirs) {
+  let ours_bytes = ours.bytes.as_ref();
+  let (ours, theirs) = match (ours.entry, theirs) {
     (Some(ours), Some(theirs)) => (ours, theirs),
     (Some(_), None) => return Ok(Err("changed here, removed there")),
     (None, _) => return Ok(Err("removed here, changed there")),
@@ -512,7 +575,10 @@ fn merged(
     Some(base) if base.mode == ours.mode => theirs.mode,
     _ => ours.mode,
   };
-  let as_it_is = |id: Id| Ok(Ok(Version { entry: Some(Entry { mode, id }), bytes: None }));
+  let as_it_is = |id: Id| {
+    let bytes = ours_bytes.filter(|_| id == ours.id).cloned();
+    Ok(Ok(Version { entry: Some(Entry { mode, id }), bytes }))
+  };
   if ours.id == theirs.id || base.is_some_and(|base| base.id == theirs.id) {
     return as_it_is(ours.id);
   }
@@ -524,7 +590,11 @@ fn merged(
     (None, Some(base)) => content(store, base)?,
     (_, None) => Default::default(),
   };
-  let (o, t) = (content(store, &ours)?, content(store, &theirs)?);
+  let o = match ours_bytes {
+    Some(bytes) => std::sync::Arc::new(bytes.clone()),
+    None => content(store, &ours)?,
+  };
+  let t = content(store, &theirs)?;
   let how = crate::drivers::merge_of(&ws.root, path);
   let driven = matches!(how, crate::union::Merge::Driver(ref d) if crate::drivers::command(&ws.root, d).is_some());
   if ((o.contains(&0) || t.contains(&0)) && !driven) || how == crate::union::Merge::Binary {
@@ -544,6 +614,9 @@ fn merged(
   Ok(Ok(Version { entry: Some(Entry { mode, id: crate::store::object_id(Kind::Blob, &text) }), bytes: Some(text) }))
 }
 
+/// How often the copy is made anew where a file was gone when its turn came.
+const COPIES: usize = 4;
+
 /// Run `config` on the files at `root` with `changes` on them, in a fork beside it that is gone
 /// when this returns. `None` where the files copied were no longer those of the tree `files`.
 fn tried(root: &Path, files: Option<Id>, changes: &[Change], config: &Config, logs: &Path, author: &str) -> Result<Option<Run>> {
@@ -552,9 +625,23 @@ fn tried(root: &Path, files: Option<Id>, changes: &[Change], config: &Config, lo
   // Stopped by a signal, it takes the copy with it: what is there under the name and says it is no
   // copy of this kind is left.
   crate::limits::remove_on_stop(Some((dir.clone(), remove_copy)));
-  if let Err(why) = workspace::fork_to_try(root, &dir) {
+  let mut tries = 1..=COPIES;
+  while let Err(why) = workspace::fork_to_try(root, &dir) {
+    // Something that was there when it was listed, and not, or another, when it was copied: a build
+    // at work.
+    let gone =
+      why.starts_with("cannot copy") && (why.contains("No such file or directory") || why.contains("was replaced while being copied"));
+    tries.next();
+    if gone && !tries.is_empty() {
+      continue;
+    }
     crate::limits::remove_on_stop(None);
-    return Err(why);
+    return Err(match gone {
+      true => {
+        format!("files here came and went while the copy to try the two in was made ({why}). Nothing was run or taken in: take it again")
+      }
+      false => why,
+    });
   }
   // Only what was made here is removed: a fork refused, for something that stands there, made nothing.
   let copy = Copy::of(dir)?;
@@ -609,17 +696,24 @@ impl Drop for Copy {
 /// Remove a copy made to try something in, and nothing that does not say it is one: its files, and
 /// last the note that says so.
 fn remove_copy(dir: &Path) {
-  let is = |path: PathBuf| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file());
-  if !std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir())
-    || !(is(dir.join(META).join(workspace::TRYING)) || is(dir.join(workspace::FORKING)))
-  {
+  let is = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file());
+  let is_dir = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir());
+  let meta = dir.join(META);
+  let notes = [meta.join(workspace::TRYING), dir.join(workspace::FORKING)];
+  // A link in the place of either directory is not one this made, and what is beyond it is another's.
+  if !is_dir(dir) || (std::fs::symlink_metadata(&meta).is_ok() && !is_dir(&meta)) {
     return;
   }
-  // The notes last: killed before that, they still say what this is.
-  for at in [dir.to_path_buf(), dir.join(META)] {
-    let _ = std::fs::set_permissions(&at, std::os::unix::fs::PermissionsExt::from_mode(0o700));
-    for entry in std::fs::read_dir(&at).into_iter().flatten().flatten() {
-      if [META, workspace::TRYING, workspace::FORKING].iter().any(|kept| entry.file_name() == *kept) {
+  if !notes.iter().any(|note| is(note)) {
+    return;
+  }
+  // The notes last: killed before that, they still say what this is. A file of the tree may have
+  // the name of one, where that one is not.
+  let last = if is(&notes[0]) { &notes[..1] } else { &notes[1..] };
+  for at in [dir, meta.as_path()] {
+    let _ = std::fs::set_permissions(at, std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    for entry in std::fs::read_dir(at).into_iter().flatten().flatten() {
+      if entry.path() == meta || last.contains(&entry.path()) {
         continue;
       }
       match entry.file_type() {
@@ -630,7 +724,7 @@ fn remove_copy(dir: &Path) {
       }
     }
   }
-  for note in [dir.join(META).join(workspace::TRYING), dir.join(workspace::FORKING)] {
+  for note in last {
     let _ = std::fs::remove_file(note);
   }
   remove_empty(dir);

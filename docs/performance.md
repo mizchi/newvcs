@@ -747,6 +747,14 @@ the round reviewed and 465 after, 15 and 15 with nothing new there. With forty t
 to 493 ms and 17 to 19; with forty takings and a thousand snapshots of the workspace, 499 to 524 ms
 and 33 to 36: the log is read whole. The notes were then 212 KB.
 
+After the third pass of that round, which has a taking ask of each change of this workspace's that
+the other has no more why it went (`src/warrant.rs`), the medians of seven were 510 ms, and 507 with
+the binary from before, 16 and 18 with nothing new there, on a slow hour of the machine; behind forty
+takings 460 to 553 and 17 to 19, and behind those and a thousand snapshots 505 to 541 and 30 to 31.
+One file of 5,000 lines with twenty takings in it and a thousand states since had been the slow case:
+4.7 s with nothing new there, and 9.3 s for the other to take it. Lines are looked up by hash now,
+and it is 190 to 219 ms and 428 to 447.
+
 ## Diffs as Git chooses them
 
 `nv git show`, `diff`, `log -p` and `blame` used a Myers diff of nv's own for

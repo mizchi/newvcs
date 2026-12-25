@@ -479,6 +479,16 @@ fn cut_to_whole(log: &File, record: usize) -> std::io::Result<()> {
 fn zeros_to(segment: &File, mut at: u64, len: u64) -> Result<bool> {
   let mut buf = vec![0u8; 64 << 10];
   while at < len {
+    // What was never written is not read: a file said to be a terabyte has no byte of it on disk.
+    // SAFETY: the descriptor is open, and where it stands is used by nothing: records are read by
+    // where they are, and written at the end.
+    let data = unsafe { libc::lseek(std::os::fd::AsRawFd::as_raw_fd(segment), at as libc::off_t, libc::SEEK_DATA) };
+    match u64::try_from(data) {
+      Ok(data) if data >= len => return Ok(true),
+      Ok(data) => at = at.max(data),
+      Err(_) if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENXIO) => return Ok(true),
+      Err(_) => {}
+    }
     let n = (len - at).min(buf.len() as u64) as usize;
     segment.read_exact_at(&mut buf[..n], at).map_err(|e| format!("cannot read the segment: {e}"))?;
     if buf[..n].iter().any(|&b| b != 0) {

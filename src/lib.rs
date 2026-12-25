@@ -41,6 +41,7 @@ pub mod team;
 pub mod textdiff;
 pub mod union;
 mod versions;
+mod warrant;
 pub mod watch;
 pub mod width;
 pub mod workspace;

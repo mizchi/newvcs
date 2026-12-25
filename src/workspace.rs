@@ -378,6 +378,7 @@ fn clone_tree(from: &Path, to: &Path) -> std::io::Result<()> {
 /// fails for, and "cp failed" does not say which.
 fn copy_with(mut cp: std::process::Command) -> std::io::Result<()> {
   ends_with_us(&mut cp);
+  cp.env("LC_ALL", "C");
   let done = cp.stdin(std::process::Stdio::null()).output()?;
   if done.status.success() {
     return Ok(());
@@ -1969,17 +1970,21 @@ pub fn writing_finished() {
 /// nothing, and a save a killed one had taken out of its path stayed there unnamed). A directory
 /// is named for the process that made it; one whose process still lives is its own to remove.
 pub(crate) fn sweep_writing(root: &Path) {
-  static SWEPT: std::sync::Once = std::sync::Once::new();
-  SWEPT.call_once(|| {
-    let writing = root.join(META).join("writing");
-    for entry in std::fs::read_dir(&writing).into_iter().flatten().flatten() {
-      let name = entry.file_name().to_string_lossy().into_owned();
-      let owner = name.split_once('-').and_then(|(pid, _)| pid.parse::<u32>().ok());
-      if owner.is_some_and(process_gone) && rescue_aside(&entry.path()) {
-        let _ = std::fs::remove_dir_all(entry.path());
-      }
+  // Once for each workspace: `nv take` writes in a copy before it writes here.
+  static SWEPT: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+  let mut swept = SWEPT.lock().unwrap_or_else(|held| held.into_inner());
+  if swept.iter().any(|at| at == root) {
+    return;
+  }
+  swept.push(root.to_path_buf());
+  let writing = root.join(META).join("writing");
+  for entry in std::fs::read_dir(&writing).into_iter().flatten().flatten() {
+    let name = entry.file_name().to_string_lossy().into_owned();
+    let owner = name.split_once('-').and_then(|(pid, _)| pid.parse::<u32>().ok());
+    if owner.is_some_and(process_gone) && rescue_aside(&entry.path()) {
+      let _ = std::fs::remove_dir_all(entry.path());
     }
-  });
+  }
 }
 
 /// Clear a workspace's `.nv` of the files a command killed between writing one whole and renaming
@@ -12406,6 +12411,13 @@ fn fork_into(from: &Path, opened: &Workspace, to: &Path, check: &dyn Fn(&Workspa
   // (seventeenth round: a fresh fork said its watcher was not running).
   for note in crate::watch::NOTES {
     let _ = std::fs::remove_file(to.join(META).join(note));
+  }
+  // Nor is what a command that was killed there left in the middle of writing: that is where it was
+  // written, and is found there (a review of `nv take`: a line saved as it was killed was said to be
+  // kept in the copy the next one made, which was gone when it said so).
+  let writing = to.join(META).join("writing");
+  if std::fs::symlink_metadata(&writing).is_ok_and(|meta| meta.is_dir()) {
+    let _ = std::fs::remove_dir_all(&writing);
   }
   // What differed from the index, or changed after the look, is not taken on its word in the copy.
   // Nor is it left out of what was reported there: a write the watcher of the original had not yet

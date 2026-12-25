@@ -296,7 +296,7 @@ pub fn unrecordable(path: &[u8], mode: Option<u32>) -> Option<String> {
   if !path_ok(path) {
     return Some(format!(
       "`{}` is not a path a tree may have: a name in it is one a file system takes for `.git` or `.nv`, or for a directory above, or it is longer than {MAX_PATH} bytes",
-      String::from_utf8_lossy(path)
+      String::from_utf8_lossy(&crate::gitcli::quoted(path, false))
     ));
   }
   let name = path.rsplit(|&b| b == b'/').next().unwrap_or(path);

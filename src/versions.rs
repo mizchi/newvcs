@@ -43,6 +43,10 @@ pub(crate) struct State {
   pub key: Key,
   pub time: u128,
   pub restored: bool,
+  /// The workspace was forked at it: it has the states of what it was forked from until then.
+  pub fork: bool,
+  /// A commit, whatever the files were then: that is told by the state on top of it, if one is.
+  pub commit: bool,
   /// A fork of work not committed: the first state of the workspace, and another's, by the name it
   /// has there where the log says.
   pub forked: Option<Key>,
@@ -58,6 +62,8 @@ pub(crate) type At = (usize, Option<Entry>);
 
 /// One workspace of the two, as it is now.
 pub(crate) struct Live {
+  /// Its directory, as takings name it.
+  pub whose: String,
   pub states: Vec<State>,
   /// Whether there were states before the first of these.
   pub cut: bool,
@@ -162,6 +168,10 @@ struct Arrival {
 struct Hunks {
   base: Vec<u8>,
   all: Vec<Region>,
+  /// Where each of the changes puts something in: the lines the file did not have before, and those
+  /// it took out. Where a file has all of the ones and none of the others, all of it is in, and the
+  /// two need not be compared line by line.
+  told: Option<[Vec<u64>; 2]>,
 }
 
 /// What of an arrival is in a file.
@@ -173,6 +183,8 @@ struct There {
   out: bool,
   /// What it took out is gone, and other lines are there: so it is where they were written after.
   over: bool,
+  /// All of it is.
+  all: bool,
 }
 
 type Arrivals = Rc<Vec<Rc<Arrival>>>;
@@ -207,6 +219,10 @@ struct Made {
   given: bool,
 }
 
+/// What a commit that has the file as it is now was made on top of: that commit is a change of what
+/// came in, where that was the same.
+type Over = Option<Option<Entry>>;
+
 /// What a version comes to on top of another.
 struct OnTop {
   parents: Vec<Ref>,
@@ -228,7 +244,17 @@ pub(crate) struct Graph<'a> {
   walks: [Walk; 2],
   /// The points whose versions are being found, each with the place of the one that is.
   making: Vec<(Key, usize)>,
+  /// How many are being found on the way to another. Past a number, no more is: a version is then
+  /// taken to know less than it did.
+  deep: usize,
+  pairs: usize,
+  /// The lines of the file last asked about.
+  last: Option<(Id, HashSet<u64>)>,
 }
+
+const DEEP_UP_TO: usize = 512;
+/// How many pairs of versions are asked what they are merged from, for one file.
+const PAIRS_UP_TO: usize = 256;
 
 fn derived(key: &Key, how: &str) -> Key {
   *blake3::hash(&[&key[..], how.as_bytes()].concat()).as_bytes()
@@ -253,6 +279,9 @@ impl<'a> Graph<'a> {
       said,
       walks: Default::default(),
       making: Vec::new(),
+      deep: 0,
+      pairs: 0,
+      last: None,
     }
   }
 
@@ -345,6 +374,16 @@ impl<'a> Graph<'a> {
   }
 
   fn resolve(&mut self, what: &Ref) -> Result<Option<usize>> {
+    if self.deep >= DEEP_UP_TO {
+      return Ok(None);
+    }
+    self.deep += 1;
+    let found = self.found(what);
+    self.deep -= 1;
+    found
+  }
+
+  fn found(&mut self, what: &Ref) -> Result<Option<usize>> {
     let known = self.known;
     let key = match what {
       Ref::Commit(id) => return self.commit(*id).map(Some),
@@ -658,7 +697,7 @@ impl<'a> Graph<'a> {
       // The commit says nothing of this file, nor whether it is as the commit has it: what is
       // written and not committed is told by the next state.
       if commit && now != had {
-        let mut on = self.on_top(side, cur, now, state)?;
+        let mut on = self.on_top(side, cur, now, state, None)?;
         on.parents.push(Ref::Commit(base));
         self.push(side, at, name, true, now, on)?;
         return Ok(());
@@ -692,7 +731,7 @@ impl<'a> Graph<'a> {
       }
     }
     if forward {
-      let mut on = self.on_top(side, cur, now, state)?;
+      let mut on = self.on_top(side, cur, now, state, (now == committed).then_some(pc))?;
       if !on.parents.contains(&by) {
         on.parents.push(by);
       }
@@ -848,7 +887,7 @@ impl<'a> Graph<'a> {
       return Ok(());
     }
     let state = &self.known.lives[side].states[at];
-    let mut on = self.on_top(side, cur, now, state)?;
+    let mut on = self.on_top(side, cur, now, state, None)?;
     on.parents.extend(asides.map(|step| self.own(side, step)));
     let name = self.walks[side].name;
     let key = if self.made_at(side, &name) { derived(&name, "wrote") } else { name };
@@ -859,7 +898,7 @@ impl<'a> Graph<'a> {
   /// What a version of this content is on top of, made where the file was at `cur`: that one, or
   /// where something that had come into it is wholly out again and no commit says so, the version
   /// before that came. And a version here before that was the same.
-  fn on_top(&mut self, side: usize, cur: usize, now: Option<Entry>, state: &State) -> Result<OnTop> {
+  fn on_top(&mut self, side: usize, cur: usize, now: Option<Entry>, state: &State, over: Over) -> Result<OnTop> {
     let same = self.walks[side].steps.iter().enumerate().rposition(|(n, made)| n != cur && !made.step.aside && made.step.entry == now);
     let in_same: Vec<usize> =
       same.map_or(Vec::new(), |same| self.walks[side].steps[same].arrivals.iter().map(|arrival| arrival.came).collect());
@@ -867,7 +906,7 @@ impl<'a> Graph<'a> {
     let (mut dropped, mut arrivals) = (made.dropped.clone(), made.arrivals.to_vec());
     let (mut at, mut gone) = (cur, Vec::new());
     // From before one of them, what came before that may be out as well.
-    while let Some(first) = self.put_back(side, at, &arrivals, now, state, &in_same)? {
+    while let Some(first) = self.put_back((side, at), &arrivals, now, state, &in_same, over)? {
       at = at.min(arrivals[first].before);
       gone.extend(arrivals.drain(first..).map(|arrival| arrival.came));
       let mut then = self.walks[side].steps[at].arrivals.to_vec();
@@ -905,12 +944,12 @@ impl<'a> Graph<'a> {
   /// in when the file was as it is now before.
   fn put_back(
     &mut self,
-    side: usize,
-    step: usize,
+    (side, step): (usize, usize),
     arrivals: &[Rc<Arrival>],
     now: Option<Entry>,
     state: &State,
     in_same: &[usize],
+    over: Over,
   ) -> Result<Option<usize>> {
     let had = self.walks[side].steps[step].step.entry;
     let mut committed = None;
@@ -922,8 +961,8 @@ impl<'a> Graph<'a> {
       let back = state.restored || as_came || self.walks[side].steps[..=arrival.before].iter().any(|made| made.step.entry == now);
       // Of a file that is another than before, some of it may be out and some in: of one that is as
       // it was, only what is all in is.
-      let stays = if back { there.is && !there.out && !there.over } else { there.is || !there.out };
-      if stays || in_same.contains(&arrival.came) {
+      let stays = if back { there.is && there.all && !there.over } else { there.is || !there.out };
+      if stays || in_same.contains(&arrival.came) || over.is_some_and(|over| over == arrival.theirs) {
         continue;
       }
       // It was out before: what came later from where it came from took it out.
@@ -953,9 +992,9 @@ impl<'a> Graph<'a> {
   /// What of an arrival is in a file, by its lines where it has any.
   fn there(&mut self, arrival: &Arrival, now: Option<Entry>) -> Result<There> {
     let (is, out, other) = (
-      There { is: true, out: false, over: false },
-      There { is: false, out: true, over: false },
-      There { is: false, out: false, over: false },
+      There { is: true, out: false, over: false, all: true },
+      There { is: false, out: true, over: false, all: false },
+      There { is: false, out: false, over: false, all: false },
     );
     if now == arrival.theirs {
       return Ok(is);
@@ -985,12 +1024,22 @@ impl<'a> Graph<'a> {
     }
     if arrival.hunks.get().is_none() {
       let found = match (self.text(&base)?, self.text(&theirs)?) {
-        (Some(base), Some(theirs)) => Some(Hunks { all: regions(&base, &theirs), base }),
+        (Some(base), Some(theirs)) => Some(Hunks::of(base, &theirs)),
         _ => None,
       };
       let _ = arrival.hunks.set(found);
     }
     let Some(Some(hunks)) = arrival.hunks.get() else { return Ok(other) };
+    if let Some([new, old]) = &hunks.told {
+      if self.last.as_ref().is_none_or(|(id, _)| *id != now.id) {
+        let Some(text) = self.text(&now)? else { return Ok(other) };
+        self.last = Some((now.id, textdiff::lines(&text).into_iter().map(hash).collect()));
+      }
+      let lines = &self.last.as_ref().expect("just made").1;
+      if new.iter().all(|line| lines.contains(line)) && !old.iter().any(|line| lines.contains(line)) {
+        return Ok(is);
+      }
+    }
     let Some(now) = self.text(&now)? else { return Ok(other) };
     Ok(hunks.there(&now))
   }
@@ -1029,7 +1078,8 @@ impl<'a> Graph<'a> {
   /// The versions two are merged from: one, or where neither of several both have is on top of the
   /// other, those with what each pair of them is merged from in turn.
   pub fn bases(&mut self, a: usize, b: usize, on: Option<Entry>, deep: usize) -> Result<Bases> {
-    let latest = if deep < 16 { self.latest(a, b)? } else { Vec::new() };
+    self.pairs += 1;
+    let latest = if deep < 16 && self.pairs <= PAIRS_UP_TO { self.latest(a, b)? } else { Vec::new() };
     let Some(((first, entry), rest)) = latest.split_first() else { return Ok(Bases { first: on, rest: Vec::new() }) };
     let mut bases = Bases { first: *entry, rest: Vec::new() };
     for (node, entry) in rest {
@@ -1073,10 +1123,27 @@ impl<'a> Graph<'a> {
   }
 }
 
+fn hash(line: &[u8]) -> u64 {
+  let mut hasher = std::hash::DefaultHasher::new();
+  std::hash::Hasher::write(&mut hasher, line);
+  std::hash::Hasher::finish(&hasher)
+}
+
 impl Hunks {
+  fn of(base: Vec<u8>, theirs: &[u8]) -> Hunks {
+    let all = regions(&base, theirs);
+    let lines = textdiff::lines(&base);
+    let had: HashSet<&[u8]> = lines.iter().copied().collect();
+    let new: Vec<&[u8]> = all.iter().flat_map(|hunk| textdiff::lines(&hunk.2)).collect();
+    let tells = all.iter().all(|hunk| !hunk.2.is_empty()) && !new.iter().any(|line| had.contains(line));
+    let old = all.iter().flat_map(|hunk| &lines[hunk.0..hunk.1]);
+    let told = tells.then(|| [new.iter().map(|line| hash(line)).collect(), old.map(|line| hash(line)).collect()]);
+    Hunks { base, all, told }
+  }
+
   fn there(&self, now: &[u8]) -> There {
     let made = regions(&self.base, now);
-    let mut found = There { is: false, out: false, over: false };
+    let mut found = There { is: false, out: false, over: false, all: true };
     for hunk in &self.all {
       let beside: Vec<&Region> = made.iter().filter(|b| touch(hunk, b)).collect();
       let lines: HashSet<&[u8]> = beside.iter().flat_map(|(_, _, added)| textdiff::lines(added)).collect();
@@ -1085,11 +1152,13 @@ impl Hunks {
       let telling: Vec<&&[u8]> =
         added.iter().filter(|line| line.iter().filter(|b| b.is_ascii_alphanumeric() || **b >= 128).count() > 2).collect();
       let is = match telling.is_empty() {
-        true => !added.is_empty() && added.iter().all(|line| lines.contains(line)),
+        true => added.iter().filter(|line| lines.contains(*line)).count() * 2 > added.len(),
         false => telling.iter().any(|line| lines.contains(**line)),
       };
+      let all = added.iter().all(|line| lines.contains(line));
       let gone = (hunk.0..hunk.1).filter(|at| beside.iter().any(|b| b.0 <= *at && *at < b.1)).count();
       let whole = gone == hunk.1 - hunk.0;
+      found.all &= whole && all;
       if is || added.is_empty() && whole {
         found.is = true;
         found.over |= !is && beside.iter().any(|b| !b.2.is_empty());
@@ -1103,7 +1172,7 @@ impl Hunks {
   }
 }
 
-fn regular(entry: &Entry) -> bool {
+pub(crate) fn regular(entry: &Entry) -> bool {
   entry.mode == 0o100644 || entry.mode == 0o100755
 }
 
