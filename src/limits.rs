@@ -129,6 +129,19 @@ pub fn lock_within(file: &std::fs::File, what: &str, limit: Option<Duration>, ho
   }
 }
 
+/// How long a workspace that is read without its lock is read again for while it is being recorded:
+/// between the two files that say so are some milliseconds. After that it is taken as it was read.
+pub const PEER_SETTLES: Duration = Duration::from_secs(5);
+
+/// Whether a process holds the lock of this file, which is neither made nor written: held shared, for
+/// no longer than it takes to ask.
+pub fn is_locked(path: &std::path::Path) -> bool {
+  let Ok(file) = crate::store::open_regular(path) else { return false };
+  // SAFETY: the descriptor is open for as long as `file` is, and closing it lets go.
+  let got = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0;
+  !got && std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK)
+}
+
 /// Run a child to its end, at most `limit`; past it, the child and everything it started (its
 /// process group) is stopped and an error says so. The child is put in a process group of its
 /// own for that, so it must not need the terminal's.
@@ -605,8 +618,9 @@ pub fn trace_step(line: &str) {
 /// process not yet ended; `signal-stopping`, the same for a signal; `runner-letting-go`, a runner
 /// of the conditions done with its rounds and about to let go of its lock; `branch-looked`,
 /// `checkout -b`, or `checkout` of a branch only origin has, sure the branch is not there and not
-/// yet making it). Several, between commas, are
-/// each paused at. Nothing else reads it.
+/// yet making it; `snapshot-logged`, a snapshot said in the log and not yet where the workspace is;
+/// `take-other-opened`, a taking that knows where the other is and not yet its log). Several,
+/// between commas, are each paused at. Nothing else reads it.
 pub fn pause_at(point: &str) {
   if std::env::var("NV_PAUSE_AT").is_ok_and(|at| at.split(',').any(|at| at == point)) {
     std::thread::sleep(Duration::from_secs(2));

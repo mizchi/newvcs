@@ -5802,6 +5802,7 @@ fn snapshot_on(store: &mut Store, ws: &mut Workspace, author: &str, look: Look, 
       .map_err(|e| e.to_string())?;
   }
   ws.log("snapshot", &id)?;
+  crate::limits::pause_at("snapshot-logged");
   // The files do not move with the head: killed between the head and the index, the index would
   // not know of a file the head has, and its going would never be seen (twenty-fourth round). What
   // the index is to say is noted first, as a commit notes it (`load_index`).
@@ -10604,12 +10605,21 @@ fn read_held(file: &std::fs::File) -> Option<Vec<u8>> {
   Some(bytes)
 }
 
+/// Whether an error says that nothing is at a path, and not that it could not be asked.
+fn is_none_there(why: &std::io::Error) -> bool {
+  matches!(why.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory)
+}
+
 fn saved_since_looked(store: &mut Store, ws: &Workspace, index: &Index, path: &[u8], eols: &mut Eols) -> Result<Since> {
   if link_on_the_way(&ws.root, path).is_some() {
     return Ok(Since::Same);
   }
   let full = ws.root.join(to_path(path));
-  let Ok(meta) = std::fs::symlink_metadata(&full) else { return Ok(Since::Same) };
+  let meta = match std::fs::symlink_metadata(&full) {
+    Ok(meta) => meta,
+    Err(why) if is_none_there(&why) => return Ok(Since::Same),
+    Err(_) => return Ok(Since::Unread),
+  };
   if !meta.is_file() && !meta.file_type().is_symlink() {
     return Ok(Since::Same);
   }
@@ -10772,7 +10782,7 @@ pub fn write_entries(
 ) -> Result<()> {
   let mut eols = Eols::of_worktree(&ws.root);
   let mut ways = Ways::default();
-  let mut late = Late::default();
+  let mut late = Late::of(format!("nv git {command}"));
   let _aside = SetAside::hold();
   made_way_begin();
   for (path, entry) in entries {
@@ -10786,7 +10796,7 @@ pub fn write_entries(
   let writing: std::collections::HashSet<&[u8]> = entries.iter().map(|(path, _)| path.as_slice()).collect();
   let filling = fill_made_way(store, &ws.root, &ws.load_index(), &|path| writing.contains(path))?;
   late.keep(store, ws, filling.displaced, |_| None)?;
-  late.say(&format!("nv git {command}"));
+  drop(late);
   unfilled(ws, &filling.unwritten)?;
   Ok(())
 }
@@ -10810,13 +10820,17 @@ pub(crate) fn unfilled(ws: &Workspace, unwritten: &[(Vec<u8>, String)]) -> Resul
 
 /// What a command that writes over files took out of their paths after it last looked at them:
 /// the paths, and the state that keeps it.
-#[derive(Default)]
 struct Late {
+  command: String,
   paths: Vec<String>,
   kept: Option<Id>,
 }
 
 impl Late {
+  fn of(command: String) -> Late {
+    Late { command, paths: Vec::new(), kept: None }
+  }
+
   /// Keep each of `displaced` that is not what was looked at there, on the last state kept.
   fn keep(
     &mut self,
@@ -10843,11 +10857,16 @@ impl Late {
     }
     Ok(())
   }
+}
 
-  fn say(&self, command: &str) {
+/// Said once it is let go of, however what writes the files ends: nothing else has the name of what
+/// was kept (a review of `nv take`: stopped by a later file, it was not said).
+impl Drop for Late {
+  fn drop(&mut self) {
     if let Some(state) = self.kept {
       eprintln!(
-        "nv: written to while `{command}` wrote over them, after they were looked at: {}. What reached them then is in no file now: it is kept in state {} (`nv restore <dir> {}` goes to it)",
+        "nv: written to while `{}` wrote over them, after they were looked at: {}. What reached them then is in no file now: it is kept in state {} (`nv restore <dir> {}` goes to it)",
+        self.command,
         self.paths.join(", "),
         &hex(&state)[..12],
         &hex(&state)[..12]
@@ -11100,7 +11119,7 @@ fn make_move(store: &mut Store, ws: &mut Workspace, planned: &Move, resuming: bo
   // What `nv git` staged over the index, read when a file gone from disk is first removed.
   let mut gits_index: Option<crate::gitcli::Staged> = None;
   // What a swap took out of a path, and the state that keeps what was not looked at.
-  let (mut displaced, mut late) = (Vec::new(), Late::default());
+  let (mut displaced, mut late) = (Vec::new(), Late::of(format!("nv git {}", planned.command)));
   let _aside = SetAside::hold();
   made_way_begin();
   for (path, was, becomes) in order {
@@ -11232,7 +11251,7 @@ fn make_move(store: &mut Store, ws: &mut Workspace, planned: &Move, resuming: bo
     }
   }
   late.keep(store, ws, filling.displaced, |_| None)?;
-  late.say(&format!("nv git {}", planned.command));
+  drop(late);
   unfilled(ws, &filling.unwritten)?;
   if !kept.is_empty() {
     eprintln!("nv: changed since the {} was cut short, and left as they are: {}", planned.command, kept.join(", "));
@@ -11610,7 +11629,7 @@ pub fn apply_plan(store: &mut Store, ws: &Workspace, changes: &[Change], command
 fn write_changes(store: &mut Store, ws: &Workspace, changes: &[Change], command: &str) -> Result<Index> {
   let mut index = ws.load_index();
   let mut placed = Placed::default();
-  let mut over = Over::begin(ws);
+  let mut over = Over::begin(ws, command);
   for (path, entry) in changes {
     // What is outside the view is the commit's, not the disk's: nothing there is written.
     if !in_view(&ws.prefixes, path, false) {
@@ -11622,7 +11641,7 @@ fn write_changes(store: &mut Store, ws: &Workspace, changes: &[Change], command:
     }
     crate::limits::die_at("take-file");
   }
-  over.end(store, ws, &index, changes, &mut placed, command)?;
+  over.end(store, ws, &index, changes, &mut placed)?;
   placed.into_index(&mut index);
   Ok(index)
 }
@@ -11639,9 +11658,9 @@ struct Over {
 }
 
 impl Over {
-  fn begin(ws: &Workspace) -> Over {
+  fn begin(ws: &Workspace, command: &str) -> Over {
     made_way_begin();
-    Over { eols: Eols::of_worktree(&ws.root), ways: Ways::default(), late: Late::default(), _aside: SetAside::hold() }
+    Over { eols: Eols::of_worktree(&ws.root), ways: Ways::default(), late: Late::of(format!("nv {command}")), _aside: SetAside::hold() }
   }
 
   /// The file at `path` becomes `entry`, or none.
@@ -11703,8 +11722,11 @@ impl Over {
         self.ways.forget();
         let (_, aside) = unplace_setting_aside(&ws.root, path);
         // Still there, in a directory that may not be written, it is not one that was removed.
-        if aside.is_none() && link_on_the_way(&ws.root, path).is_none() && std::fs::symlink_metadata(&full).is_ok_and(|meta| !meta.is_dir())
-        {
+        let there = || match std::fs::symlink_metadata(&full) {
+          Ok(meta) => !meta.is_dir(),
+          Err(why) => !is_none_there(&why),
+        };
+        if aside.is_none() && link_on_the_way(&ws.root, path).is_none() && there() {
           return Err(format!(
             "cannot remove {}: may the directory it is in be written?",
             String::from_utf8_lossy(&crate::gitcli::quoted(path, false))
@@ -11719,14 +11741,14 @@ impl Over {
 
   /// Each directory made where a link stood is given all the workspace had under it that was not
   /// written here (`fill_made_way`), and what was kept is said.
-  fn end(mut self, store: &mut Store, ws: &Workspace, index: &Index, changes: &[Change], placed: &mut Placed, command: &str) -> Result<()> {
+  fn end(mut self, store: &mut Store, ws: &Workspace, index: &Index, changes: &[Change], placed: &mut Placed) -> Result<()> {
     let own: std::collections::HashSet<&[u8]> = changes.iter().map(|(path, _)| path.as_slice()).collect();
     let filling = fill_made_way(store, &ws.root, index, &|path| own.contains(path))?;
     for (file, indexed) in filling.placed {
       placed.add(file, indexed);
     }
     self.late.keep(store, ws, filling.displaced, |_| None)?;
-    self.late.say(&format!("nv {command}"));
+    drop(self.late);
     unfilled(ws, &filling.unwritten)
   }
 }
@@ -11801,6 +11823,7 @@ pub fn take_changes(store: &mut Store, ws: &mut Workspace, changes: Vec<Change>,
   crate::write_durable(&taking(ws), format!("{} {before} {}\n", hex(&id), hex(command.as_bytes())))?;
   let mut index = write_changes(store, ws, &written, command)?;
   ws.log("snapshot", &id)?;
+  crate::limits::die_at("take-logged");
   ws.head = Some(id);
   ws.save()?;
   crate::limits::die_at("take-head");
@@ -11938,8 +11961,8 @@ pub fn finish_taking(store: &mut Store, ws: &mut Workspace) -> Result<bool> {
     }
     let root = |store: &mut Store, id: Option<Id>| id.map_or(Ok(None), |id| root_of(store, &id));
     let (from, to) = (root(store, was)?, root(store, Some(target))?);
-    let mut over = Over::begin(ws);
     let command = taken_half(ws).unwrap_or_default();
+    let mut over = Over::begin(ws, &command);
     let mut changed = Vec::new();
     if command == "take" && ws.head != Some(target) {
       for (path, entry) in crate::manifest::diff(store, from, to)?.into_iter().filter(|(path, _)| in_view(&ws.prefixes, path, false)) {
@@ -11983,7 +12006,7 @@ pub fn finish_taking(store: &mut Store, ws: &mut Workspace) -> Result<bool> {
         None => index.remove(&path),
       }
     }
-    over.end(store, ws, &index, &changes, &mut placed, &command)?;
+    over.end(store, ws, &index, &changes, &mut placed)?;
     if undo {
       placed.into_index(&mut index);
       index.save()?;

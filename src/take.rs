@@ -52,7 +52,6 @@ impl Other {
         return Err(format!("{} is no file: nothing of {} is read", file.display(), root.display()));
       }
     }
-    let ws = Workspace::open(&root)?;
     let none = || {
       format!(
         "{} has no checkpoint: no state of it has passed every condition it declares (`nv checkpoint {}` runs them)",
@@ -60,11 +59,24 @@ impl Other {
         root.display()
       )
     };
-    let state = checks::last_passed(&root).ok_or_else(none)?;
-    // One that has none yet has no checkpoint either.
-    let log = ws.operations_up_to(taken::NOTE_UP_TO).ok_or_else(|| {
-      format!("{} is no log to be read, or longer than is read of another workspace's (64 MB)", root.join(META).join("oplog").display())
-    })?;
+    let started = std::time::Instant::now();
+    let (ws, state, log) = loop {
+      let ws = Workspace::open(&root)?;
+      crate::limits::pause_at("take-other-opened");
+      let state = checks::last_passed(&root).ok_or_else(none)?;
+      // One that has none yet has no checkpoint either.
+      let log = ws.operations_up_to(taken::NOTE_UP_TO).ok_or_else(|| {
+        format!("{} is no log to be read, or longer than is read of another workspace's (64 MB)", root.join(META).join("oplog").display())
+      })?;
+      // It may be recording, and its lock is not taken for this: what is read is read again where it
+      // moved meanwhile, or is about to be where its log says. One that records all the while is
+      // read as it can be.
+      let moving = Workspace::open(&root)?.head != ws.head || about_to_move(&ws, &log);
+      if !moving || started.elapsed() > crate::limits::PEER_SETTLES {
+        break (ws, state, log);
+      }
+      std::thread::sleep(std::time::Duration::from_millis(1));
+    };
     // Gone back from since, it is work its writer let go of: unless that is where they stand all the
     // same, gone back to a state of the same files.
     let (id, states) = (hex(&state), log.iter().enumerate());
@@ -85,6 +97,16 @@ impl Other {
   fn root(&self) -> &Path {
     &self.ws.root
   }
+}
+
+/// Whether the state another workspace's log says last is one it has yet to stand on: said just now,
+/// by a command that is still at it.
+fn about_to_move(ws: &Workspace, log: &[(u128, String, String)]) -> bool {
+  let Some((time, _, id)) = log.iter().rfind(|(_, what, _)| taken::says_a_state(what)) else { return false };
+  let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |now| now.as_millis());
+  ws.head.map(|head| hex(&head)).as_ref() != Some(id)
+    && now.abs_diff(*time) < crate::limits::PEER_SETTLES.as_millis()
+    && crate::limits::is_locked(&ws.root.join(META).join("lock"))
 }
 
 /// Take the last checkpoint of the workspace at `other` into the one at `root`, or only try it.

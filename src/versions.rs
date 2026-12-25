@@ -73,8 +73,19 @@ pub(crate) struct Live {
   /// commit that has another than the commit the one before stood on.
   pub changed: HashMap<Vec<u8>, Vec<At>>,
   pub moved: HashMap<Vec<u8>, Vec<At>>,
+  /// The states before which a commit that is under them, and no state here, changed a path or a
+  /// directory: what it made of a file may be as it was again, and it is the commits that say so.
+  pub passed_over: HashMap<Vec<u8>, Vec<usize>>,
   /// The state that is asked about.
   pub view: usize,
+}
+
+impl Live {
+  fn passed_over(&self, path: &[u8]) -> impl Iterator<Item = usize> {
+    let above = path.iter().enumerate().filter(|(_, b)| **b == b'/').map(|(at, _)| at);
+    let of = [0].into_iter().chain(above).chain([path.len()]);
+    of.filter_map(|end| self.passed_over.get(&path[..end])).flatten().copied()
+  }
 }
 
 /// Which commits are below which, of those asked about: the next ones below each.
@@ -487,6 +498,8 @@ impl<'a> Graph<'a> {
     let live = &self.known.lives[side];
     let changed = live.changed.get(self.path).map_or(&[][..], |all| all);
     let mut todo: Vec<usize> = Vec::new();
+    let known_here = !changed.is_empty();
+    todo.extend((0..live.states.len()).filter(|state| known_here && live.states[*state].fork));
     for (state, events) in &live.events {
       if events.iter().any(|event| self.known.says(&event.key, self.path)) || !changed.is_empty() {
         todo.push(*state);
@@ -495,10 +508,11 @@ impl<'a> Graph<'a> {
     if changed.is_empty() && todo.is_empty() {
       return todo;
     }
-    for (state, _) in changed.iter().chain(live.moved.get(self.path).into_iter().flatten()) {
-      todo.push(*state);
+    let moved = live.moved.get(self.path).into_iter().flatten();
+    for state in changed.iter().chain(moved).map(|(state, _)| *state).chain(live.passed_over(self.path)) {
+      todo.push(state);
       // What the files were at a commit is told by the state after it.
-      if live.states[*state].base == Some(live.states[*state].id) && state + 1 < live.states.len() {
+      if live.states[state].base == Some(live.states[state].id) && state + 1 < live.states.len() {
         todo.push(state + 1);
       }
     }
@@ -539,6 +553,9 @@ impl<'a> Graph<'a> {
         }
         self.took(side, *state, event)?;
         self.walks[side].taken += 1;
+      }
+      if known.lives[side].states[*state].fork {
+        self.began_with(side, *state)?;
       }
       let walk = &mut self.walks[side];
       (walk.next, walk.told, walk.taken) = (state + 1, false, 0);
@@ -617,7 +634,10 @@ impl<'a> Graph<'a> {
       let all = all.get(self.path)?;
       all.binary_search_by_key(&at, |(state, _)| *state).ok().map(|n| all[n].1)
     };
-    let (changed, moved) = (said(&live.changed), said(&live.moved));
+    let (changed, mut moved) = (said(&live.changed), said(&live.moved));
+    if moved.is_none() && live.passed_over(self.path).any(|state| state == at) {
+      moved = known.in_commit(self.store, state.base, self.path)?;
+    }
     self.walks[side].name = state.key;
     let before = at.checked_sub(1).map(|at| &live.states[at]);
     let was = before.map_or(state.base, |before| before.base);
@@ -673,6 +693,24 @@ impl<'a> Graph<'a> {
       None => self.wrote(side, at, now)?,
     }
     Ok(0)
+  }
+
+  /// What a fork has and its commit has not came to it with the fork, as by a taking.
+  fn began_with(&mut self, side: usize, at: usize) -> Result<()> {
+    let base = self.known.lives[side].states[at].base;
+    let Some(cur) = self.walks[side].cur else { return Ok(()) };
+    let steps = &self.walks[side].steps;
+    let (had, node) = (steps[cur].step.entry, steps[cur].node);
+    let committed = self.known.in_commit(self.store, base, self.path)?.flatten();
+    let before = self.walks[side].steps[..cur].iter().rposition(|made| !made.step.aside && made.step.entry == committed);
+    let said = steps[cur].arrivals.iter().any(|arrival| arrival.theirs == had);
+    let Some(before) = before.filter(|_| had != committed && !said) else { return Ok(()) };
+    let arrival = Arrival { before, came: node, by: self.own(side, cur), base: committed, theirs: had, hunks: OnceCell::new() };
+    let step = &mut self.walks[side].steps[cur];
+    let mut arrivals = step.arrivals.to_vec();
+    arrivals.push(Rc::new(arrival));
+    step.arrivals = Rc::new(arrivals);
+    Ok(())
   }
 
   /// The workspace stands on another commit than it did.
@@ -735,10 +773,12 @@ impl<'a> Graph<'a> {
       if !on.parents.contains(&by) {
         on.parents.push(by);
       }
-      let arrival = Arrival { before: cur, came: into, by, base: pc, theirs: committed, hunks: OnceCell::new() };
-      let mut all = on.arrivals.to_vec();
-      all.push(Rc::new(arrival));
-      on.arrivals = Rc::new(all);
+      if committed != pc {
+        let arrival = Arrival { before: cur, came: into, by, base: pc, theirs: committed, hunks: OnceCell::new() };
+        let mut all = on.arrivals.to_vec();
+        all.push(Rc::new(arrival));
+        on.arrivals = Rc::new(all);
+      }
       let step = self.push(side, at, name, false, now, on)?;
       self.walks[side].steps[step].given = now == committed;
       return Ok(());
