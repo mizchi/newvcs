@@ -9452,10 +9452,11 @@ that failed first:
   commits between changed is asked about now. Found by making the failing seeds smaller.
 
 Of 40 of the second reviewer's seeds with Git and stashes, 25 pass, and 24 with the binary from before.
-Sixteen failing ones were made smaller. In twelve a writer leaves or amends a commit of their own, which
-says nothing of the line in it (`docs/limitations.md`). Two are errors of the tester's own, one has its
-model behind what was taken, and one is refused, both having changed the same lines. `tools/take-random.py`,
-240 new seeds and some 2,900 takings, finds nothing.
+Sixteen failing ones, of these and others, were made smaller. Twelve still have a `git switch`, a
+`git reset` or an amended commit among their few steps, which say nothing of the line that is gone with
+them (`docs/limitations.md`); not each was followed to its end. Two are errors of the tester's own, one
+has its model behind what was taken, and one is refused as the same lines changed in both.
+`tools/take-random.py`, 240 new seeds and some 2,900 takings, finds nothing.
 
 ## The open issues, gone through
 
