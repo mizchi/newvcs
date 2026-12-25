@@ -11677,6 +11677,19 @@ pub fn taken_half(ws: &Workspace) -> Option<String> {
   Some(command.unwrap_or_else(|| "link".to_string()))
 }
 
+/// Whether this is a directory with anything in it, however deep, but directories; or one that
+/// cannot be looked through.
+fn holds_a_file(dir: &Path) -> bool {
+  if !std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()) {
+    return false;
+  }
+  let Ok(listing) = std::fs::read_dir(dir) else { return true };
+  listing.into_iter().any(|entry| match entry {
+    Ok(entry) => !entry.file_type().is_ok_and(|t| t.is_dir()) || holds_a_file(&entry.path()),
+    Err(_) => true,
+  })
+}
+
 /// Finish a `take_changes` cut short, from its note: each file not yet what it was to become is
 /// written, except one that is neither that nor what it was, which someone changed since and
 /// which stays as it is, a change on top. Says whether there was one.
@@ -11729,10 +11742,13 @@ pub fn finish_taking(store: &mut Store, ws: &mut Workspace) -> Result<bool> {
         continue;
       }
       let before = match from {
-        Some(root) => crate::manifest::lookup(store, root, &path)?.map(|entry| (entry.mode, entry.id)),
+        // A directory was no file: gone or still there, what is at its path is no one's edit of it.
+        Some(root) => crate::manifest::lookup(store, root, &path)?.filter(|e| !e.is_dir()).map(|entry| (entry.mode, entry.id)),
         None => None,
       };
-      if !on_disk_is(store, ws, &mut eols, &path, before)? {
+      // But what was written in it since is, and it stays, with the directory it is in.
+      let written_in = entry.is_some_and(|e| e.mode != MODE_GITLINK) && holds_a_file(&ws.root.join(to_path(&path)));
+      if written_in || !on_disk_is(store, ws, &mut eols, &path, before)? {
         kept.push(String::from_utf8_lossy(&path).into_owned());
         continue;
       }

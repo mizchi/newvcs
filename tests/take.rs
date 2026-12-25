@@ -325,6 +325,48 @@ fn a_directory_and_a_file_change_places() {
   }
 }
 
+/// Killed at each file it writes while a directory becomes a file and a file a directory: the next
+/// taking finishes it, and what is on disk is what was taken in.
+#[test]
+fn a_change_of_places_cut_short_is_finished() {
+  let dir = two("places-killed");
+  ok(
+    &dir,
+    "cd mine && mkdir d && echo x > d/x && echo z > d/z && echo f > f && $NV commit . both --no-checks && rm -rf ../theirs && $NV fork . ../theirs",
+  );
+  ok(&dir, "cd theirs && rm -r d f && echo d > d && mkdir f && echo y > f/y && $NV checkpoint . 2>&1");
+  let mut killed = 0;
+  for nth in 1..=12 {
+    ok(&dir, "rm -rf here && $NV fork mine here && echo own > here/own");
+    let (code, _) = code_of(&dir, &format!("NV_DIE_AT=take-file:{nth} $NV take here theirs 2>&1"));
+    killed += u32::from(code != 0);
+    let said = ok(&dir, "$NV take here theirs 2>&1");
+    let now = code_of(&dir, "cd here && cat d f/y own && $NV status . 2>&1");
+    assert!(now.0 == 0 && now.1.starts_with("d\ny\nown"), "file {nth}: {said}\n{now:?}");
+  }
+  // What was written in the directory after the kill is not nv's to remove, nor in the way of the rest.
+  let mut met = 0;
+  for nth in 1..=killed {
+    ok(&dir, "rm -rf here && $NV fork mine here");
+    assert_ne!(code_of(&dir, &format!("NV_DIE_AT=take-file:{nth} $NV take here theirs 2>&1")).0, 0);
+    if ok(&dir, "test -f here/d && echo file || echo no") == "file" {
+      continue;
+    }
+    let cut = ok(&dir, "test -e here/d/x && echo no || echo yes") == "yes";
+    ok(&dir, "mkdir -p here/d && echo late > here/d/late");
+    let (code, said) = code_of(&dir, "$NV take here theirs 2>&1");
+    assert_eq!(ok(&dir, "cat here/d/late"), "late", "file {nth}: {said}");
+    if cut {
+      met += 1;
+      assert!(said.contains("left as they are: d"), "file {nth}: {code} {said}");
+      assert_eq!(ok(&dir, "cat here/f/y"), "y", "file {nth}: {said}");
+    }
+  }
+  assert!(met > 0, "never killed between the directory's files and the file");
+  // Two paths written and two removed, or more, in the copy and then here.
+  assert!(killed >= 8, "killed {killed} times");
+}
+
 /// What stands where the copy would go is not nv's to remove.
 #[test]
 fn a_directory_in_the_place_of_the_copy_is_left_alone() {

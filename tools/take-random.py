@@ -9,7 +9,7 @@ came to the two by different ways (`docs/limitations.md`), and then changes noth
 
   tools/take-random.py <nv> [seeds] [first seed] [steps]
 """
-import os, random, shutil, subprocess, sys, tempfile
+import os, random, shutil, signal, subprocess, sys, tempfile
 
 nv = os.path.abspath(sys.argv[1])
 seeds, first, steps = (int(a) for a in (sys.argv[2:] + ["20", "1", "40"][len(sys.argv) - 2:]))
@@ -50,7 +50,7 @@ def found(root):
 def one(seed):
   rnd = random.Random(seed)
   top = tempfile.mkdtemp(prefix="nv-take-")
-  counts = {"take": 0, "refused": 0}
+  counts = {"take": 0, "refused": 0, "killed": 0}
   said = []
   try:
     names = [f"w{i}" for i in range(rnd.choice([2, 2, 3, 4]))]
@@ -91,9 +91,13 @@ def one(seed):
         x = rnd.choice([n for n in names if n != w])
         line += f" from {x}"
         if op == "killed":
-          run(top, "take", w, x, die=rnd.choice(
+          code, out = run(top, "take", w, x, die=rnd.choice(
             ["take-tried", "take-file", "take-head", "fork-made", "take-pending", "take-written", "take-head:2"]
             + [f"take-file:{n}" for n in range(2, 8)]))
+          # Not every point is met by every taking (one with nothing new writes nothing): counted.
+          # What is not killed ends as a taking does, and the next one here says whether it may.
+          assert code in (0, 2, -signal.SIGKILL), f"{line}: the one to be killed: exit {code}\n{out}"
+          counts["killed"] += code == -signal.SIGKILL
         code, out = run(top, "take", w, x)
         if x not in passed:
           assert code == 2, f"{line}: took a checkpoint that is not there\n{out}"
@@ -121,7 +125,7 @@ def one(seed):
   return counts
 
 
-failed, total = 0, {"take": 0, "refused": 0}
+failed, total = 0, {"take": 0, "refused": 0, "killed": 0}
 for seed in range(first, first + seeds):
   counts = one(seed)
   if counts is None:
@@ -131,5 +135,5 @@ for seed in range(first, first + seeds):
   else:
     for key, n in counts.items():
       total[key] += n
-print(f"{seeds} seeds: {failed} failed; {total['take']} takings, {total['refused']} refused for a third writer's work")
+print(f"{seeds} seeds: {failed} failed; {total['take']} takings, {total['killed']} more killed, {total['refused']} refused for a third writer's work")
 sys.exit(1 if failed else 0)
