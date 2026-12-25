@@ -675,7 +675,18 @@ impl Between {
     asked.extend(points.values().flat_map(|point| point.commits()));
     let chains: Vec<&[Id]> = points.values().map(|point| &point.chain[..]).collect();
     let below = below(store, &asked, &chains)?;
-    let known = Known { lives, points, placed, below, trees: RefCell::default() };
+    // A state of a third workspace is in neither store, but where a fork's store is the same files
+    // under a second name: its tree is, copied with the note of it (`keep_theirs`).
+    let mut trees: HashMap<Id, Option<Option<Id>>> = HashMap::new();
+    for event in lives.iter().flat_map(|live| live.events.values().flatten()) {
+      if let Some(point) = points.get(&event.key)
+        && store.kind_of(&event.state)?.is_none()
+        && point.tree.is_none_or(|tree| store.contains(&tree))
+      {
+        trees.insert(event.state, Some(point.tree));
+      }
+    }
+    let known = Known { lives, points, placed, below, trees: RefCell::new(trees) };
     Ok(Some(Between { known, on, tree, above, undone: Default::default() }))
   }
 

@@ -9391,6 +9391,11 @@ common commit instead, and refused if they meet. What lost work before:
   again, up to four times, and then says why.
 - **What a killed command had left in `.nv/writing` came into every copy,** and was said to be work
   saved there.
+- **What a third workspace had was known only where a fork's store is the same files under a second
+  name,** as it is on Linux without clones, where all of this was tried. On macOS its states are in
+  neither store: work was refused, or put back, that had come by way of a third, and four tests
+  failed in CI. Its tree is read from the note of the taking now, and `NV_COPY_STORE` has the tests
+  and `tools/take-random.py` make on Linux what a fork is there.
 - **A file that could not be removed, its directory made read-only while the taking wrote, was noted
   as removed,** and was one put back at the next look. It is an error now, and finished later.
 - **A link put in the place of an empty directory as it made way was followed,** and empty directories

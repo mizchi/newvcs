@@ -10,6 +10,9 @@ another's work was not committed so, and is taken again. A workspace is removed 
 fork of another made under its name. A taking may be refused only where a third writer's work came
 to the two by different ways (`docs/limitations.md`), and then changes nothing.
 
+In every other seed a fork's store is a copy, as it is on a file system that makes clones: on one that
+does not it is the same files, and has what every other workspace recorded (`NV_COPY_STORE`).
+
 What was put back is told by file. Where a later version of a writer's took a file out that was not
 there in the first place, to put the rest back changes nothing of that file: it is out still, and
 stays out when an earlier version, which has it, is taken.
@@ -24,6 +27,7 @@ env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/nu
 for who in ("AUTHOR", "COMMITTER"):
   env.update({f"GIT_{who}_NAME": "T", f"GIT_{who}_EMAIL": "t@example.com"})
 env.pop("NV_DIE_AT", None)
+copied = "NV_COPY_STORE" in env
 
 
 def run(cwd, *args, die=None):
@@ -62,6 +66,9 @@ def git(root, *args):
 
 def one(seed):
   rnd = random.Random(seed)
+  env.pop("NV_COPY_STORE", None)
+  if copied or seed % 2:
+    env["NV_COPY_STORE"] = "1"
   top = tempfile.mkdtemp(prefix="nv-take-")
   counts = {"take": 0, "refused": 0, "killed": 0}
   said = []

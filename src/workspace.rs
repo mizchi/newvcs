@@ -419,6 +419,9 @@ fn share_log(from: &Path, to: &Path) -> std::io::Result<bool> {
     return Ok(true);
   }
   std::fs::remove_file(to)?;
+  if crate::limits::store_copied() {
+    return std::fs::copy(from, to).map(|_| false);
+  }
   std::fs::hard_link(from, to).or_else(|_| std::fs::copy(from, to).map(|_| ()))?;
   Ok(false)
 }

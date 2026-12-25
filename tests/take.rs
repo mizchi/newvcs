@@ -659,7 +659,7 @@ fn a_writer_who_went_back_is_followed() {
 /// of the second's to take back.
 #[test]
 fn a_workspace_made_again_under_a_name_is_another() {
-  let dir = several("again", &["a", "b"]);
+  let dir = several("asked-again", &["a", "b"]);
   ok(&dir, "perl -pi -e 's/^5$/five/' b/f && echo new > b/new && $NV checkpoint b 2>&1 && $NV take a b 2>&1");
   ok(&dir, "rm -rf b && $NV fork p b && perl -pi -e 's/^15$/more/' b/f && $NV checkpoint b 2>&1 && $NV take a b 2>&1");
   assert_eq!((line(&dir, "a/f", 5), line(&dir, "a/f", 15), line(&dir, "a/new", 1)), ("five".into(), "more".into(), "new".into()));
@@ -1591,6 +1591,30 @@ fn what_its_writer_goes_on_with_arrives_by_way_of_a_third() {
   checkpoint(&dir, "c");
   takes(&dir, "b", "c");
   assert_eq!(ok(&dir, "readlink b/link"), "two");
+}
+
+/// The same where no store has the third's states, as where a fork's store is a clone (APFS, Btrfs,
+/// XFS), and the same work recorded twice is not one state for having been recorded in one second:
+/// all of it was so in the first tests, on Linux, and four of them failed on macOS.
+#[test]
+fn what_a_third_had_is_known_where_no_store_has_its_states() {
+  let dir = several_beside_git("copied", &[]);
+  for name in ["a", "b", "c"] {
+    ok(&dir, &format!("NV_COPY_STORE=1 $NV fork p {name}"));
+  }
+  edit(&dir, "a/f", &[(10, "ten, as a had it")]);
+  ok(&dir, &format!("ln -s one a/link && $NV checkpoint a 2>&1 && {LATER}"));
+  takes(&dir, "b", "a");
+  ok(&dir, LATER);
+  takes(&dir, "c", "a");
+  ok(&dir, LATER);
+  edit(&dir, "a/f", &[(10, "10")]);
+  ok(&dir, &format!("ln -sfn two a/link && $NV checkpoint a 2>&1 && {LATER}"));
+  takes(&dir, "c", "a");
+  checkpoint(&dir, "c");
+  ok(&dir, LATER);
+  takes(&dir, "b", "c");
+  assert_eq!((ok(&dir, "readlink b/link"), line(&dir, "b/f", 10)), ("two".into(), "10".into()));
 }
 
 /// A file gone back to as the commit has it, where another's change of it was taken in, is not a

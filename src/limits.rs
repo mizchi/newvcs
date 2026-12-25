@@ -613,6 +613,14 @@ pub fn pause_at(point: &str) {
   }
 }
 
+/// Whether a fork's store is to be a copy where it would be the same files under a second name, where
+/// `NV_COPY_STORE` is set: for a test to have, on a file system with no clones, what a fork is on one
+/// that makes them (what is recorded in the one is not in the other). Nothing else reads it.
+#[cfg(target_os = "linux")]
+pub fn store_copied() -> bool {
+  std::env::var_os("NV_COPY_STORE").is_some()
+}
+
 /// Wait while `busy` says so, for a process that is not this one's child and so cannot be waited
 /// for, looking every 10 ms: as long as `limit`, and then an error that says what was waited for.
 pub fn wait_while(what: &str, limit: Option<Duration>, mut busy: impl FnMut() -> bool) -> Result<()> {
