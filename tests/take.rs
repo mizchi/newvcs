@@ -345,7 +345,7 @@ fn a_change_of_places_cut_short_is_finished() {
     let now = code_of(&dir, "cd here && cat d f/y own && $NV status . 2>&1");
     assert!(now.0 == 0 && now.1.starts_with("d\ny\nown"), "file {nth}: {said}\n{now:?}");
   }
-  // What was written in the directory after the kill is not nv's to remove, nor in the way of the rest.
+  // What was written in the directory after the kill is not nv's to remove: the taking is undone.
   let mut met = 0;
   for nth in 1..=killed {
     ok(&dir, "rm -rf here && $NV fork mine here");
@@ -359,8 +359,8 @@ fn a_change_of_places_cut_short_is_finished() {
     assert_eq!(ok(&dir, "cat here/d/late"), "late", "file {nth}: {said}");
     if cut {
       met += 1;
-      assert!(said.contains("left as they are: d"), "file {nth}: {code} {said}");
-      assert_eq!(ok(&dir, "cat here/f/y"), "y", "file {nth}: {said}");
+      assert!(code == 2 && said.contains("since the `nv take` was cut short: d."), "file {nth}: {code} {said}");
+      assert_eq!(ok(&dir, "cat here/f here/d/x here/d/z"), "f\nx\nz", "what was written is put back, file {nth}: {said}");
     }
   }
   assert!(met > 0, "never killed between the directory's files and the file");
@@ -888,4 +888,417 @@ fn what_a_condition_left_running_is_stopped_however_deep() {
   let ran = ok(&dir, "wc -c < ran");
   std::thread::sleep(std::time::Duration::from_millis(400));
   assert_eq!(ok(&dir, "wc -c < ran"), ran);
+}
+
+/// Edits, one after the other, each `file number text`: the line of that number is that text now.
+fn edit(dir: &Path, of: &str, lines: &[(usize, &str)]) {
+  let text = std::fs::read_to_string(dir.join(of)).unwrap();
+  let mut all: Vec<&str> = text.lines().collect();
+  for (n, now) in lines {
+    all[n - 1] = now;
+  }
+  std::fs::write(dir.join(of), all.join("\n") + "\n").unwrap();
+}
+
+fn checkpoint(dir: &Path, of: &str) {
+  ok(dir, &format!("$NV checkpoint {of} 2>&1"));
+}
+
+fn takes(dir: &Path, into: &str, from: &str) -> String {
+  ok(dir, &format!("$NV take {into} {from} 2>&1"))
+}
+
+/// The `nv restore` a taking printed goes back to between two takings: the first is still in, and
+/// the second comes again.
+#[test]
+fn going_back_to_between_two_takings_puts_back_the_second() {
+  let dir = several_beside_git("between", &["a", "b"]);
+  edit(&dir, "b/f", &[(2, "b2")]);
+  checkpoint(&dir, "b");
+  takes(&dir, "a", "b");
+  edit(&dir, "b/f", &[(8, "b8")]);
+  checkpoint(&dir, "b");
+  let said = takes(&dir, "a", "b");
+  let back = said.split('`').find(|part| part.starts_with("nv restore")).unwrap().replacen("nv", "$NV", 1);
+  ok(&dir, &format!("{back} 2>&1 && $NV checkpoint a 2>&1"));
+  assert_eq!((line(&dir, "a/f", 2), line(&dir, "a/f", 8)), ("b2".into(), "8".into()));
+  takes(&dir, "b", "a");
+  assert_eq!((line(&dir, "b/f", 2), line(&dir, "b/f", 8)), ("b2".into(), "b8".into()));
+  let said = takes(&dir, "a", "b");
+  assert_eq!(line(&dir, "a/f", 8), "b8", "{said}");
+}
+
+#[test]
+fn a_file_copied_by_hand_as_the_refusal_says_is_taken_and_may_be_put_back() {
+  let dir = several_beside_git("byhand", &["a", "b"]);
+  edit(&dir, "a/f", &[(6, "a6")]);
+  edit(&dir, "b/f", &[(7, "b7")]);
+  checkpoint(&dir, "b");
+  let (code, said) = code_of(&dir, "$NV take a b 2>&1");
+  assert_eq!(code, 2, "{said}");
+  ok(&dir, "$NV snapshot a && cp b/f a/f && $NV take a b 2>&1 && $NV restore a base 2>&1 && $NV checkpoint a 2>&1");
+  takes(&dir, "b", "a");
+  assert_eq!((line(&dir, "b/f", 6), line(&dir, "b/f", 7)), ("6".into(), "b7".into()));
+}
+
+/// Put back with Git and written in at once, next to what came in, before nv looked.
+#[test]
+fn a_file_put_back_and_edited_beside_what_came_in_takes_nothing_from_its_writer() {
+  let dir = several_beside_git("beside-it", &["a", "b"]);
+  edit(&dir, "b/f", &[(5, "b5"), (15, "b15")]);
+  checkpoint(&dir, "b");
+  takes(&dir, "a", "b");
+  ok(&dir, "git -C a checkout -q -- f");
+  edit(&dir, "a/f", &[(6, "a6")]);
+  checkpoint(&dir, "a");
+  let (code, said) = code_of(&dir, "$NV take b a 2>&1");
+  // The two lines meet, side by side: refused, or both there.
+  assert!(code == 2 || code == 0 && line(&dir, "b/f", 6) == "a6", "{code} {said}");
+  assert_eq!((line(&dir, "b/f", 5), line(&dir, "b/f", 15)), ("b5".into(), "b15".into()), "{said}");
+}
+
+#[test]
+fn a_file_written_again_after_its_removal_was_taken_is_its_writers() {
+  let dir = several_beside_git("written-again", &["a", "b"]);
+  ok(&dir, "echo hello > a/w && $NV snapshot a && rm a/w && echo 2 > a/k && $NV checkpoint a 2>&1");
+  takes(&dir, "b", "a");
+  ok(&dir, "$NV restore a base 2>&1 && echo hello > a/w && echo b > b/b && $NV checkpoint b 2>&1");
+  takes(&dir, "a", "b");
+  assert!(dir.join("a/w").exists());
+}
+
+/// What somebody took out themselves stays out, whichever way they did it and it comes back.
+#[test]
+fn what_was_taken_out_on_purpose_stays_out() {
+  // In a commit of their own, on top of one that came by Git.
+  let dir = several_beside_git("out-git", &["a", "b"]);
+  edit(&dir, "b/f", &[(5, "b5")]);
+  ok(&dir, "echo n > b/new && $NV checkpoint b 2>&1 && git -C b add -A && git -C b commit -qm b && git -C a pull -q --ff-only ../b main");
+  edit(&dir, "a/f", &[(5, "5")]);
+  ok(&dir, "git -C a rm -q new && git -C a commit -qam out");
+  takes(&dir, "a", "b");
+  assert!(line(&dir, "a/f", 5) == "5" && !dir.join("a/new").exists());
+
+  // By the one who wrote it, while the other went back and forth.
+  let dir = several_beside_git("out-forth", &["a", "b"]);
+  ok(&dir, "true");
+  edit(&dir, "b/f", &[(2, "b2")]);
+  checkpoint(&dir, "b");
+  takes(&dir, "a", "b");
+  ok(&dir, "$NV restore a base 2>&1 && $NV restore a '~0' 2>&1 && $NV checkpoint a 2>&1 && $NV restore b base 2>&1");
+  takes(&dir, "b", "a");
+  assert_eq!(line(&dir, "b/f", 2), "2");
+
+  // Gone back from to before a commit of theirs.
+  let dir = several_beside_git("out-before", &["a", "b"]);
+  ok(&dir, "echo n > a/n && $NV mark a m && $NV commit a c 2>&1");
+  edit(&dir, "a/f", &[(8, "a8")]);
+  checkpoint(&dir, "a");
+  takes(&dir, "b", "a");
+  ok(&dir, "$NV restore a m 2>&1 && echo k > b/k && $NV checkpoint b 2>&1");
+  takes(&dir, "a", "b");
+  assert!(line(&dir, "a/f", 8) == "8" && dir.join("a/k").exists());
+
+  // Put back with Git, and a commit asked for with nothing in it.
+  let dir = several_beside_git("out-empty", &["a", "b"]);
+  edit(&dir, "a/f", &[(5, "a5")]);
+  checkpoint(&dir, "a");
+  takes(&dir, "b", "a");
+  ok(&dir, "$NV checkpoint b 2>&1 && git -C a reset -q --hard");
+  code_of(&dir, "$NV commit a x 2>&1");
+  takes(&dir, "a", "b");
+  assert_eq!(line(&dir, "a/f", 5), "5");
+}
+
+/// Refusals where nobody disagrees.
+#[test]
+fn what_came_by_git_and_by_a_taking_is_not_met_as_two_changes() {
+  let dir = several_beside_git("both-ways-git", &["a", "b"]);
+  edit(&dir, "b/f", &[(5, "b5")]);
+  ok(&dir, "$NV checkpoint b 2>&1 && git -C b commit -qam b && git -C a pull -q --ff-only ../b main");
+  edit(&dir, "a/f", &[(6, "a6")]);
+  takes(&dir, "a", "b");
+  assert_eq!((line(&dir, "a/f", 5), line(&dir, "a/f", 6)), ("b5".into(), "a6".into()));
+
+  let dir = several_beside_git("three-ways", &["a", "b", "c"]);
+  edit(&dir, "c/f", &[(5, "c5")]);
+  checkpoint(&dir, "c");
+  takes(&dir, "a", "c");
+  ok(&dir, "git -C a commit -qam a && git -C b pull -q --ff-only ../a main && $NV checkpoint b 2>&1");
+  edit(&dir, "c/f", &[(5, "c5 better")]);
+  takes(&dir, "c", "b");
+  assert_eq!(line(&dir, "c/f", 5), "c5 better");
+  checkpoint(&dir, "c");
+  takes(&dir, "b", "c");
+  assert_eq!(line(&dir, "b/f", 5), "c5 better");
+}
+
+#[test]
+fn one_that_wrote_nothing_and_went_back_is_not_met() {
+  let dir = several_beside_git("nothing", &["a", "b"]);
+  edit(&dir, "b/f", &[(6, "b6")]);
+  checkpoint(&dir, "b");
+  takes(&dir, "a", "b");
+  ok(&dir, "$NV checkpoint a 2>&1 && $NV mark a m");
+  edit(&dir, "b/f", &[(5, "b5")]);
+  checkpoint(&dir, "b");
+  takes(&dir, "a", "b");
+  edit(&dir, "b/f", &[(5, "b5 better")]);
+  // Its last checkpoint is where it is now.
+  ok(&dir, "$NV restore a m 2>&1 && $NV checkpoint a 2>&1");
+  takes(&dir, "b", "a");
+  assert_eq!((line(&dir, "b/f", 5), line(&dir, "b/f", 6)), ("b5 better".into(), "b6".into()));
+}
+
+#[test]
+fn a_file_made_anew_where_one_was_removed_is_a_change_like_another() {
+  let dir = several_beside_git("anew", &["a", "b"]);
+  ok(&dir, "rm a/g && $NV checkpoint a 2>&1");
+  takes(&dir, "b", "a");
+  ok(&dir, "echo 'something else, by b' > b/g && $NV checkpoint b 2>&1");
+  takes(&dir, "a", "b");
+  assert_eq!(line(&dir, "a/g", 1), "something else, by b");
+}
+
+#[test]
+fn an_empty_directory_is_not_in_the_way() {
+  let dir = several_beside_git("empty", &["a", "b"]);
+  ok(
+    &dir,
+    "mkdir -p a/e/in && echo 1 > a/e/in/x && git -C a add -A && git -C a commit -qm e && git -C b pull -q --ff-only ../a main && $NV checkpoint a 2>&1 && $NV checkpoint b 2>&1",
+  );
+  ok(&dir, "rm a/e/in/x && rm -r b/e && echo 'a file now' > b/e && $NV checkpoint b 2>&1");
+  takes(&dir, "a", "b");
+  assert_eq!(line(&dir, "a/e", 1), "a file now");
+}
+
+/// Killed while it wrote, and the writer made a file here where one was to come: it is not taken
+/// for this writer's answer to the other's.
+#[test]
+fn work_done_after_a_killed_taking_is_not_taken_for_what_was_taken_in() {
+  let mut cut = 0;
+  for nth in 1..=8 {
+    let dir = several_beside_git("killed-then-work", &["a", "b"]);
+    edit(&dir, "b/f", &[(5, "five")]);
+    ok(&dir, "rm b/g && echo theirs > b/new");
+    checkpoint(&dir, "b");
+    if code_of(&dir, &format!("NV_DIE_AT=take-file:{nth} $NV take a b 2>&1")).0 == 0 || dir.join("a/new").exists() {
+      continue;
+    }
+    cut += u32::from(dir.join("a/.nv/taking").exists());
+    ok(&dir, "echo mine > a/new");
+    for _ in 0..2 {
+      let (code, said) = code_of(&dir, "$NV take a b 2>&1");
+      assert!(code == 2 && said.contains("new (made in both"), "file {nth}: {code} {said}");
+      assert_eq!(ok(&dir, "cat a/new; sed -n 5p a/f; ls a"), "mine\n5\nf\ng\nnew\nnv.toml", "file {nth}: {said}");
+    }
+    checkpoint(&dir, "a");
+    let (code, said) = code_of(&dir, "$NV take b a 2>&1");
+    assert_eq!((code, ok(&dir, "cat b/new; sed -n 5p b/f; ls b")), (2, "theirs\nfive\nf\nnew\nnv.toml".into()), "file {nth}: {said}");
+  }
+  assert!(cut > 0, "never killed between the files here");
+}
+
+/// Killed while it wrote, and what is here committed with Git: nv follows, and what had not come
+/// yet comes with the next taking.
+#[test]
+fn a_commit_of_gits_after_a_killed_taking_is_followed() {
+  for command in ["snapshot a", "commit a m", "restore a base", "take a b"] {
+    let dir = several_beside_git(&format!("killed-then-git-{}", &command[..2]), &["a", "b"]);
+    edit(&dir, "b/f", &[(5, "five")]);
+    edit(&dir, "b/g", &[(2, "two")]);
+    checkpoint(&dir, "b");
+    assert_ne!(code_of(&dir, "NV_DIE_AT=take-file:3 $NV take a b 2>&1").0, 0);
+    ok(&dir, "cd a && echo mine > mine && git add -A && git commit -qm mine");
+    ok(&dir, &format!("$NV {command} 2>&1"));
+    takes(&dir, "a", "b");
+    assert_eq!((line(&dir, "a/f", 5), line(&dir, "a/g", 2), ok(&dir, "cat a/mine")), ("five".into(), "two".into(), "mine".into()));
+  }
+}
+
+/// What nv keeps under `.nv` is there, and not where a link of that name leads.
+#[test]
+fn a_link_among_what_nv_keeps_is_not_followed() {
+  for of in ["takings", "checks", "checks/take", "writing", "aside"] {
+    let dir = several(&format!("linked-{}", of.replace('/', "-")), &["a", "b"]);
+    edit(&dir, "b/f", &[(5, "five")]);
+    checkpoint(&dir, "b");
+    ok(&dir, "mkdir -p outside/2024 && echo x > outside/2024/x && for n in 1 2; do echo x > outside/$(printf '%064d' $n); done");
+    ok(&dir, &format!("rm -rf a/.nv/{of} && mkdir -p $(dirname a/.nv/{of}) && ln -s $PWD/outside a/.nv/{of} && find outside > was"));
+    let (code, said) = code_of(&dir, "$NV take a b 2>&1");
+    assert!(code == 2 && said.contains("no directory of nv's own"), "{of}: {code} {said}");
+    assert_eq!(ok(&dir, "find outside | cmp - was; sed -n 5p a/f"), "5", "{of}: {said}");
+  }
+}
+
+/// What is read of another workspace is read up to a size.
+#[test]
+fn a_log_that_is_too_long_is_not_read() {
+  let dir = several("long-log", &["a", "b"]);
+  edit(&dir, "b/f", &[(5, "five")]);
+  checkpoint(&dir, "b");
+  ok(&dir, "cp -r b c && truncate -s 3G c/.nv/oplog && cp -r b d && truncate -s 3G d/.nv/workspace");
+  for of in ["c", "d"] {
+    let (code, said) = code_of(&dir, &format!("(ulimit -v 2000000; $NV take a {of}) 2>&1"));
+    assert_eq!((code, line(&dir, "a/f", 5)), (2, "5".into()), "{of}: {said}");
+  }
+}
+
+/// Copied by hand and taken by both, then put back by one: it is not said to be in, though the
+/// other had taken from here in between.
+#[test]
+fn what_was_put_back_after_both_took_from_each_other_is_not_in() {
+  let dir = several_beside_git("both-took", &["a", "b"]);
+  edit(&dir, "b/f", &[(1, "b1")]);
+  edit(&dir, "a/f", &[(2, "a2")]);
+  checkpoint(&dir, "b");
+  assert_eq!(code_of(&dir, "$NV take a b 2>&1").0, 2);
+  ok(&dir, "$NV snapshot a && cp b/f a/f");
+  takes(&dir, "a", "b");
+  checkpoint(&dir, "a");
+  takes(&dir, "b", "a");
+  ok(&dir, "git -C a stash -q");
+  // The other's is on top of the line that went with it, so the two may be for the writer to settle.
+  let (code, said) = code_of(&dir, "$NV take a b 2>&1");
+  assert!(code == 2 && said.contains("put back here since") || code == 0 && line(&dir, "a/f", 1) == "b1", "{code} {said}");
+}
+
+/// A change taken in and taken back by its writer, that taken in too: the next edit does not bring
+/// the first back into question.
+#[test]
+fn what_its_writer_took_back_is_not_met_again() {
+  let dir = several("took-back", &["a", "b"]);
+  edit(&dir, "b/f", &[(7, "b7")]);
+  checkpoint(&dir, "b");
+  takes(&dir, "a", "b");
+  ok(&dir, "$NV restore b base 2>&1");
+  edit(&dir, "a/f", &[(1, "a1")]);
+  checkpoint(&dir, "b");
+  takes(&dir, "a", "b");
+  checkpoint(&dir, "a");
+  takes(&dir, "b", "a");
+  edit(&dir, "a/f", &[(1, "a1 again")]);
+  takes(&dir, "a", "b");
+  checkpoint(&dir, "a");
+  takes(&dir, "b", "a");
+  assert_eq!((line(&dir, "b/f", 1), line(&dir, "b/f", 7)), ("a1 again".into(), "7".into()));
+}
+
+/// Taken in where Git had made a commit since, and set aside with `git stash`: it comes again.
+#[test]
+fn what_was_taken_in_on_a_commit_of_gits_and_stashed_comes_again() {
+  let dir = several_beside_git("stashed", &["a", "b"]);
+  ok(&dir, "cd b && echo b > new && git add -A && git commit -qm new && $NV checkpoint . 2>&1");
+  ok(&dir, "cd a && git pull -q --no-rebase ../b HEAD");
+  takes(&dir, "a", "b");
+  edit(&dir, "a/f", &[(1, "a1")]);
+  ok(&dir, "git -C b fetch -q ../a HEAD");
+  edit(&dir, "b/f", &[(6, "b6")]);
+  checkpoint(&dir, "b");
+  takes(&dir, "a", "b");
+  ok(&dir, "git -C a stash -q");
+  let said = takes(&dir, "a", "b");
+  assert_eq!((line(&dir, "a/f", 1), line(&dir, "a/f", 6)), ("1".into(), "b6".into()), "{said}");
+}
+
+/// What is written down of a taking is what differs, and not every file there is.
+#[test]
+fn what_is_noted_of_a_taking_is_what_differs() {
+  let dir = several("noted", &[]);
+  ok(&dir, "rm -rf p/.nv p/.git && cd p && mkdir d && for n in $(seq 1 1500); do echo $n > d/$n; done");
+  ok(&dir, "cd p && $NV git init -q -b main . && $NV commit . first --no-checks 2>&1 && cd .. && $NV fork p a && $NV fork p b");
+  checkpoint(&dir, "p");
+  takes(&dir, "a", "p");
+  for (n, (into, from)) in [("a", "p"), ("a", "b"), ("b", "a"), ("p", "a"), ("p", "b")].into_iter().enumerate() {
+    edit(&dir, &format!("{from}/f"), &[(2 + 4 * (n % 5), "changed")]);
+    checkpoint(&dir, from);
+    takes(&dir, into, from);
+    let long: usize = ok(&dir, &format!("cat {into}/.nv/takings/* | wc -c")).parse().unwrap();
+    assert!(long < 20_000, "{into} took in {from}: {long} bytes noted");
+  }
+}
+
+/// Gone back to a snapshot from before a commit of the same files, a workspace is where it was.
+#[test]
+fn going_back_to_what_is_the_same_is_not_going_back() {
+  let dir = several("same", &["a", "b"]);
+  edit(&dir, "a/f", &[(1, "a1")]);
+  ok(&dir, "$NV snapshot a && $NV mark a before && $NV commit a m 2>&1 && $NV checkpoint a 2>&1 && $NV restore a before 2>&1");
+  checkpoint(&dir, "a");
+  takes(&dir, "b", "a");
+  assert_eq!(line(&dir, "b/f", 1), "a1");
+}
+
+/// Two changes of one writer taken one after the other and put back at once: neither is taken for
+/// this workspace's answer to the other's.
+#[test]
+fn two_takings_put_back_at_once_are_both_out() {
+  let dir = several_beside_git("both-out", &["a", "b"]);
+  edit(&dir, "a/f", &[(3, "a3")]);
+  checkpoint(&dir, "a");
+  takes(&dir, "b", "a");
+  ok(&dir, "git -C a stash -q");
+  edit(&dir, "a/f", &[(4, "a4")]);
+  checkpoint(&dir, "a");
+  takes(&dir, "b", "a");
+  ok(&dir, "git -C b stash -q");
+  checkpoint(&dir, "b");
+  let said = takes(&dir, "a", "b");
+  assert_eq!((line(&dir, "a/f", 3), line(&dir, "a/f", 4)), ("3".into(), "a4".into()), "{said}");
+}
+
+/// The same work done in two workspaces within a second is of each of them.
+#[test]
+fn the_same_work_at_one_time_is_two_writers() {
+  let dir = several("same-time", &["a", "b"]);
+  ok(&dir, "$NV checkpoint a 2>&1 && for of in a b; do echo x > $of/new; $NV snapshot $of; done; rm a/new && $NV checkpoint a 2>&1");
+  takes(&dir, "b", "a");
+  assert!(dir.join("b/new").exists());
+}
+
+/// A file of one's own given up for the other's of that name, and gone back to: the other's is not in.
+#[test]
+fn a_file_of_its_own_gone_back_to_is_not_the_others() {
+  let dir = several("own-again", &["a", "b"]);
+  ok(&dir, "echo a > a/new && $NV snapshot a && $NV mark a own && echo b > b/new && $NV checkpoint b 2>&1");
+  assert_eq!(code_of(&dir, "$NV take a b 2>&1").0, 2);
+  ok(&dir, "cp b/new a/new && $NV take a b 2>&1 && $NV restore a own 2>&1");
+  let (code, said) = code_of(&dir, "$NV take a b 2>&1");
+  assert!(code == 2 && said.contains("made in both") || code == 0 && said.contains("taken in again"), "{code} {said}");
+}
+
+/// Settled by copying the other's over a commit of Git's, and gone back to that commit with
+/// `git reset --hard`: this writer's own line is in, and the other's is not.
+#[test]
+fn what_was_settled_over_a_commit_and_reset_is_not_in() {
+  let dir = several_beside_git("settled-reset", &["a", "b"]);
+  edit(&dir, "a/f", &[(5, "a5")]);
+  ok(&dir, "git -C a commit -qam a5");
+  edit(&dir, "b/f", &[(5, "b5")]);
+  checkpoint(&dir, "b");
+  assert_eq!(code_of(&dir, "$NV take a b 2>&1").0, 2);
+  ok(&dir, "cp b/f a/f && $NV take a b 2>&1 && git -C a reset -q --hard");
+  let (code, said) = code_of(&dir, "$NV take a b 2>&1");
+  assert!(code == 2 && said.contains("the same lines changed in both"), "{code} {said}");
+  checkpoint(&dir, "a");
+  let (code, said) = code_of(&dir, "$NV take b a 2>&1");
+  assert!(code == 2 && said.contains("the same lines changed in both"), "{code} {said}");
+  assert_eq!((line(&dir, "a/f", 5), line(&dir, "b/f", 5)), ("a5".into(), "b5".into()));
+}
+
+/// Gone back with `nv restore` to a commit Git made, and on to one on top of it: the first is a
+/// commit still, and what was made on it by the other is known for that.
+#[test]
+fn a_commit_gone_back_to_is_a_commit() {
+  let dir = several_beside_git("back-to-commit", &["a", "b"]);
+  checkpoint(&dir, "a");
+  checkpoint(&dir, "b");
+  ok(&dir, "touch a/new && $NV take a b 2>&1 && rm a/new");
+  edit(&dir, "a/f", &[(1, "a1")]);
+  ok(&dir, "git -C a commit -qam a1 && git -C b pull -q --ff-only ../a HEAD && $NV snapshot b && $NV snapshot a");
+  checkpoint(&dir, "a");
+  edit(&dir, "a/f", &[(2, "a2")]);
+  ok(&dir, "$NV take b a 2>&1 && $NV restore b base 2>&1");
+  ok(&dir, "git -C a commit -qam a2 && $NV snapshot a && git -C b pull -q --ff-only ../a HEAD && $NV snapshot b");
+  ok(&dir, "touch b/new && $NV take b a 2>&1 && test -e b/new");
 }

@@ -9301,6 +9301,73 @@ of 40 steps (1,160 takings, 67 more killed on the way) find nothing now, nor do 
 tester's (some 30 seeds of about 1,000 steps), and three runs of the race with an editor lost none of
 4,899 saves.
 
+**The second pass.** Two reviewers who had not seen the first were given what it had left (6277a87),
+one for whether the merge is right, with a model of versions of its own as the oracle, and one for
+what it can lose or leave behind. They had 22 findings, and seven of them lost or misplaced work with
+exit 0. The merge had been worked out per pair of workspaces, from the last taking between them, with
+a rule for each case met so far; each of the first reviewer's cases was one more. It is worked out
+from the versions of each file now (`src/versions.rs`): which were made on top of which, by whose
+state, commit or taking, over both workspaces and what they had taken in. The two are merged from
+the latest versions both are on top of, as Git finds a merge base among commits. Where it is not
+known which version a state had, it is taken to know less: that ends in a refusal, not in work gone.
+
+What was wrong before, of the merge:
+
+- **The refusal's own advice lost work.** Copied by hand as it says to, taken, and gone back from:
+  what the other had written was then taken for this writer's to remove, out of the other's files.
+- **Two takings of a file, and a `nv restore` to between them,** or a `git checkout` of the file and an
+  edit before nv looked: the second taking counted as in, and what it had brought was taken out of
+  its writer's files.
+- **A file recorded, removed and made again** was removed where the other had taken the removal in.
+- **What was taken out on purpose came back:** with `nv restore` to before the last checkpoint, with
+  `git reset --hard`, and by a commit on top of one that had come by Git.
+- **Refused where nobody disagreed:** after a taking of a removal, after a commit that had come both
+  by Git and by a taking, after going back and forth again, with three writers in a row, and for an
+  empty directory where a file was to come.
+
+And of the rest:
+
+- **After a kill, a file made here under the name of one still to come was taken for this writer's
+  answer to it,** and replaced the other's own at their next taking. Where anything the taking was to
+  write was changed since the kill, what it had written is put back, and it is taken anew.
+- **After a kill and a commit made with Git, every command but `status` was refused** until a file in
+  `.nv` was removed by hand. The taking is given up, said, and the next brings the rest.
+- **A link in `.nv` where nv keeps its notes was followed,** and what lay beyond it removed: every
+  file there named by 64 hex digits. It is refused.
+- **The other's log and its note of where it stands were read whole, whatever their size,** and a
+  pipe put in their place between the look and the open was waited on for half an hour.
+- **A copy whose last note had gone when it was killed stayed for good,** as empty directories.
+- **A taking stopped by an error half-way did not say that it was half-way.**
+- **What a program writes through a file it had open is lost from when the file is replaced,** and
+  not only after the taking has ended, as was written. It is written so now (`docs/limitations.md`).
+
+The first reviewer's tester was corrected where its model was wrong (it had one's own work, gone back
+from, as lost) and run against each version of the fix. It found a dozen more on the way, some of the
+new graph's own and some older; the ones of note:
+
+- **The same work recorded by two writers within a second was one state,** and the one's removal of it
+  removed the other's. A state is known by when it was recorded, too.
+- **Two lines side by side, of which one was out again, counted as in.**
+- **A workspace gone back to a snapshot with the files of its last checkpoint was refused as gone
+  back,** also after the checkpoint it was told to run.
+- **Settled by copying over a commit of Git's, then `git reset --hard`:** the other's line counted as
+  in, though this writer's own stood in its place, and was replaced by it at the other's next taking.
+- **A commit gone back to with `nv restore` was taken for a private state,** and a file made here
+  since was removed as one the other had removed.
+- **Every file of the tree was noted at each taking on top of a first commit:** 14 MB at 20,000
+  files, and a taking with nothing new took 430 ms for 15. No tester sees that; measuring did.
+
+After the last fix, with new seeds: two writers, some 21,700 commands beside Git and without it, no
+work lost and none brought back but where the documentation says so, and one refusal where nobody
+disagreed. Three writers, 21,500 commands, one more such refusal. What the earlier seeds had with three
+and still have is in `docs/limitations.md`: a third writer's work that comes to one by Git and to the
+other by a taking. `tools/take-random.py`, 24 new seeds of 40 steps, finds nothing. Each of these is held by a test in
+`tests/take.rs` that failed before, but for the race with a pipe and the two about removing the copy,
+where the reviewer's scripts were run again.
+
+`nv take` stays outside the safe range: the rule is that a review finds nothing that loses work, and
+this one did.
+
 ## The open issues, gone through
 
 No round of review: the known problems written down as issues, taken one by one with two testers.

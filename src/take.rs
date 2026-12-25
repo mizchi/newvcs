@@ -60,10 +60,14 @@ impl Other {
       )
     };
     let state = checks::last_passed(&root).ok_or_else(none)?;
-    let log = ws.operations();
-    // Gone back from since, it is work its writer let go of.
+    // One that has none yet has no checkpoint either.
+    let log = ws.operations_up_to(taken::NOTE_UP_TO).ok_or_else(|| {
+      format!("{} is no log to be read, or longer than is read of another workspace's (64 MB)", root.join(META).join("oplog").display())
+    })?;
+    // Gone back from since, it is work its writer let go of: unless that is where they stand all the
+    // same, gone back to a state of the same files.
     let (id, states) = (hex(&state), log.iter().enumerate());
-    if let Some(passed) = states.clone().rfind(|(_, (_, _, id_of))| *id_of == id).map(|(at, _)| at) {
+    if let Some(passed) = states.clone().rfind(|(_, (_, _, id_of))| *id_of == id).map(|(at, _)| at).filter(|_| ws.head != Some(state)) {
       let back = |to: &str, at: usize| !log[passed..at].iter().any(|(_, what, id)| what != "restore" && id == to);
       if states.clone().skip(passed + 1).any(|(at, (_, what, to))| what == "restore" && back(to, at)) {
         return Err(format!(
@@ -87,6 +91,13 @@ pub fn take(root: &Path, other: &Path, only_try: bool, author: &str) -> Result<T
   let root = &std::fs::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
   let other = Other::at(other, root)?;
   let state = other.state;
+  // What nv writes here, and removes, is in directories of its own (a review: `.nv/takings` a link
+  // to a directory of somebody's, whatever there had the name of a state was removed).
+  for dir in ["takings", "checks", "checks/take", "writing", "aside"].map(|dir| root.join(META).join(dir)) {
+    if std::fs::symlink_metadata(&dir).is_ok_and(|meta| !meta.is_dir()) {
+      return Err(format!("{} is no directory of nv's own, and nothing is written or removed there. Nothing was touched", dir.display()));
+    }
+  }
   clear_dead(root);
   // What the two come to is worked out before anything is copied or run: most often nothing is
   // new there, or their changes meet, and either is said at once.
@@ -112,7 +123,10 @@ pub fn take(root: &Path, other: &Path, only_try: bool, author: &str) -> Result<T
     if reader.kind_of(&state)? != Some(Kind::Commit) {
       return Err(format!("the checkpoint of {}, {}, is not in its store", other.root().display(), &hex(&state)[..12]));
     }
-    let sides = (Side { ws: &ws, log: ws.operations(), state: here }, Side { ws: &other.ws, log: other.log.clone(), state });
+    // A commit made there with Git since, and known here.
+    let git = taken::git_head_of(other.root()).and_then(|oid| store.of_git(&oid));
+    let sides =
+      (Side { ws: &ws, log: ws.operations(), state: here, git: None }, Side { ws: &other.ws, log: other.log.clone(), state, git });
     let mut between = Between::found(&mut reader, sides.0, sides.1)?.ok_or_else(|| {
       format!("{} has no commit in common with this workspace: there is nothing to merge the two from", other.root().display())
     })?;
@@ -174,8 +188,11 @@ pub fn take(root: &Path, other: &Path, only_try: bool, author: &str) -> Result<T
         checks::let_go_of_arriving(root);
       }
       let _ = std::fs::remove_file(pending_file(&ws));
+      return Err(why);
     }
-    return Err(why);
+    return Err(format!(
+      "{why}\nPart of it is written here, and part is not: nothing is recorded, committed or gone back to here until `nv take` again finishes it, or puts it back"
+    ));
   }
   crate::limits::die_at("take-written");
   settle_pending(&ws, &mut store)?;
@@ -216,7 +233,7 @@ fn pending_file(ws: &Workspace) -> PathBuf {
 /// Note a taking, where it got as far as the files: a state recorded since then is what the two
 /// come to. Where none is, it was killed before that, and nothing is noted.
 fn settle_pending(ws: &Workspace, store: &mut Store) -> Result<()> {
-  let Ok(text) = std::fs::read_to_string(pending_file(ws)) else { return Ok(()) };
+  let Some(text) = taken::read_note(&pending_file(ws)) else { return Ok(()) };
   let id = |text: &str| unhex(text).and_then(|bytes| Id::try_from(bytes).ok());
   let fields: Vec<&str> = text.split_whitespace().collect();
   if let [key, state, before, comes_to, from, on, whose] = fields[..]
@@ -346,7 +363,11 @@ fn together(
       // bytes than the commit's, and changed by nobody.
       Err(_) if converted() && as_the_commit(ws, reader, &path, &was, ours)? => changes.push((path, their)),
       Err(_) if converted() && as_the_commit(ws, reader, &path, &was, their)? => {}
-      Err(why) => clash.push((path, why)),
+      Err(why) => match between.went_on(reader, &path, ours, their)? {
+        Some(0) => {}
+        Some(_) => changes.push((path, their)),
+        None => clash.push((path, why)),
+      },
     }
   }
   // A file where the other side has a directory, and a name this file system, or somebody's,
@@ -594,15 +615,31 @@ fn remove_copy(dir: &Path) {
   {
     return;
   }
-  for entry in std::fs::read_dir(dir).into_iter().flatten().flatten().filter(|e| e.file_name() != META) {
-    match entry.file_type() {
-      Ok(kind) if kind.is_dir() => workspace::remove_copied(&entry.path()),
-      _ => {
-        let _ = std::fs::remove_file(entry.path());
+  // The notes last: killed before that, they still say what this is.
+  for at in [dir.to_path_buf(), dir.join(META)] {
+    let _ = std::fs::set_permissions(&at, std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    for entry in std::fs::read_dir(&at).into_iter().flatten().flatten() {
+      if [META, workspace::TRYING, workspace::FORKING].iter().any(|kept| entry.file_name() == *kept) {
+        continue;
+      }
+      match entry.file_type() {
+        Ok(kind) if kind.is_dir() => workspace::remove_copied(&entry.path()),
+        _ => {
+          let _ = std::fs::remove_file(entry.path());
+        }
       }
     }
   }
-  workspace::remove_copied(dir);
+  for note in [dir.join(META).join(workspace::TRYING), dir.join(workspace::FORKING)] {
+    let _ = std::fs::remove_file(note);
+  }
+  remove_empty(dir);
+}
+
+/// What a copy is once its note is gone: directories with nothing in them.
+fn remove_empty(dir: &Path) {
+  let _ = std::fs::remove_dir(dir.join(META));
+  let _ = std::fs::remove_dir(dir);
 }
 
 /// Remove the copies takings that were killed left beside the workspace, the half-made ones too.
@@ -629,6 +666,7 @@ fn clear_dead(root: &Path) {
     let making = name.strip_prefix(&format!(".{own}")).and_then(|rest| rest.split_once(".nv-fork-"));
     if made || making.is_some_and(|(_, pid)| gone(pid)) {
       remove_copy(&dir);
+      remove_empty(&dir);
     }
   }
 }

@@ -1763,6 +1763,27 @@
   is itself a merge, and where that has no one answer the taking is refused,
   with nothing touched. Taking from the third first settles it.
   `tools/take-random.py` counts these: about one taking in a thousand.
+- **A third writer's work that comes by Git to one and by a taking to the
+  other is two changes, as far as nv can tell.** A commit does not say whose
+  uncommitted work is in it. Where B took A's line in and committed it, C
+  pulled that commit with Git, and A has taken the line out since, A gets it
+  back on taking C, or C keeps it on taking A. Among workspaces that take from
+  each other only with `nv take`, or that exchange only commits, this does
+  not happen.
+- **A file settled by copying the other's over it is that file,** without what
+  a third had in it here before. The message of the refusal says to copy the
+  file and make one's change again on top: that is true of what was taken in
+  from others too, and whoever takes this checkpoint gets the file without it.
+- **What is put back is told from each file.** A later version that took a file
+  out which was not here changes nothing here, and so is not put back with the
+  rest: an earlier version that has the file does not bring it.
+- A checkpoint is what its writer had then. What they threw away since with
+  `git reset --hard` or an editor, and have not checked again, comes with it;
+  only `nv restore` is seen for what it is, and refused.
+- To rename or remove a file that was only taken in, uncommitted, is to put it
+  back: it comes again. Commit it first.
+- Two changes in one place, both taken back here, may be refused at the next
+  taking as the same lines changed in both. Nothing is touched.
 - A fork of a workspace with edits no state has: neither can tell whose they
   are. Changed on by either, they meet and are refused; a file among them that
   is removed in the fork comes back at the next taking, said. `nv snapshot`
@@ -1793,9 +1814,16 @@
 - Where the file system has no clones, the copy is one of every byte of the
   build output, as `nv fork` is. One file that may not be read, ignored or
   not, and there is no copy: it is named, and nothing is taken.
+- A taking killed while it wrote is finished by the next one. Where a file it
+  was to write was changed here since, what it had written is put back instead
+  and it is taken anew, and where Git made a commit since, it is given up and
+  the files stay as they are. Both are said.
 - A file saved while it is written over is kept as a state, and said. What a
-  program writes, through a file it had open since before, after the taking
-  has ended goes to a file that is no longer there.
+  program writes through a file it had open since before goes, from when the
+  new file is in its place, to one that is no longer there: that may be while
+  the taking still runs, and nothing says so. An editor that writes a new file
+  and renames it, as most do, is not one of these; a program that appends to
+  a log is, and a log is better left out (`.gitignore`).
 
 ## Teams (mizchi/newvcs#98)
 

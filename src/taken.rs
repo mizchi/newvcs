@@ -1,37 +1,47 @@
 //! What two workspaces have of each other, so that what one takes in of the other (`nv take`) is
 //! merged from what both have and not from the commit both began at.
 //!
-//! Nothing taken in is a commit, so nothing in the history says it. Each workspace notes the
-//! states it took in (`Event`), and for each what that state had in it (`Point`): the states its
-//! workspace had recorded by then, and what that workspace had taken in itself. The states both
-//! sides have are then found as Git finds merge bases, through any number of workspaces, by the
-//! states' ids: a directory removed and made again, or moved, is nobody else for it.
+//! Nothing taken in is a commit, so nothing in the history says it. What is asked is asked of each
+//! file by itself: which versions of it there were in either workspace, and which was made on top
+//! of which (`versions`). A version is made on top of the one before it in the same workspace; one
+//! that a taking brought is also on top of the version taken, and one that a commit brought, of
+//! the commit's. The versions both sides have are then found as Git finds merge bases, through any
+//! number of workspaces.
 //!
-//! What was taken in and is there no more is asked of the files, path by path (`undone`): a
-//! `git reset --hard`, a `git stash` or a `git checkout -- <file>` says nothing to nv, and taking
-//! what it undid for something still here would lose it on both sides.
+//! A `git reset --hard`, a `git stash`, a `git checkout -- <file>` or an `nv restore` says nothing
+//! of what it did to a file. It is told by what is in the file after it: where all that a taking
+//! or a pull brought is out again, and no commit says so, the file is on top of the version before
+//! that taking, and what was put back is nobody's removal. In doubt a version is taken to know
+//! less than it does: then something comes again, or is refused. To take it to know more is to
+//! take a writer's own work out of their file.
+//!
+//! What a workspace took in is noted in its `.nv`: which state (`Event`), and what is known of the
+//! files of that state (`Point`), to be read when the workspace it came from may be gone.
 
 use crate::commit::{Commit, root_of};
-use crate::manifest::{Entry, diff_within, expand, lookup};
+use crate::manifest::{Entry, diff_within, expand};
 use crate::store::{Kind, Store, open_regular};
+use crate::versions::{At, Below, Graph, Known, Live, Ref, State, Step, Versions, in_tree};
 use crate::workspace::{META, Workspace};
-use crate::{Id, Result, hex, textdiff, unhex};
-use std::collections::{HashMap, HashSet};
+use crate::{Id, Result, hex, unhex};
+use std::cell::RefCell;
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 
-/// Which state, and which time a workspace was at it: gone back to, a state is one with other
-/// states before it than it had the first time. The first time it is the state's id.
+/// Which state, and which time a workspace was at it: a snapshot is its own id the first time, and
+/// anything a workspace can be at more than once, or two workspaces can, has the time in it.
 pub(crate) type Key = Id;
 
 /// How much of what somebody else wrote is read of one file, and of how many files.
-const NOTE_UP_TO: u64 = 64 << 20;
+pub(crate) const NOTE_UP_TO: u64 = 64 << 20;
 const POINTS_UP_TO: usize = 512;
-/// How many states of its line a point says: older ones are met by the commit both have.
-const STATES_OF_A_POINT: usize = 4096;
-/// How many commits are gone back over to find what two lines have in common of a state noted.
+/// How many states of a workspace are looked back over: what is older is met by the commit both have.
+const STATES_UP_TO: usize = 4096;
+/// How many commits are gone back over.
 const LINE_UP_TO: usize = 1 << 16;
+/// How many commits of one move are looked at each.
+const COMMITS_OF_A_MOVE: usize = 256;
 /// What the paths of a difference between trees of two workspaces may come to, in bytes.
 pub(crate) const PATHS_UP_TO: usize = 512 << 20;
 /// How many takings are kept of one workspace, and in all: what came in by one before them is met
@@ -57,25 +67,21 @@ pub(crate) struct Event {
   pub whose: String,
 }
 
-/// From where in a log something was undone, and to where, where it was there again: `usize::MAX`
-/// where it was not.
-type Spans = Vec<(usize, usize)>;
-
-/// A state of another workspace, with what it had in it.
-struct Point {
-  state: Id,
-  tree: Option<Id>,
+/// A state of another workspace, with what is known of its files.
+pub(crate) struct Point {
+  pub tree: Option<Id>,
   /// Where in its workspace's log it is, and the states before it there.
-  end: usize,
+  pub end: usize,
   line: Vec<(usize, Key)>,
   /// The point of the same workspace whose line this one's goes on from.
-  after: Option<Key>,
+  pub after: Option<Key>,
   /// The commits below it, down to the last that its workspace had in common with the one it was
   /// taken into.
   chain: Vec<Id>,
-  /// What its workspace had taken in by then: the key, from where in the log it was there, and the
-  /// paths where it was undone since, with from where to where.
-  events: Vec<(Key, usize, HashMap<Vec<u8>, Spans>)>,
+  /// The commits the workspace stood on, from where in the log.
+  pub bases: Vec<(usize, Id)>,
+  /// The files that had versions of the workspace's own, those since the point this goes on from.
+  pub files: HashMap<Vec<u8>, Versions>,
 }
 
 fn id_of(text: &str) -> Option<Id> {
@@ -92,9 +98,9 @@ pub(crate) fn read_note(path: &Path) -> Option<String> {
   read_up_to(path, NOTE_UP_TO)
 }
 
-fn read_up_to(path: &Path, most: u64) -> Option<String> {
+pub(crate) fn read_up_to(path: &Path, most: u64) -> Option<String> {
   let mut text = String::new();
-  let read = open_regular(path).ok()?.take(most + 1).read_to_string(&mut text).ok()?;
+  let read = open_regular(path).ok()?.take(most.saturating_add(1)).read_to_string(&mut text).ok()?;
   (read as u64 <= most).then_some(text)
 }
 
@@ -154,7 +160,7 @@ pub(crate) fn note(ws: &Workspace, event: Event) -> Result<()> {
   let mut next = 0;
   while next < led_to.len() && led_to.len() < POINTS_UP_TO {
     if let Some(point) = Point::read(&ws.root, &led_to[next]) {
-      led_to.extend(point.after.into_iter().chain(point.events.iter().map(|(key, _, _)| *key)).filter(|key| known.insert(*key)));
+      led_to.extend(point.leads_to().filter(|key| known.insert(*key)));
     }
     next += 1;
   }
@@ -167,160 +173,120 @@ pub(crate) fn note(ws: &Workspace, event: Event) -> Result<()> {
   Ok(())
 }
 
+fn said_of(what: &Ref) -> String {
+  match what {
+    Ref::State(key) => format!("s{}", hex(key)),
+    Ref::Own(key, false) => format!("o{}", hex(key)),
+    Ref::Own(key, true) => format!("p{}", hex(key)),
+    Ref::Commit(id) => format!("c{}", hex(id)),
+  }
+}
+
+fn ref_of(text: &str) -> Option<Ref> {
+  let id = id_of(text.get(1..)?)?;
+  Some(match text.as_bytes()[0] {
+    b's' => Ref::State(id),
+    b'o' => Ref::Own(id, false),
+    b'p' => Ref::Own(id, true),
+    b'c' => Ref::Commit(id),
+    _ => return None,
+  })
+}
+
+fn entry_of(text: &str) -> Option<Option<Entry>> {
+  if text == "-" {
+    return Some(None);
+  }
+  let (mode, id) = text.split_once(':')?;
+  let mode = u32::from_str_radix(mode, 8).ok().filter(|mode| crate::manifest::mode_ok(*mode))?;
+  Some(Some(Entry { mode, id: id_of(id)? }))
+}
+
 impl Point {
   fn read(root: &Path, key: &Key) -> Option<Point> {
     let text = read_up_to(&point_file(root, key), NOTE_UP_TO)?;
     let mut lines = text.lines();
-    if lines.next() != Some("nv take 1") {
+    if lines.next() != Some("nv take 2") {
       return None;
     }
-    let mut point = Point { state: *key, tree: None, end: 0, line: Vec::new(), after: None, chain: Vec::new(), events: Vec::new() };
-    let mut whole = false;
+    let (tree, line, bases) = (None, Vec::new(), Vec::new());
+    let mut point = Point { tree, end: 0, line, after: None, chain: Vec::new(), bases, files: HashMap::new() };
+    let (mut whole, mut file): (bool, Vec<u8>) = (false, Vec::new());
     for line in lines {
       let fields: Vec<&str> = line.split(' ').collect();
       match fields[..] {
-        ["state", id] => point.state = id_of(id)?,
         ["tree", id] => point.tree = id_of(id),
         ["end", at] => point.end = at.parse().ok()?,
         ["after", key] => point.after = Some(id_of(key)?),
         ["chain", id] => point.chain.push(id_of(id)?),
+        ["on", at, id] => point.bases.push((at.parse().ok()?, id_of(id)?)),
         ["line", at, key] => point.line.push((at.parse().ok()?, id_of(key)?)),
-        ["event", key, at] => point.events.push((id_of(key)?, at.parse().ok()?, HashMap::new())),
-        ["undone", from, to, path] => {
-          let spans = point.events.last_mut()?.2.entry(unhex(path)?).or_default();
-          spans.push((from.parse().ok()?, to.parse().ok()?));
+        ["file", path] => file = unhex(path)?,
+        ["version", at, key, aside, entry, ref parents @ ..] => {
+          let parents = parents.iter().map(|parent| ref_of(parent)).collect::<Option<Vec<Ref>>>()?;
+          let step = Step { place: at.parse().ok()?, key: id_of(key)?, aside: aside == "aside", entry: entry_of(entry)?, parents };
+          point.files.entry(file.clone()).or_default().steps.push(step);
         }
+        ["in", commit, what] => point.files.entry(file.clone()).or_default().commits.push((id_of(commit)?, ref_of(what)?)),
         ["whole"] => whole = true,
         _ => return None,
       }
     }
     // In order, as it is searched: a file somebody else wrote may say anything.
-    (whole && point.line.is_sorted_by(|a, b| a.0 < b.0)).then_some(point)
+    let sorted =
+      point.bases.is_sorted_by_key(|(at, _)| *at) && point.files.values().all(|all| all.steps.is_sorted_by_key(|step| step.place));
+    (whole && sorted).then_some(point)
   }
 
   fn write(&self, root: &Path, key: &Key) -> Result<()> {
-    let mut text = format!("nv take 1\nstate {}\ntree {}\nend {}\n", hex(&self.state), or_none(self.tree), self.end);
+    let mut text = format!("nv take 2\ntree {}\nend {}\n", or_none(self.tree), self.end);
     text.extend(self.after.map(|key| format!("after {}\n", hex(&key))));
     text.extend(self.chain.iter().map(|id| format!("chain {}\n", hex(id))));
+    text.extend(self.bases.iter().map(|(at, id)| format!("on {at} {}\n", hex(id))));
     text.extend(self.line.iter().map(|(at, key)| format!("line {at} {}\n", hex(key))));
-    for (key, at, undone) in &self.events {
-      text.push_str(&format!("event {} {at}\n", hex(key)));
-      let mut undone: Vec<_> = undone.iter().collect();
-      undone.sort();
-      for (path, spans) in undone {
-        text.extend(spans.iter().map(|(from, to)| format!("undone {from} {to} {}\n", hex(path))));
+    let mut files: Vec<_> = self.files.iter().collect();
+    files.sort_by_key(|(path, _)| *path);
+    for (path, versions) in files {
+      text.push_str(&format!("file {}\n", hex(path)));
+      for step in &versions.steps {
+        let entry = step.entry.map_or("-".to_string(), |e| format!("{:o}:{}", e.mode, hex(&e.id)));
+        let aside = if step.aside { "aside" } else { "-" };
+        text.push_str(&format!("version {} {} {aside} {entry}", step.place, hex(&step.key)));
+        text.extend(step.parents.iter().map(|parent| format!(" {}", said_of(parent))));
+        text.push('\n');
       }
+      text.extend(versions.commits.iter().map(|(commit, what)| format!("in {} {}\n", hex(commit), said_of(what))));
     }
     text.push_str("whole\n");
     // One that would not be read again is as if it were not there, and the next taking would meet
     // what this one brought.
     if text.len() as u64 > NOTE_UP_TO {
-      return Err("what the other workspace took in and put back since is more than can be noted (64 MB). Nothing was touched".to_string());
+      return Err("what the other workspace has written and taken in since the last commit both have is more than can be noted (64 MB): have both on one commit first. Nothing was touched".to_string());
     }
     let file = point_file(root, key);
     let dir = file.parent().expect("in a directory");
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     crate::write_whole(&file, text)
   }
-}
 
-/// What a workspace recorded and where it went: when, what, and the state.
-type Log = Vec<(u128, String, String)>;
+  /// The states this one leads to: what else is to be known for it.
+  fn leads_to(&self) -> impl Iterator<Item = Key> + '_ {
+    let of = |what: &Ref| if let Ref::State(key) = what { Some(*key) } else { None };
+    let files = self.files.values().flat_map(move |versions| {
+      versions.steps.iter().flat_map(|step| &step.parents).chain(versions.commits.iter().map(|(_, what)| what)).filter_map(of)
+    });
+    self.after.into_iter().chain(files)
+  }
 
-/// Where a state is that this line of a log says (`line_to`).
-pub(crate) fn place_of_line(at: usize) -> usize {
-  2 * at + 1
-}
-
-/// Whether this line of a log says a state the workspace was at.
-fn says_a_state(what: &str) -> bool {
-  matches!(what, "snapshot" | "commit" | "restore" | "sync" | "fork")
-}
-
-/// Of a taking: what was taken, what was here before it, what that came to here, and what the commit
-/// had that it came onto.
-#[derive(Clone, Copy)]
-struct Trees {
-  taken: Option<Id>,
-  before: Option<Id>,
-  into: Option<Id>,
-  onto: Option<Id>,
-}
-
-/// A file as a state of a log has it: which state (as `Live::states` numbers them), and the file.
-type At = (usize, Option<Entry>);
-
-/// By path the states that say they changed it, and those to be looked at for any.
-type Changed = (HashMap<Vec<u8>, Vec<usize>>, Vec<usize>);
-
-/// One workspace of the two, as it is now: its log, and what of the states in it is asked about.
-struct Live {
-  /// The state it is at, or the one taken of it.
-  state: Id,
-  /// The states of its log up to that one, with what the log calls them.
-  states: Vec<(usize, Id, String)>,
-  events: Vec<Taken>,
-  /// The published commits below the state, down to the last both have.
-  commits: Vec<Id>,
-  undone: HashMap<(usize, Vec<u8>), Rc<Spans>>,
-  /// The files of its states, by path, where they changed.
-  files: HashMap<Vec<u8>, Rc<Vec<At>>>,
-  /// Where each path changed, by what the states say they changed, and the states that say it of
-  /// another than the one before them.
-  changed: Option<Changed>,
-}
-
-/// A taking, or a fork of work not committed, which is one too: with the trees to tell by whether
-/// what came in is still there.
-struct Taken {
-  key: Key,
-  /// Where in the log the first state is that has it, and where the look for its undoing starts.
-  at: usize,
-  since: usize,
-  /// The trees to tell by, or that they are not known.
-  trees: Option<Trees>,
-  from: Option<Id>,
-  /// The workspace went back below the last commit both had then.
-  gone: bool,
-}
-
-/// A line of states and what came into it: a workspace of the two, or a point.
-struct Node {
-  key: Key,
-  state: Id,
-  end: usize,
-  line: Vec<(usize, Key)>,
-  places: HashMap<Key, usize>,
-  live: Option<Live>,
-  point: Option<Point>,
-}
-
-/// A state in a line: the node, and where.
-type View = (usize, usize);
-
-/// A state in a line with its tree.
-type Known = (View, Option<Id>);
-
-/// What two workspaces have in common.
-pub(crate) struct Between {
-  nodes: Vec<Node>,
-  by_key: HashMap<Key, usize>,
-  /// The last commit both have, and its tree.
-  pub on: Id,
-  tree: Option<Id>,
-  /// The published commits of each line down to that one, that one with them. Not the states in
-  /// between: the same work recorded in the same second is one state in two workspaces, and stands
-  /// below what only one of them recorded next.
-  lines: [HashSet<Id>; 2],
-  /// For each node that leads to states both have, where those are, last first.
-  common: Vec<(View, Vec<usize>)>,
-  usable: HashMap<Key, Option<Option<Id>>>,
-  /// The latest states two have, where nothing was undone at the path asked about.
-  latest: HashMap<(View, View), Vec<Known>>,
-  /// The paths where a point says something was undone.
-  undone_in_points: HashSet<Vec<u8>>,
-  /// Paths where something taken in was undone since and not committed so: here, and there.
-  pub undone: [HashSet<Vec<u8>>; 2],
+  /// The commits it names.
+  fn commits(&self) -> impl Iterator<Item = Id> + '_ {
+    let of = |what: &Ref| if let Ref::Commit(id) = what { Some(*id) } else { None };
+    let files = self.files.values().flat_map(move |versions| {
+      let steps = versions.steps.iter().flat_map(|step| &step.parents).filter_map(of);
+      steps.chain(versions.commits.iter().flat_map(move |(commit, what)| [Some(*commit), of(what)].into_iter().flatten()))
+    });
+    self.bases.iter().map(|(_, id)| *id).chain(files)
+  }
 }
 
 /// The first commit or state that both lines have, followed back along first parents from each,
@@ -365,7 +331,7 @@ pub(crate) fn down_to(store: &mut Store, tip: Id, until: Id) -> Result<Vec<Id>> 
 
 /// The tree of a state, where one of the commits below it is known here: not worked out from the
 /// first commit on, which would cost the history.
-fn tree_at(store: &mut Store, id: &Id) -> Result<Option<Option<Id>>> {
+pub(crate) fn tree_at(store: &mut Store, id: &Id) -> Result<Option<Option<Id>>> {
   let mut at = Some(*id);
   for _ in 0..LINE_UP_TO {
     let Some(now) = at else { return root_of(store, id).map(Some) };
@@ -380,50 +346,34 @@ fn tree_at(store: &mut Store, id: &Id) -> Result<Option<Option<Id>>> {
   Ok(None)
 }
 
-/// The states a log says the workspace was at, each with its key, up to where `state` last is in it.
-/// The line of the log numbered n is at 2n + 1. A state no line says (a commit made with Git) is
-/// where it was last marked, or at the even place before what was recorded on top of it, or after
-/// all there is.
-struct Line {
-  states: Vec<(usize, Id, String)>,
-  line: Vec<(usize, Key)>,
-  key: Key,
-  end: usize,
+/// A workspace's log, as `Workspace::operations` reads it.
+type Log = Vec<(u128, String, String)>;
+
+/// Where a state is that this line of a log says (`states_of`).
+pub(crate) fn place_of_line(at: usize) -> usize {
+  2 * at + 1
 }
 
-fn line_to(store: &mut Store, log: &Log, state: &Id, head: Option<Id>) -> Result<Line> {
-  // A checkpoint of a commit Git made is said by its mark, and by no line of its own.
-  let own: HashSet<&str> = log.iter().filter(|(_, what, _)| says_a_state(what)).map(|(_, _, id)| id.as_str()).collect();
-  let said = log.iter().enumerate().filter_map(|(at, (_, what, id))| {
-    let marked = || what.starts_with("mark:") && !own.contains(id.as_str());
-    Some((at, if says_a_state(what) { what.as_str() } else { marked().then_some("commit")? }, id))
-  });
-  let said: Vec<(usize, Id, &str)> = said.filter_map(|(at, what, id)| Some((place_of_line(at), id_of(id)?, what))).collect();
-  let end = match said.iter().rfind(|(_, id, _)| id == state) {
-    Some((at, _, _)) => *at,
-    None => {
-      let mut on_top = HashSet::new();
-      let mut at = head;
-      for _ in 0..LINE_UP_TO {
-        let Some(id) = at.filter(|id| id != state) else { break };
-        on_top.insert(id);
-        at = first_parent(store, &id)?;
+/// Whether this line of a log says a state the workspace was at.
+fn says_a_state(what: &str) -> bool {
+  matches!(what, "snapshot" | "commit" | "restore" | "sync" | "fork")
+}
+
+/// The commit a repository of Git's is at, read as somebody else's files are.
+pub(crate) fn git_head_of(root: &Path) -> Option<crate::store::GitOid> {
+  let dir = root.join(".git");
+  let head = read_note(&dir.join("HEAD"))?;
+  let oid = match head.trim().strip_prefix("ref: ") {
+    None => head.trim().to_string(),
+    Some(name) => match read_note(&dir.join(name)) {
+      Some(oid) => oid.trim().to_string(),
+      None => {
+        let packed = read_note(&dir.join("packed-refs"))?;
+        packed.lines().find_map(|line| line.strip_suffix(name).and_then(|oid| oid.strip_suffix(' ')))?.to_string()
       }
-      let on_it = at == Some(*state);
-      said.iter().rev().take_while(|(_, id, _)| on_it && on_top.contains(id)).last().map_or(2 * log.len(), |(at, _, _)| at - 1)
-    }
+    },
   };
-  let mut times: HashMap<Id, u64> = HashMap::new();
-  let mut out = Line { states: Vec::new(), line: Vec::new(), key: *state, end };
-  let logged = said.iter().any(|(at, _, _)| *at == end);
-  for (at, id, what) in said.into_iter().filter(|(at, _, _)| *at <= end).chain((!logged).then_some((end, *state, ""))) {
-    let time = times.entry(id).or_default();
-    *time += (what == "restore") as u64;
-    out.key = if *time == 0 { id } else { *blake3::hash(&[&id[..], &time.to_le_bytes()].concat()).as_bytes() };
-    out.states.push((at, id, what.to_string()));
-    out.line.push((at, out.key));
-  }
-  Ok(out)
+  unhex(&oid).and_then(|bytes| bytes.try_into().ok())
 }
 
 /// A workspace of the two: its directory, its log, and the state of it that is asked about.
@@ -431,6 +381,188 @@ pub(crate) struct Side<'a> {
   pub ws: &'a Workspace,
   pub log: Log,
   pub state: Id,
+  /// The commit Git is at there, where nv has not taken it in there and it is known here.
+  pub git: Option<Id>,
+}
+
+/// The states a log says the workspace was at, each with its key, and which of them `state` is, the
+/// last time. The line of the log numbered n is at 2n + 1. A state no line says (a commit made with
+/// Git) is where it was last marked, or at the even place before what was recorded on top of it, or
+/// after all there is.
+fn states_of(store: &mut Store, side: &Side, taken: &[Event], private: &HashSet<Id>) -> Result<(Vec<State>, usize)> {
+  let (log, state) = (&side.log, &side.state);
+  // A checkpoint of a commit Git made is said by its mark, and by no line of its own.
+  let own: HashSet<&str> = log.iter().filter(|(_, what, _)| says_a_state(what)).map(|(_, _, id)| id.as_str()).collect();
+  let mut said: Vec<(usize, Id, &str, u128)> = Vec::new();
+  for (at, (time, what, id)) in log.iter().enumerate() {
+    let marked = what.starts_with("mark:") && !own.contains(id.as_str());
+    if (says_a_state(what) || marked)
+      && let Some(id) = id_of(id)
+    {
+      said.push((place_of_line(at), id, if marked { "commit" } else { what }, *time));
+    }
+  }
+  if !said.iter().any(|(_, id, _, _)| id == state) {
+    let mut on_top = HashSet::new();
+    let mut at = side.ws.head;
+    for _ in 0..LINE_UP_TO {
+      let Some(id) = at.filter(|id| id != state) else { break };
+      on_top.insert(id);
+      at = first_parent(store, &id)?;
+    }
+    let on_it = at == Some(*state);
+    let above = said.iter().rev().take_while(|(_, id, _, _)| on_it && on_top.contains(id)).count();
+    let n = said.len() - above;
+    let place = said.get(n).map_or(2 * log.len(), |(place, _, _, _)| place - 1);
+    said.insert(n, (place, *state, "commit", 0));
+  }
+  // Where the workspace is and no line says so: moved by Git, or gone back to a state from before
+  // commits made since, which is another on top of those, or its snapshots set aside.
+  if let Some(head) = side.ws.head.filter(|head| said.last().is_some_and(|(at, id, _, _)| id != head && *at < 2 * log.len())) {
+    said.push((2 * log.len(), head, "commit", 0));
+  }
+  // Where something was taken in at such a state, that is a state of the line for good.
+  for event in taken.iter().filter(|event| event.at.is_multiple_of(2)) {
+    if let Err(n) = said.binary_search_by_key(&event.at, |(place, _, _, _)| *place) {
+      said.insert(n, (event.at, event.into, "commit", 0));
+    }
+  }
+  let view = said.iter().rposition(|(_, id, _, _)| id == state).expect("put in");
+  if let Some(git) = side.git.filter(|git| side.ws.base != Some(*git)) {
+    said.push((2 * log.len() + 2, git, "commit", 0));
+  }
+  let hashed = |parts: &[&[u8]]| *blake3::hash(&parts.concat()).as_bytes();
+  let mut seen: HashMap<Id, Key> = HashMap::new();
+  let mut out = Vec::new();
+  for (place, id, what, time) in said {
+    let (restored, forked) = (what == "restore", what == "fork" && private.contains(&id));
+    let first = seen.get(&id).copied();
+    // A state recorded here is one in every fork made since, whose log begins with this one: by when
+    // that was, and not by its id alone, which the same work of another within a second has too.
+    let key = match first.is_none() && !restored && !forked && private.contains(&id) {
+      true => hashed(&[&id, &time.to_le_bytes()]),
+      false => hashed(&[&id, &time.to_le_bytes(), &place.to_le_bytes()]),
+    };
+    seen.entry(id).or_insert(key);
+    out.push(State { place, id, key, time, restored, forked: forked.then(|| first.unwrap_or(id)), base: None, passed: Vec::new() });
+  }
+  Ok((out, view))
+}
+
+/// When a commit was made, as it says.
+fn made_at(rest: &[u8]) -> u64 {
+  let line = rest.split(|b| *b == b'\n').find(|line| line.starts_with(b"committer ")).unwrap_or_default();
+  let mut words = line.rsplit(|b| *b == b' ');
+  words.nth(1).and_then(|time| std::str::from_utf8(time).ok()?.parse().ok()).unwrap_or(0)
+}
+
+/// The commits between two, the later first: those below the one and not below the other, neither
+/// of the two among them. None where they are more than are worth looking at.
+fn passed(store: &mut Store, was: Id, base: Id) -> Result<Vec<Id>> {
+  let mut old: HashMap<Id, bool> = HashMap::from([(base, false), (was, true)]);
+  let (mut out, mut next) = (Vec::new(), BinaryHeap::new());
+  for id in [base, was] {
+    if store.kind_of(&id)? != Some(Kind::Commit) {
+      return Ok(out);
+    }
+    next.push((made_at(&Commit::told(store, &id)?.1), id));
+  }
+  let mut looked = 0;
+  while next.iter().any(|(_, id)| !old[id])
+    && let Some((_, id)) = next.pop()
+  {
+    looked += 1;
+    if looked > COMMITS_OF_A_MOVE {
+      return Ok(Vec::new());
+    }
+    if !old[&id] {
+      out.push(id);
+    }
+    for parent in Commit::parents_of(store, &id)? {
+      let below = old[&id];
+      match old.get(&parent) {
+        Some(true) => {}
+        Some(false) if !below => {}
+        _ if store.kind_of(&parent)? != Some(Kind::Commit) => {}
+        _ => {
+          old.insert(parent, below);
+          next.push((made_at(&Commit::told(store, &parent)?.1), parent));
+        }
+      }
+    }
+  }
+  out.retain(|id| !old[id] && *id != base);
+  out.dedup();
+  Ok(out)
+}
+
+/// Which of these commits are below which, found from the newest down to the oldest of them: what
+/// it costs is how far apart they are. Of commits that are in no store, `chains` says it.
+fn below(store: &mut Store, asked: &HashSet<Id>, chains: &[&[Id]]) -> Result<Below> {
+  let mut parents: HashMap<Id, Vec<Id>> = HashMap::new();
+  let mut next: BinaryHeap<(u64, Id)> = BinaryHeap::new();
+  let mut told = |store: &mut Store, id: &Id, next: &mut BinaryHeap<(u64, Id)>| -> Result<bool> {
+    if parents.contains_key(id) || store.kind_of(id)? != Some(Kind::Commit) {
+      return Ok(false);
+    }
+    let (of, rest) = Commit::told(store, id)?;
+    parents.insert(*id, of);
+    next.push((made_at(&rest), *id));
+    Ok(true)
+  };
+  let mut left = 0;
+  for id in asked {
+    left += told(store, id, &mut next)? as usize;
+  }
+  let mut looked = 0;
+  while let Some((_, id)) = next.pop().filter(|_| left > 0 && looked < LINE_UP_TO) {
+    looked += 1;
+    left -= asked.contains(&id) as usize;
+    for parent in Commit::parents_of(store, &id)? {
+      told(store, &parent, &mut next)?;
+    }
+  }
+  for link in chains.iter().flat_map(|chain| chain.windows(2)) {
+    parents.entry(link[0]).or_insert_with(|| vec![link[1]]);
+  }
+  // From each, the next of those asked about that are below it.
+  let mut nearest: HashMap<Id, Vec<Id>> = HashMap::new();
+  for id in asked {
+    let mut open = vec![*id];
+    while let Some(at) = open.last().copied() {
+      if nearest.contains_key(&at) {
+        open.pop();
+        continue;
+      }
+      let of = parents.get(&at).map_or(&[][..], |of| of);
+      let missing: Vec<Id> = of.iter().filter(|parent| !asked.contains(*parent) && !nearest.contains_key(*parent)).copied().collect();
+      if !missing.is_empty() && open.len() <= parents.len() {
+        open.extend(missing);
+        continue;
+      }
+      let mut found: Vec<Id> = Vec::new();
+      for parent in of {
+        let of_it = if asked.contains(parent) { vec![*parent] } else { nearest.get(parent).cloned().unwrap_or_default() };
+        found.extend(of_it.into_iter().filter(|id| !found.contains(id)).collect::<Vec<_>>());
+      }
+      nearest.insert(at, found);
+      open.pop();
+    }
+  }
+  nearest.retain(|id, _| asked.contains(id));
+  Ok(nearest)
+}
+
+/// What two workspaces have in common.
+pub(crate) struct Between {
+  known: Known,
+  /// The last commit both have, and its tree.
+  pub on: Id,
+  tree: Option<Id>,
+  /// The commits of the state asked about there, down to that one.
+  above: HashSet<Id>,
+  /// Paths where something taken in was put back since and not committed so: here, and there.
+  pub undone: [HashSet<Vec<u8>>; 2],
 }
 
 impl Between {
@@ -440,17 +572,13 @@ impl Between {
     let Some(mut on) = meet(store, ours.state, theirs.state)? else { return Ok(None) };
     // Where they met at a state not committed, a fork of one: what they have for certain is the
     // commit it stands on.
-    let mut snapshots: HashSet<Id> = HashSet::new();
+    let mut private: HashSet<Id> = HashSet::new();
     let bases = [ours.ws.base, theirs.ws.base];
-    let last = match bases {
-      [Some(a), Some(b)] => meet(store, a, b)?,
-      _ => None,
-    };
     for (side, base) in [&ours, &theirs].into_iter().zip(bases) {
       let said = |kinds: &[&str]| -> HashSet<Id> {
         side.log.iter().filter(|(_, what, _)| kinds.contains(&what.as_str())).filter_map(|(_, _, id)| id_of(id)).collect()
       };
-      snapshots.extend(said(&["snapshot"]));
+      private.extend(said(&["snapshot"]));
       // Going back to a state from before a commit records it on top of that commit, and says only
       // that it went back: private as well, unless it is a commit it went back to.
       let mut back = said(&["restore"]);
@@ -458,487 +586,293 @@ impl Between {
       for id in said(&["commit", "sync", "fork"]) {
         back.remove(&id);
       }
-      if let (Some(base), false) = (base, back.is_empty()) {
-        for id in down_to(store, base, last.unwrap_or(base))? {
-          back.remove(&id);
+      // What the commit it stands on is on top of is a commit, however far below what both have.
+      for id in back {
+        if base.map_or(Ok(None), |base| meet(store, base, id))? != Some(id) {
+          private.insert(id);
         }
       }
-      snapshots.extend(back);
     }
-    while snapshots.contains(&on) {
+    while private.contains(&on) {
       match first_parent(store, &on)? {
         Some(parent) => on = parent,
         None => break,
       }
     }
-    let lines = [down_to(store, ours.state, on)?, down_to(store, theirs.state, on)?];
-    let published = |line: &[Id]| line.iter().filter(|id| !snapshots.contains(*id)).copied().collect();
-    let mut between = Between {
-      nodes: Vec::new(),
-      by_key: HashMap::new(),
-      on,
-      tree: root_of(store, &on)?,
-      lines: [published(&lines[0]), published(&lines[1])],
-      common: Vec::new(),
-      usable: HashMap::new(),
-      latest: HashMap::new(),
-      undone_in_points: HashSet::new(),
-      undone: Default::default(),
-    };
-    let roots = [ours.ws.root.clone(), theirs.ws.root.clone()];
-    for (side, line) in [ours, theirs].into_iter().zip(&lines) {
-      let node = between.live(store, side, line, &snapshots)?;
-      between.nodes.push(node);
-    }
-    between.read_points(&roots);
-    between.find_common(store)?;
-    Ok(Some(between))
-  }
+    let above = down_to(store, theirs.state, on)?.into_iter().filter(|id| !private.contains(id)).collect();
+    let tree = root_of(store, &on)?;
 
-  fn live(&self, store: &mut Store, side: Side, line: &[Id], snapshots: &HashSet<Id>) -> Result<Node> {
-    let Line { states, line: keys, key, end } = line_to(store, &side.log, &side.state, side.ws.head)?;
-    let commits: Vec<Id> = line.iter().filter(|id| !snapshots.contains(*id)).copied().collect();
-    let mut events = Vec::new();
-    for event in self::events(&side.ws.root) {
-      if event.at > end {
-        continue;
-      }
-      let gone = !line.contains(&event.on) && meet(store, event.on, self.on)? != Some(event.on);
-      let from = match event.from {
-        Some(from) => tree_at(store, &from)?,
-        None => Some(None),
-      };
-      let (state, into, before) = (tree_at(store, &event.state)?, tree_at(store, &event.into)?, tree_at(store, &event.before)?);
-      // The state taken is another workspace's, and may be in no store here: its tree is noted.
-      let state = state.or_else(|| Point::read(&side.ws.root, &event.key).map(|point| point.tree));
-      let trees = match (state, before, into, from) {
-        (Some(taken), Some(before), Some(into), Some(onto)) => Some(Trees { taken, before, into, onto }),
-        _ => None,
-      };
-      events.push(Taken { key: event.key, at: event.at, since: event.at, trees, from: event.from, gone });
-    }
-    // A fork of work not committed has that work of the one it was forked from.
-    for (at, state, _) in states.iter().filter(|(_, _, what)| what == "fork") {
-      if !snapshots.contains(state) || store.kind_of(state)? != Some(Kind::Commit) {
-        continue;
-      }
-      let mut from = Some(*state);
-      while let Some(id) = from.filter(|id| snapshots.contains(id)) {
-        from = first_parent(store, &id)?;
-      }
-      let onto = match from {
-        Some(from) => tree_at(store, &from)?,
-        None => Some(None),
-      };
-      let trees = tree_at(store, state)?.zip(onto).map(|(tree, onto)| Trees { taken: tree, before: onto, into: tree, onto });
-      let key = keys.iter().find(|(place, _)| place == at).map_or(*state, |(_, key)| *key);
-      events.push(Taken { key, at: 0, since: *at, trees, from, gone: false });
-    }
-    let live = Live { state: side.state, states, events, commits, undone: HashMap::new(), files: HashMap::new(), changed: None };
-    Ok(Node { key, state: side.state, end, places: places(&keys), line: keys, live: Some(live), point: None })
-  }
-
-  /// The points both sides' takings lead to, from the notes of either.
-  fn read_points(&mut self, roots: &[PathBuf; 2]) {
-    let read = |key: &Key| roots.iter().find_map(|root| Point::read(root, key));
-    let mut points: HashMap<Key, Point> = HashMap::new();
-    let mut next: std::collections::VecDeque<Key> = Default::default();
-    for node in &self.nodes {
-      next.extend(node.live.iter().flat_map(|live| live.events.iter().rev().map(|e| e.key)));
-    }
-    let mut asked: HashSet<Key> = HashSet::new();
-    let mut size = 0;
-    while let Some(key) = next.pop_front() {
-      if !asked.insert(key) || points.len() >= POINTS_UP_TO || size > NOTE_UP_TO as usize {
-        continue;
-      }
-      if let Some(point) = read(&key) {
-        size +=
-          40 * point.line.len() + point.events.iter().flat_map(|(_, _, undone)| undone.keys()).map(|path| path.len() + 40).sum::<usize>();
-        next.extend(point.after.into_iter().chain(point.events.iter().rev().map(|(key, _, _)| *key)));
-        points.insert(key, point);
-      }
-    }
-    // Each line whole: what is before its own part is the line of the point it goes on from.
+    let sides = [ours, theirs];
+    let taken = [events(&sides[0].ws.root), events(&sides[1].ws.root)];
+    let points = points_of(&sides, &taken);
+    let mut placed: HashMap<Key, (Key, usize)> = HashMap::new();
     for (key, point) in &points {
-      let mut parts = vec![&point.line];
-      let (mut after, mut seen) = (point.after, HashSet::from([*key]));
-      while let Some(before) = after.filter(|key| seen.insert(*key)).and_then(|key| points.get(&key)) {
-        parts.push(&before.line);
-        after = before.after;
-      }
-      let mut line: Vec<(usize, Key)> = Vec::new();
-      for part in parts.into_iter().rev() {
-        let from = part.first().map_or(usize::MAX, |(at, _)| *at);
-        line.retain(|(at, _)| *at < from);
-        line.extend(part.iter().filter(|(at, _)| *at < point.end));
-      }
-      line.retain(|(at, _)| *at < point.end);
-      line.push((point.end, *key));
-      self.by_key.insert(*key, self.nodes.len());
-      let places = places(&line);
-      self.nodes.push(Node { key: *key, state: point.state, end: point.end, line, places, live: None, point: None });
+      placed.insert(*key, (*key, point.end));
     }
-    for (key, point) in points {
-      self.undone_in_points.extend(point.events.iter().flat_map(|(_, _, undone)| undone.keys().cloned()));
-      let at = self.by_key[&key];
-      self.nodes[at].point = Some(point);
-    }
-  }
-
-  /// Every node a state leads to, by what came into it and is there still, with how much of it.
-  fn reached(&mut self, store: &mut Store, from: View, path: Option<&[u8]>) -> Result<Vec<View>> {
-    let mut out = vec![from];
-    let mut seen = HashSet::from([from.0]);
-    let mut next = 0;
-    while next < out.len() {
-      let (node, upto) = out[next];
-      next += 1;
-      for event in 0..self.events_of(node) {
-        let (key, at, gone) = self.event(node, event);
-        if gone || at > upto || self.unknown(node, event) || self.undone_by(store, (node, upto), event, path)?.is_some() {
-          continue;
-        }
-        if let Some(&to) = self.by_key.get(&key)
-          && seen.insert(to)
-        {
-          out.push((to, self.nodes[to].end));
-        }
+    for (key, point) in &points {
+      for (at, before) in &point.line {
+        placed.entry(*before).or_insert((*key, *at));
       }
     }
-    Ok(out)
+    let mut named: HashSet<Key> = taken.iter().flatten().map(|event| event.key).collect();
+    named.extend(points.iter().flat_map(|(key, point)| point.leads_to().chain([*key])));
+    let mut lives = Vec::new();
+    for (side, taken) in sides.iter().zip(taken) {
+      lives.push(live(store, side, taken, &private, &named, on)?);
+    }
+    let lives: [Live; 2] = lives.try_into().ok().expect("two");
+
+    let mut asked: HashSet<Id> = HashSet::from([on]);
+    for state in lives.iter().flat_map(|live| &live.states) {
+      asked.extend(state.base.iter().chain(&state.passed));
+    }
+    asked.extend(points.values().flat_map(|point| point.commits()));
+    let chains: Vec<&[Id]> = points.values().map(|point| &point.chain[..]).collect();
+    let below = below(store, &asked, &chains)?;
+    let known = Known { lives, points, placed, below, trees: RefCell::default() };
+    Ok(Some(Between { known, on, tree, above, undone: Default::default() }))
   }
 
-  fn events_of(&self, node: usize) -> usize {
-    let node = &self.nodes[node];
-    node.live.as_ref().map_or_else(|| node.point.as_ref().map_or(0, |p| p.events.len()), |live| live.events.len())
-  }
-
-  /// A taking of a node: what, from where on, and whether all of it is gone.
-  fn event(&self, node: usize, event: usize) -> (Key, usize, bool) {
-    match (&self.nodes[node].live, &self.nodes[node].point) {
-      (Some(live), _) => (live.events[event].key, live.events[event].at, live.events[event].gone),
-      (None, Some(point)) => (point.events[event].0, point.events[event].1, false),
-      (None, None) => unreachable!("a node is a workspace or a point"),
-    }
-  }
-
-  /// Whether it is not known what came in: nothing is said to be there by it.
-  fn unknown(&self, node: usize, event: usize) -> bool {
-    self.nodes[node].live.as_ref().is_some_and(|live| live.events[event].trees.is_none())
-  }
-
-  /// Where, before the state asked about, what came in at a path was undone, and is still in it.
-  fn undone_by(&mut self, store: &mut Store, view: View, event: usize, path: Option<&[u8]>) -> Result<Option<usize>> {
-    let Some(path) = path else { return Ok(None) };
-    let (node, upto) = view;
-    let within = |spans: &Spans| spans.iter().find(|(from, to)| *from <= upto && upto < *to).map(|(from, _)| *from);
-    let undone = match &self.nodes[node] {
-      Node { live: Some(_), .. } => within(&*self.undone_at(store, node, event, path)?),
-      Node { point: Some(point), .. } => point.events[event].2.get(path).and_then(within),
-      _ => None,
-    };
-    if undone.is_some() && node < 2 && upto == self.nodes[node].end {
-      self.undone[node].insert(path.to_vec());
-    }
-    Ok(undone)
-  }
-
-  fn undone_at(&mut self, store: &mut Store, node: usize, event: usize, path: &[u8]) -> Result<Rc<Spans>> {
-    let end = self.nodes[node].end;
-    let live = self.nodes[node].live.as_mut().expect("a workspace");
-    if let Some(known) = live.undone.get(&(event, path.to_vec())) {
-      return Ok(known.clone());
-    }
-    let found = Rc::new(live.find_undone(store, event, path, end)?);
-    live.undone.insert((event, path.to_vec()), found.clone());
-    Ok(found)
-  }
-
-  /// Whether the state at `at` of a line is no longer one the view has, at this path: something in
-  /// it that came from elsewhere was undone after it.
-  fn without(&mut self, store: &mut Store, view: View, at: usize, path: Option<&[u8]>) -> Result<bool> {
-    if path.is_none() {
-      return Ok(false);
-    }
-    for event in 0..self.events_of(view.0) {
-      let (_, from, _) = self.event(view.0, event);
-      if from <= at && self.undone_by(store, view, event, path)?.is_some_and(|undone| at < undone) {
-        return Ok(true);
-      }
-    }
-    Ok(false)
-  }
-
-  fn holds(&mut self, store: &mut Store, view: View, key: &Key, path: Option<&[u8]>) -> Result<bool> {
-    for (node, upto) in self.reached(store, view, path)? {
-      if let Some(at) = self.nodes[node].places.get(key).copied().filter(|at| *at <= upto)
-        && !self.without(store, (node, upto), at, path)?
-      {
-        return Ok(true);
-      }
-    }
-    Ok(false)
-  }
-
-  /// The states both have, wherever they came from, whatever was undone since.
-  fn find_common(&mut self, store: &mut Store) -> Result<()> {
-    let theirs = self.reached(store, (1, self.nodes[1].end), None)?;
-    let mut held: HashSet<Key> = HashSet::new();
-    for (node, upto) in theirs {
-      held.extend(self.nodes[node].line.iter().filter(|(at, _)| *at <= upto).map(|(_, key)| *key));
-    }
-    for (node, upto) in self.reached(store, (0, self.nodes[0].end), None)? {
-      let both = self.nodes[node].line.iter().rev().filter(|(at, key)| *at <= upto && held.contains(key));
-      let both: Vec<usize> = both.map(|(at, _)| *at).collect();
-      if !both.is_empty() {
-        self.common.push(((node, upto), both));
-      }
-    }
-    Ok(())
-  }
-
-  fn key_at(&self, view: View) -> Key {
-    let line = &self.nodes[view.0].line;
-    line[line.partition_point(|(at, _)| *at <= view.1) - 1].1
-  }
-
-  /// The tree of a state both have, if it is one to merge from: it stands on the last commit both
-  /// have, and neither has since gone back below a commit of it that the other still has.
-  fn usable(&mut self, store: &mut Store, key: &Key) -> Result<Option<Option<Id>>> {
-    if let Some(known) = self.usable.get(key) {
-      return Ok(*known);
-    }
-    let found = self.find_usable(store, key)?;
-    self.usable.insert(*key, found);
-    Ok(found)
-  }
-
-  fn find_usable(&self, store: &mut Store, key: &Key) -> Result<Option<Option<Id>>> {
-    let point = self.by_key.get(key).and_then(|at| self.nodes[*at].point.as_ref());
-    let recorded = (0..2).find_map(|side| self.recorded(side, key));
-    // Down from it to the first commit that is on either line, or below the last both have.
-    let mut chain: Vec<Id> = Vec::new();
-    let mut at = match (recorded, point) {
-      (Some(state), _) => Some(state),
-      (None, Some(point)) => {
-        chain.extend(&point.chain);
-        point.chain.last().copied()
-      }
-      (None, None) => return Ok(None),
-    };
-    let (mut below, mut older, mut passed) = (Some(self.on), HashSet::new(), HashSet::new());
-    let mut hit = chain.iter().find(|id| self.lines.iter().any(|line| line.contains(*id))).copied();
-    for _ in 0..LINE_UP_TO {
-      if hit.is_some() {
-        break;
-      }
-      let Some(id) = at else { return Ok(None) };
-      if self.lines.iter().any(|line| line.contains(&id)) {
-        hit = Some(id);
-        break;
-      }
-      passed.insert(id);
-      if older.contains(&id) || below.is_some_and(|below| passed.contains(&below)) || store.kind_of(&id)? != Some(Kind::Commit) {
-        return Ok(None);
-      }
-      at = first_parent(store, &id)?;
-      below = match below {
-        Some(id) => first_parent(store, &id)?,
-        None => None,
-      };
-      older.extend(below);
-    }
-    let Some(hit) = hit else { return Ok(None) };
-    for side in 0..2 {
-      if self.nodes[side].places.contains_key(key) && !self.lines[side].contains(&hit) {
-        return Ok(None);
-      }
-    }
-    match (recorded, point) {
-      (Some(state), _) => tree_at(store, &state),
-      (None, Some(point)) if point.tree.is_none_or(|tree| store.contains(&tree)) => Ok(Some(point.tree)),
-      _ => Ok(None),
-    }
-  }
-
-  /// The state one of the two recorded itself under this key.
-  fn recorded(&self, side: usize, key: &Key) -> Option<Id> {
-    let node = &self.nodes[side];
-    let at = *node.places.get(key)?;
-    let states = &node.live.as_ref()?.states;
-    states.iter().find(|(place, _, _)| *place == at).map(|(_, id, _)| *id)
-  }
-
-  /// The latest states both of these have at a path, none of them in another of them.
-  fn latest(&mut self, store: &mut Store, a: View, b: View, path: &[u8]) -> Result<Vec<Known>> {
-    // Most often nothing was: then what is so of one path is so of all.
-    let mut undone = self.undone_in_points.contains(path);
-    for node in 0..2 {
-      for event in 0..self.events_of(node) {
-        let end = self.nodes[node].end;
-        undone |= self.undone_by(store, (node, end), event, Some(path))?.is_some() || !self.undone_at(store, node, event, path)?.is_empty();
-      }
-    }
-    if undone {
-      return self.latest_of(store, a, b, Some(path));
-    }
-    if let Some(known) = self.latest.get(&(a, b)) {
-      return Ok(known.clone());
-    }
-    let found = self.latest_of(store, a, b, None)?;
-    self.latest.insert((a, b), found.clone());
-    Ok(found)
-  }
-
-  fn latest_of(&mut self, store: &mut Store, a: View, b: View, path: Option<&[u8]>) -> Result<Vec<Known>> {
-    let reached = self.reached(store, a, path)?;
-    let mut found: Vec<Known> = Vec::new();
-    let mut keys: HashSet<Key> = HashSet::new();
-    for (node, upto) in reached {
-      let places = match self.common.iter().find(|((common, _), _)| *common == node) {
-        Some((_, places)) => places.iter().copied().filter(|at| *at <= upto).collect::<Vec<_>>(),
-        None => continue,
-      };
-      for at in places {
-        let key = self.key_at((node, at));
-        if self.without(store, (node, upto), at, path)? || !self.holds(store, b, &key, path)? {
-          continue;
-        }
-        let Some(tree) = self.usable(store, &key)? else { continue };
-        if keys.insert(key) {
-          found.push(((node, at), tree));
-        }
-        break;
-      }
-    }
-    // Two may each be in the other: one that took the other in, where nothing was new, and was
-    // taken in by it in turn. One of them stays.
-    let mut at = 0;
-    while at < found.len() {
-      let key = self.key_at(found[at].0);
-      let mut within = false;
-      for other in (0..found.len()).filter(|other| *other != at) {
-        within = within || self.holds(store, found[other].0, &key, path)?;
-      }
-      if within {
-        found.remove(at);
-      } else {
-        at += 1;
-      }
-    }
-    Ok(found)
-  }
-
-  /// The versions of a file the two are merged from: one, or where neither of several states both
-  /// have has the other in it, those with what each pair of them is merged from in turn.
+  /// The versions of a file the two are merged from.
   pub fn at(&mut self, store: &mut Store, path: &[u8]) -> Result<Bases> {
-    self.bases(store, (0, self.nodes[0].end), (1, self.nodes[1].end), path, 0)
-  }
-
-  fn bases(&mut self, store: &mut Store, a: View, b: View, path: &[u8], deep: usize) -> Result<Bases> {
-    let file = |store: &mut Store, tree: Option<Id>| -> Result<Option<Entry>> {
-      Ok(tree.map_or(Ok(None), |tree| lookup(store, tree, path))?.filter(|e| !e.is_dir()))
-    };
-    let latest = if deep < 16 { self.latest(store, a, b, path)? } else { Vec::new() };
-    let Some(((first, tree), rest)) = latest.split_first() else {
-      return Ok(Bases { first: file(store, self.tree)?, rest: Vec::new() });
-    };
-    let mut bases = Bases { first: file(store, *tree)?, rest: Vec::new() };
-    for (view, tree) in rest {
-      let entry = file(store, *tree)?;
-      if entry != bases.first || !bases.rest.is_empty() {
-        let from = self.bases(store, *first, *view, path, deep + 1)?;
-        bases.rest.push((entry, from));
+    let on = in_tree(store, self.tree, path)?;
+    let mut graph = Graph::of(&self.known, store, path);
+    let [Some(ours), Some(theirs)] = graph.both()? else { return Ok(Bases { first: on, rest: Vec::new() }) };
+    for side in 0..2 {
+      if graph.undone(side, [ours, theirs]) {
+        self.undone[side].insert(path.to_vec());
       }
     }
-    Ok(bases)
+    graph.bases(ours, theirs, on, 0)
+  }
+
+  /// Which of the two went on from what the other still has, byte for byte: said where they are not
+  /// to be merged. It came by a way that nothing says, as through a third workspace and Git.
+  pub fn went_on(&self, store: &mut Store, path: &[u8], ours: Option<Entry>, theirs: Option<Entry>) -> Result<Option<usize>> {
+    let on = in_tree(store, self.tree, path)?;
+    let mut graph = Graph::of(&self.known, store, path);
+    graph.both()?;
+    for (side, old, now) in [(0, theirs, ours), (1, ours, theirs)] {
+      if graph.made_of(side, old, now, on)? {
+        return Ok(Some(side));
+      }
+    }
+    Ok(None)
   }
 
   /// Whether the state asked about there stands on this commit, above the last both have.
   pub fn is_above(&self, id: &Id) -> bool {
-    self.lines[1].contains(id)
+    self.above.contains(id)
   }
 
   /// The key of the state asked about there.
   pub fn their_key(&self) -> Key {
-    self.nodes[1].key
+    let live = &self.known.lives[1];
+    live.states[live.view].key
   }
 
   /// Where in this workspace's log the state here is.
   pub fn our_place(&self) -> usize {
-    self.nodes[0].end
+    let live = &self.known.lives[0];
+    live.states[live.view].place
   }
 
   /// Keep, in this workspace's notes and its store, what is known of the state of theirs that is
   /// about to be taken in, and of what that state had taken in itself: it is asked about when the
   /// other workspace may be gone.
-  pub fn keep_theirs(&mut self, reader: &mut Store, store: &mut Store, ws: &Workspace) -> Result<()> {
-    let key = self.their_key();
-    let live = self.nodes[1].live.as_ref().expect("a workspace");
-    let tree = tree_at(reader, &live.state)?.ok_or("the tree of the checkpoint is not to be had")?;
-    let changed: Vec<Option<Trees>> = live.events.iter().map(|e| e.trees).collect();
-    let mut events = Vec::new();
-    for (at, trees) in changed.into_iter().enumerate() {
-      let (key, from, _) = self.event(1, at);
-      let mut undone = HashMap::new();
-      // One it is not known what is left of is not said to be there.
-      let Some(Trees { taken, onto, .. }) = trees else { continue };
-      for path in paths_between(reader, onto, taken)? {
-        let spans = self.undone_at(reader, 1, at, &path)?;
-        if !spans.is_empty() {
-          undone.insert(path, spans.to_vec());
+  pub fn keep_theirs(&self, reader: &mut Store, store: &mut Store, ws: &Workspace) -> Result<()> {
+    let known = &self.known;
+    let live = &known.lives[1];
+    let state = &live.states[live.view];
+    let tree = tree_at(reader, &state.id)?.ok_or("the tree of the checkpoint is not to be had")?;
+    let before = &live.states[..live.view];
+    // Only what is not said by the last point of the same workspace.
+    let after = before.iter().rev().find_map(|state| Point::read(&ws.root, &state.key).filter(|p| p.end == state.place).map(|_| state));
+    let new = |place: usize| after.is_none_or(|after| place > after.place);
+    let line = before.iter().filter(|state| new(state.place)).map(|state| (state.place, state.key)).collect();
+    let mut bases: Vec<(usize, Id)> = Vec::new();
+    for state in before.iter().chain([state]) {
+      if let Some(base) = state.base.filter(|base| bases.last().is_none_or(|(_, last)| last != base)) {
+        bases.push((state.place, base));
+      }
+    }
+    let chain = match state.base {
+      Some(base) => down_to(reader, base, self.on)?,
+      None => Vec::new(),
+    };
+    // What it had taken in itself, and what that leads to.
+    let taken = live.events.iter().filter(|(at, _)| **at <= live.view).flat_map(|(_, events)| events.iter().map(|event| event.key));
+    let mut others: Vec<Key> = Vec::new();
+    let (mut next, mut seen): (Vec<Key>, HashSet<Key>) = (taken.collect(), HashSet::new());
+    let mut paths: HashSet<Vec<u8>> = live.changed.keys().cloned().collect();
+    while let Some(key) = next.pop() {
+      if !seen.insert(key) {
+        continue;
+      }
+      if known.lives[0].at.contains_key(&key) {
+        paths.extend(known.lives[0].changed.keys().cloned());
+      }
+      if let Some(point) = known.points.get(&key).or_else(|| known.points.get(&known.placed.get(&key)?.0)) {
+        paths.extend(point.files.keys().cloned());
+        next.extend(point.leads_to());
+        if known.points.contains_key(&key) {
+          others.push(key);
         }
       }
-      events.push((key, from, undone));
     }
-    let mut line = self.nodes[1].line.clone();
-    line.pop();
-    // Only what is not said by the last point of the same workspace.
-    let mut after = None;
-    for (at, before) in line.iter().rev() {
-      if let Some(point) = Point::read(&ws.root, before).filter(|point| point.end == *at) {
-        after = Some((*before, point.end));
-        break;
+    let mut files: HashMap<Vec<u8>, Versions> = HashMap::new();
+    for path in paths {
+      if let Some(mut versions) = Graph::of(known, reader, &path).made(1)? {
+        versions.steps.retain(|step| new(step.place));
+        files.insert(path, versions);
       }
     }
-    if let Some((_, from)) = after {
-      line.retain(|(at, _)| *at >= from);
-    }
-    line.drain(..line.len().saturating_sub(STATES_OF_A_POINT));
-    let chain = down_to(reader, self.nodes[1].state, self.on)?;
-    let end = self.nodes[1].end;
-    let point = Point { state: self.nodes[1].state, tree, end, line, after: after.map(|(key, _)| key), chain, events };
-    // What it had taken in itself first, and the trees before what names them.
+    let point = Point { tree, end: state.place, line, after: after.map(|state| state.key), chain, bases, files };
+    // The trees before what names them.
     copy_tree(reader, store, self.tree, tree)?;
-    let mut others = Vec::new();
-    for (node, _) in self.reached(reader, (1, end), None)?.into_iter().skip(1) {
-      let mut at = Some(self.nodes[node].key);
-      // And those its line goes on from.
-      while let Some(key) = at.filter(|key| !point_file(&ws.root, key).exists() && !others.contains(key)) {
-        others.push(key);
-        at = self.by_key.get(&key).and_then(|at| self.nodes[*at].point.as_ref()).and_then(|point| point.after);
-      }
-    }
-    for key in &others {
-      if let Some(other) = self.by_key.get(key).and_then(|at| self.nodes[*at].point.as_ref())
-        && other.tree.is_none_or(|tree| reader.contains(&tree))
-      {
+    others.retain(|key| !point_file(&ws.root, key).exists());
+    for other in others.iter().map(|key| &known.points[key]) {
+      if other.tree.is_none_or(|tree| reader.contains(&tree)) {
         copy_tree(reader, store, self.tree, other.tree)?;
       }
     }
     store.flush()?;
-    for key in others {
-      if let Some(other) = self.by_key.get(&key).and_then(|at| self.nodes[*at].point.as_ref()) {
-        other.write(&ws.root, &key)?;
-      }
+    for key in &others {
+      known.points[key].write(&ws.root, key)?;
     }
-    point.write(&ws.root, &key)
+    point.write(&ws.root, &state.key)
   }
 }
 
-fn places(line: &[(usize, Key)]) -> HashMap<Key, usize> {
-  line.iter().map(|(at, key)| (*key, *at)).collect()
+/// The points both sides' takings lead to, from the notes of either.
+fn points_of(sides: &[Side; 2], taken: &[Vec<Event>; 2]) -> HashMap<Key, Point> {
+  let mut points: HashMap<Key, Point> = HashMap::new();
+  let mut next: VecDeque<Key> = taken.iter().flat_map(|events| events.iter().rev().map(|event| event.key)).collect();
+  let mut asked: HashSet<Key> = HashSet::new();
+  let mut size = 0;
+  while let Some(key) = next.pop_front() {
+    if !asked.insert(key) || points.len() >= POINTS_UP_TO || size > NOTE_UP_TO as usize {
+      continue;
+    }
+    if let Some(point) = sides.iter().find_map(|side| Point::read(&side.ws.root, &key)) {
+      let steps =
+        point.files.iter().map(|(path, versions)| path.len() + versions.steps.iter().map(|s| 80 + 40 * s.parents.len()).sum::<usize>());
+      size += 40 * point.line.len() + steps.sum::<usize>();
+      next.extend(point.leads_to());
+      points.insert(key, point);
+    }
+  }
+  points
+}
+
+/// A workspace as it is now, back to where something of it is asked about: the last commit both
+/// have, and what either took in.
+fn live(store: &mut Store, side: &Side, taken: Vec<Event>, private: &HashSet<Id>, named: &HashSet<Key>, on: Id) -> Result<Live> {
+  let (mut states, view) = states_of(store, side, &taken, private)?;
+  let mut bases: HashMap<Id, Option<Id>> = HashMap::new();
+  for state in &mut states {
+    let (mut at, mut passed) = (Some(state.id), Vec::new());
+    let base = loop {
+      let Some(id) = at else { break None };
+      if let Some(known) = bases.get(&id) {
+        break *known;
+      }
+      if !private.contains(&id) {
+        break Some(id);
+      }
+      passed.push(id);
+      at = if store.kind_of(&id)? == Some(Kind::Commit) { first_parent(store, &id)? } else { None };
+    };
+    bases.extend(passed.into_iter().map(|id| (id, base)));
+    state.base = base;
+  }
+  // Going back leaves the workspace on the commit it was on, whatever the state gone back to stands
+  // on: unless that is a later commit, which it was moved to before with nothing said.
+  for at in (1..states.len()).filter(|at| states[*at].restored).collect::<Vec<_>>() {
+    let (before, id) = (states[at - 1].base, states[at].id);
+    let later = match before.filter(|before| *before != id && !private.contains(&id)) {
+      Some(before) => meet(store, before, id)? == Some(before),
+      None => false,
+    };
+    states[at].base = if later { Some(id) } else { before };
+  }
+  let place = |event: &Event| states.binary_search_by_key(&event.at, |state| state.place).ok();
+  let first_on = states.iter().position(|state| state.base == Some(on)).unwrap_or(0);
+  let first_named = states.iter().position(|state| named.contains(&state.key)).unwrap_or(usize::MAX);
+  let first_taken = taken.iter().filter_map(place).min().unwrap_or(usize::MAX);
+  // With the state before the first that counts, which says what that one changed: but for the
+  // commit both have, which nothing is asked of before. (Before a first commit there is no file, and
+  // it changed them all.)
+  let first = first_on.min(first_named).min(first_taken).min(view);
+  let first = if first == first_on && states[first].id == on { first } else { first.saturating_sub(1) };
+  let from = first.max(states.len().saturating_sub(STATES_UP_TO)).min(view);
+  let mut events: HashMap<usize, Vec<Event>> = HashMap::new();
+  for event in taken {
+    if let Some(at) = place(&event).and_then(|at| at.checked_sub(from)) {
+      events.entry(at).or_default().push(event);
+    }
+  }
+  states.drain(..from);
+
+  let mut changed: HashMap<Vec<u8>, Vec<At>> = HashMap::new();
+  let mut moved: HashMap<Vec<u8>, Vec<At>> = HashMap::new();
+  let files = |store: &mut Store, a: Option<Id>, b: Option<Id>| -> Result<Vec<crate::manifest::Change>> {
+    let changes = diff_within(store, a, b, &HashSet::new(), PATHS_UP_TO)?;
+    expand(store, a, &changes)
+  };
+  let tree = |store: &mut Store, id: Option<Id>| -> Result<Option<Option<Id>>> {
+    match id {
+      Some(id) if store.kind_of(&id)? == Some(Kind::Commit) => tree_at(store, &id),
+      Some(_) => Ok(None),
+      None => Ok(Some(None)),
+    }
+  };
+  // The last state whose files are known.
+  let mut last: Option<Id> = None;
+  for at in 0..states.len() {
+    let (id, base) = (states[at].id, states[at].base);
+    let before = at.checked_sub(1).map(|at| (states[at].id, states[at].base));
+    let own = base != Some(id) && !states[at].restored && before.is_some_and(|(before, _)| last == Some(before));
+    let commit = if own && store.kind_of(&id)? == Some(Kind::Commit) { Some(Commit::load(store, &id)?) } else { None };
+    match commit
+      .filter(|commit| commit.parents.first() == last.as_ref() && commit.changes.iter().all(|(_, e)| e.is_none_or(|e| !e.is_dir())))
+    {
+      Some(commit) => {
+        // A directory that went says so of itself alone.
+        let changes = match commit.changes.iter().any(|(_, entry)| entry.is_none()) {
+          true => {
+            let was = tree(store, last)?.flatten();
+            expand(store, was, &commit.changes)?
+          }
+          false => commit.changes,
+        };
+        for (path, entry) in changes {
+          changed.entry(path).or_default().push((at, entry));
+        }
+        last = Some(id);
+      }
+      None => {
+        let was = if last.is_some() { last } else { base };
+        if let (Some(was), Some(now)) = (tree(store, was)?, tree(store, Some(id))?) {
+          for (path, entry) in files(store, was, now)? {
+            changed.entry(path).or_default().push((at, entry));
+          }
+          last = Some(id);
+        }
+      }
+    }
+    let Some((_, was)) = before.filter(|(_, was)| *was != base) else { continue };
+    if let (Some(from), Some(to)) = (tree(store, was)?, tree(store, base)?) {
+      for (path, entry) in files(store, from, to)? {
+        moved.entry(path).or_default().push((at, entry));
+      }
+    }
+    if let (Some(was), Some(base)) = (was, base) {
+      states[at].passed = passed(store, was, base)?;
+    }
+  }
+  let at = states.iter().enumerate().map(|(at, state)| (state.key, at)).collect();
+  Ok(Live { states, cut: from > 0, at, events, changed, moved, view: view - from })
 }
 
 /// The versions of a file two others are merged from (`Between::at`).
@@ -951,285 +885,6 @@ pub(crate) struct Bases {
 pub(crate) fn paths_between(store: &mut Store, a: Option<Id>, b: Option<Id>) -> Result<Vec<Vec<u8>>> {
   let changes = diff_within(store, a, b, &HashSet::new(), PATHS_UP_TO)?;
   Ok(expand(store, a, &changes)?.into_iter().map(|(path, _)| path).collect())
-}
-
-impl Live {
-  /// The file at a path in each state that has another than the one before it, in the log's order:
-  /// by what the states say they changed, and looked up only there.
-  fn files(&mut self, store: &mut Store, path: &[u8]) -> Result<Rc<Vec<At>>> {
-    if let Some(known) = self.files.get(path) {
-      return Ok(known.clone());
-    }
-    if self.changed.is_none() {
-      let (mut changed, mut looked_at) = Changed::default();
-      for (n, (_, id, what)) in self.states.iter().enumerate() {
-        let before = n.checked_sub(1).map(|n| self.states[n].1);
-        let commit = match (what.as_str(), before) {
-          ("snapshot", Some(before)) if store.kind_of(id)? == Some(Kind::Commit) => {
-            Some(Commit::load(store, id)?).filter(|commit| commit.parents == [before])
-          }
-          _ => None,
-        };
-        match commit {
-          Some(commit) if commit.changes.iter().all(|(_, entry)| entry.is_none_or(|e| !e.is_dir())) => {
-            for (path, _) in commit.changes {
-              changed.entry(path).or_default().push(n);
-            }
-          }
-          _ => looked_at.push(n),
-        }
-      }
-      self.changed = Some((changed, looked_at));
-    }
-    let (changed, looked_at) = self.changed.as_ref().expect("just made");
-    let mut places: Vec<usize> = changed.get(path).into_iter().flatten().chain(looked_at).copied().collect();
-    // A directory that went says so of itself alone.
-    for (cut, _) in path.iter().enumerate().filter(|(_, b)| **b == b'/') {
-      places.extend(changed.get(&path[..cut]).into_iter().flatten());
-    }
-    places.sort();
-    places.dedup();
-    let mut files: Vec<At> = Vec::new();
-    for n in places {
-      let Some(tree) = tree_at(store, &self.states[n].1)? else { continue };
-      let file = tree.map_or(Ok(None), |tree| lookup(store, tree, path))?.filter(|e| !e.is_dir());
-      if files.last().is_none_or(|(_, last)| *last != file) {
-        files.push((n, file));
-      }
-    }
-    let files = Rc::new(files);
-    self.files.insert(path.to_vec(), files.clone());
-    Ok(files)
-  }
-
-  /// Where in its log what came in with a taking, at this path, was put back to what was there
-  /// before it: all of what came in, as `git reset --hard`, `git stash` and `git checkout --` do
-  /// it. Not where part of it was taken out again, which is an edit made of it; and not where it
-  /// was committed first and is taken out in a commit since, or on top of one, which is meant.
-  fn undone_of(&mut self, store: &mut Store, event: usize, path: &[u8], end: usize) -> Result<(Spans, Option<Came>)> {
-    let taken = &self.events[event];
-    let (at, since, gone, from) = (taken.at, taken.since, taken.gone, taken.from);
-    let all = || (vec![(end, usize::MAX)], None);
-    let Some(Trees { taken: state, into, onto, .. }) = taken.trees else { return Ok(all()) };
-    let file = |store: &mut Store, tree: Option<Id>| -> Result<Option<Entry>> {
-      Ok(tree.map_or(Ok(None), |tree| lookup(store, tree, path))?.filter(|e| !e.is_dir()))
-    };
-    let (was, theirs) = (file(store, onto)?, file(store, state)?);
-    if was == theirs {
-      return Ok((Vec::new(), None));
-    }
-    if gone {
-      return Ok(all());
-    }
-    let here = file(store, into)?;
-    let files = self.files(store, path)?;
-    // The file each state has from that state on, those before `since` left out.
-    let first = self.states.partition_point(|(place, _, _)| *place <= since);
-    if here == was || !files.iter().any(|(n, now)| *n >= first && *now != here) {
-      return Ok((Vec::new(), None));
-    }
-    // What this workspace had written itself before it took it back in from another is its own to
-    // take out, and no taking of the other's.
-    let mut brought = Vec::new();
-    for other in self.events.iter().filter(|other| other.at <= at) {
-      if let Some(Trees { before, into, onto, .. }) = other.trees
-        && let (before, into) = (file(store, before)?, file(store, into)?)
-        && before != into
-        && file(store, onto)? == was
-      {
-        brought.push((before, into));
-      }
-    }
-    if brought.is_empty() {
-      return Ok((Vec::new(), None));
-    }
-    let came = Came { was, theirs, here, brought, regions: std::cell::OnceCell::new() };
-    let mut spans: Spans = Vec::new();
-    let mut open = None;
-    for (n, now) in files.iter().filter(|(n, _)| *n >= first) {
-      let place = self.states[*n].0;
-      // A commit of part of what is here says nothing of the rest.
-      if self.states[*n].2 == "commit" && place != end {
-        continue;
-      }
-      match open {
-        None if came.undone(store, *now)? => open = Some(place),
-        Some(from) if came.back(store, *now)? => {
-          spans.push((from, place));
-          open = None;
-        }
-        _ => {}
-      }
-    }
-    let Some(open) = open else { return Ok((spans, Some(came))) };
-    for (above, commit) in self.commits.iter().take_while(|commit| Some(**commit) != from).enumerate() {
-      if let Some(tree) = tree_at(store, commit)?
-        && let committed = file(store, tree)?
-        && (came.back(store, committed)?
-          // Or as this workspace had made it of what came, before that was undone.
-          || files.iter().any(|(n, had)| *n >= first && self.states[*n].0 < open && *had == committed)
-            && !came.undone(store, committed)?)
-      {
-        // Committed with it in, and since without it: meant. In the last commit still, it may have
-        // been taken out by going back to a state from before it, which undoes a taking.
-        if above > 0 || !self.states.iter().any(|(place, _, what)| *place >= open && what == "restore") {
-          return Ok((spans, Some(came)));
-        }
-        break;
-      }
-    }
-    spans.push((open, usize::MAX));
-    Ok((spans, Some(came)))
-  }
-
-  /// `undone_of`, or where what an earlier taking brought and this one had in it as well was
-  /// undone after both.
-  fn find_undone(&mut self, store: &mut Store, event: usize, path: &[u8], end: usize) -> Result<Spans> {
-    let (mut spans, _) = self.undone_of(store, event, path, end)?;
-    if spans.last().is_some_and(|(_, to)| *to == usize::MAX) {
-      return Ok(spans);
-    }
-    let taken = &self.events[event];
-    let at = taken.at;
-    let Some(tree) = taken.trees.map(|trees| trees.taken) else { return Ok(spans) };
-    let theirs = tree.map_or(Ok(None), |tree| lookup(store, tree, path))?.filter(|e| !e.is_dir());
-    for other in (0..self.events.len()).filter(|other| *other != event) {
-      if self.events[other].at <= at
-        && let (undone, Some(came)) = self.undone_of(store, other, path, end)?
-        && let Some(span) = undone.last().filter(|(from, to)| *from > at && *to == usize::MAX)
-        && !came.undone(store, theirs)?
-      {
-        spans.push(*span);
-        break;
-      }
-    }
-    Ok(spans)
-  }
-}
-
-/// What came in at one path: the file before, the one taken, and what the two came to.
-struct Came {
-  was: Option<Entry>,
-  theirs: Option<Entry>,
-  here: Option<Entry>,
-  /// The file before and after each taking up to this one that changed it.
-  brought: Vec<(Option<Entry>, Option<Entry>)>,
-  /// The lines of `was` that what came in stands at: none where there are no lines to tell by.
-  regions: std::cell::OnceCell<Option<Rc<Regions>>>,
-}
-
-struct Regions {
-  was: Vec<u8>,
-  /// As it was taken, and as it is with what was here.
-  came: Vec<Region>,
-  ours: Vec<Region>,
-}
-
-fn regular(entry: &Entry) -> bool {
-  entry.mode == 0o100644 || entry.mode == 0o100755
-}
-
-/// A change of some lines of a file: from which to which, and what is there instead.
-type Region = (usize, usize, Vec<u8>);
-
-/// The changes that make `b` of `a`; lines only added are a change of none.
-fn regions(a: &[u8], b: &[u8]) -> Vec<Region> {
-  let new = textdiff::lines(b);
-  let (removed, added) = textdiff::changed(&textdiff::lines(a), &new);
-  let (mut x, mut y, mut out) = (0, 0, Vec::new());
-  while x < removed.len() || y < added.len() {
-    let (from, first) = (x, y);
-    while x < removed.len() && removed[x] {
-      x += 1;
-    }
-    while y < added.len() && added[y] {
-      y += 1;
-    }
-    if x > from || y > first {
-      out.push((from, x, new[first..y].concat()));
-    } else {
-      x += 1;
-      y += 1;
-    }
-  }
-  out
-}
-
-fn touch(a: &Region, b: &Region) -> bool {
-  a.0 <= b.1 && b.0 <= a.1
-}
-
-impl Came {
-  /// Whether nothing of it is in `now`.
-  fn undone(&self, store: &mut Store, now: Option<Entry>) -> Result<bool> {
-    if now == self.was {
-      return Ok(true);
-    }
-    let (Some(was), Some(theirs)) = (self.was, self.theirs) else { return Ok(self.theirs.is_none() && now.is_some()) };
-    let Some(now) = now else { return Ok(false) };
-    if was.id == theirs.id {
-      return Ok(now.mode == was.mode);
-    }
-    if now.id == was.id {
-      return Ok(true);
-    }
-    let Some((of, changed)) = self.regions_of(store, now)? else { return Ok(false) };
-    Ok(!of.came.is_empty() && !of.came.iter().any(|at| changed.iter().any(|b| touch(at, b))))
-  }
-
-  /// Whether, once undone, it is in `now` again: as it came, or as it was here. Other lines in its
-  /// place are not it.
-  fn back(&self, store: &mut Store, now: Option<Entry>) -> Result<bool> {
-    if now == self.theirs || now == self.here {
-      return Ok(true);
-    }
-    let (Some(now), Some(_), Some(_)) = (now, self.was, self.theirs) else { return Ok(false) };
-    let Some((of, changed)) = self.regions_of(store, now)? else { return Ok(false) };
-    Ok(changed.iter().any(|at| of.came.contains(at) || of.ours.contains(at)))
-  }
-
-  /// The lines it stands at, and what `now` changes of the file before: where there are lines.
-  fn regions_of(&self, store: &mut Store, now: Entry) -> Result<Option<(Rc<Regions>, Vec<Region>)>> {
-    if self.regions.get().is_none() {
-      let found = match (self.was, self.theirs, self.here) {
-        (Some(was), Some(theirs), Some(here)) if regular(&was) && regular(&theirs) && regular(&here) => {
-          let read = [was, theirs, here].map(|e| store.get(&e.id));
-          let [Ok(Some(was)), Ok(Some(theirs)), Ok(Some(here))] = read else { return Ok(None) };
-          let text = [&was, &theirs, &here].iter().all(|bytes| !textdiff::binary(bytes));
-          text.then(|| {
-            let ours = regions(&was, &here);
-            let came = regions(&was, &theirs).into_iter().filter(|at| ours.iter().any(|b| touch(at, b))).collect();
-            Regions { was: was.to_vec(), came, ours }
-          })
-        }
-        _ => None,
-      };
-      let found = match found {
-        Some(mut found) => {
-          let mut brought: Vec<Region> = Vec::new();
-          for (before, into) in &self.brought {
-            let mut of = |entry: &Option<Entry>| -> Result<Option<Vec<Region>>> {
-              let Some(entry) = entry.filter(regular) else { return Ok(None) };
-              Ok(store.get(&entry.id)?.map(|bytes| regions(&found.was, &bytes)))
-            };
-            let (before, into) = (of(before)?.unwrap_or_default(), of(into)?.unwrap_or_default());
-            brought.extend(into.into_iter().filter(|at| !before.contains(at)));
-          }
-          found.came.retain(|at| brought.iter().any(|b| touch(at, b)));
-          found.ours.retain(|at| found.came.iter().any(|b| touch(at, b)));
-          Some(Rc::new(found))
-        }
-        None => None,
-      };
-      let _ = self.regions.set(found);
-    }
-    let Some(Some(of)) = self.regions.get() else { return Ok(None) };
-    if !regular(&now) {
-      return Ok(None);
-    }
-    let Some(now) = store.get(&now.id)?.filter(|bytes| !textdiff::binary(bytes)) else { return Ok(None) };
-    Ok(Some((of.clone(), regions(&of.was, &now))))
-  }
 }
 
 /// Copy a tree of another store into this one, with all that is below it and not here: what is

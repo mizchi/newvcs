@@ -10,6 +10,10 @@ another's work was not committed so, and is taken again. A workspace is removed 
 fork of another made under its name. A taking may be refused only where a third writer's work came
 to the two by different ways (`docs/limitations.md`), and then changes nothing.
 
+What was put back is told by file. Where a later version of a writer's took a file out that was not
+there in the first place, to put the rest back changes nothing of that file: it is out still, and
+stays out when an earlier version, which has it, is taken.
+
   tools/take-random.py <nv> [seeds] [first seed] [steps]
 """
 import os, random, shutil, signal, subprocess, sys, tempfile
@@ -73,6 +77,12 @@ def one(seed):
 
     have = {name: {o: (0, 0) for o in names} for name in names}
     committed = {name: dict(have[name]) for name in names}
+    # The latest of each writer's that a workspace ever had.
+    seen = {name: dict(have[name]) for name in names}
+
+    def may_be_out(name):
+      return {f"odd-{o}" for o in names if o != name and seen[name][o] > have[name][o] and have[name][o][1] % 2}
+
     first_ws = os.path.join(top, names[0])
     os.mkdir(first_ws)
     for name, text in tree(have[names[0]]).items():
@@ -96,9 +106,11 @@ def one(seed):
       line = f"{step}: {op} {w}"
       if op == "edit":
         have[w][w] = (step + 1, have[w][w][1] + 1)
-        want = tree(have[w])
-        for name in found(root).keys() - want.keys():
+        want, was = tree(have[w]), found(root)
+        for name in was.keys() - want.keys():
           os.remove(os.path.join(root, name))
+        for name in may_be_out(w) - was.keys():
+          want.pop(name, None)
         for name, text in want.items():
           with open(os.path.join(root, name), "w") as f:
             f.write(text)
@@ -151,6 +163,7 @@ def one(seed):
         if code == 0:
           code, out = publish(w, f"again {step}")
         committed[w], passed[w] = dict(have[w]), dict(have[w])
+        seen[w] = {o: max(have[w][o], seen[x][o]) for o in names}
       else:
         x = rnd.choice([n for n in names if n != w])
         line += f" from {x}"
@@ -179,6 +192,10 @@ def one(seed):
       said.append(line)
       assert code == 0, f"{line}: exit {code}\n{out}"
       now, want = found(root), tree(have[w])
+      for name in may_be_out(w) - now.keys():
+        want.pop(name, None)
+      for owner, version in have[w].items():
+        seen[w][owner] = max(seen[w][owner], version)
       assert now == want, f"{line}: {w} holds\n{now}\nand not\n{want}\n{out}"
       left = [n for n in os.listdir(top) if n.startswith(".")]
       assert not left, f"{line}: left {left}"

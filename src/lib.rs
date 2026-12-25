@@ -40,6 +40,7 @@ mod taken;
 pub mod team;
 pub mod textdiff;
 pub mod union;
+mod versions;
 pub mod watch;
 pub mod width;
 pub mod workspace;

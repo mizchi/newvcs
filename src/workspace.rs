@@ -505,7 +505,7 @@ impl Workspace {
     let found = if found.is_relative() { std::path::absolute(&found).map_err(|e| e.to_string())? } else { found };
     let root = found.as_path();
     let mut text =
-      std::fs::read_to_string(root.join(META).join("workspace")).map_err(|_| format!("{} is not a workspace", root.display()))?;
+      crate::taken::read_note(&root.join(META).join("workspace")).ok_or_else(|| format!("{} is not a workspace", root.display()))?;
     // Left empty or cut short by a machine that went down: the copy its last durable write left.
     // The next command finds the head that copy names, or goes back to its last commit kept.
     let mut fell_back = false;
@@ -871,14 +871,19 @@ impl Workspace {
 
   /// The operations of this workspace, oldest first: `(milliseconds, what, commit)`.
   pub fn operations(&self) -> Vec<(u128, String, String)> {
-    let text = std::fs::read_to_string(self.root.join(META).join("oplog")).unwrap_or_default();
+    self.operations_up_to(u64::MAX).unwrap_or_default()
+  }
+
+  /// The same, of a workspace that is somebody else's: none where the log is longer than `most`.
+  pub(crate) fn operations_up_to(&self, most: u64) -> Option<Vec<(u128, String, String)>> {
+    let text = crate::taken::read_up_to(&self.root.join(META).join("oplog"), most)?;
     // A line torn by a kill names nothing: only whole records are read.
     let parse = |l: &str| {
       let mut f = l.split(' ');
       let record = (f.next()?.parse().ok()?, f.next()?.to_string(), f.next()?.to_string());
       (f.next().is_none() && record.2.len() == 64 && record.2.bytes().all(|b| b.is_ascii_hexdigit())).then_some(record)
     };
-    text.lines().filter_map(parse).collect()
+    Some(text.lines().filter_map(parse).collect())
   }
 
   /// Say that `path` (relative to the workspace) was written or removed. A
@@ -5421,6 +5426,12 @@ fn interrupted_writing(ws: &Workspace) -> Result<()> {
     return Err(cut_short_said(&cut));
   }
   if let Some(command) = taken_half(ws) {
+    let moved = matches!(crate::colocated::drift(ws), Some(crate::colocated::Drift::GitMoved(_) | crate::colocated::Drift::BothMoved(_)));
+    if crate::colocated::shared(&ws.root) && (moved || moved_past_taking(ws)) {
+      return Err(format!(
+        "a `nv {command}` was cut short while it was writing files here, and Git has moved since: the next command that records gives it up, and its files stay as it and Git left them"
+      ));
+    }
     return Err(format!(
       "a `nv {command}` was cut short while it was writing files here: `nv {command}` again (or any `nv link`, `nv unlink` or `nv links <dir> --update`) finishes it, and nothing is recorded until then"
     ));
@@ -7376,6 +7387,9 @@ fn restore_to_now(store: &mut Store, ws: &mut Workspace, target: Id, author: &st
 fn given_up_once_git_moved(store: &mut Store, ws: &mut Workspace) -> Result<()> {
   if !crate::colocated::shared(&ws.root) {
     return Ok(());
+  }
+  if moved_past_taking(ws) {
+    give_up_taking(ws)?;
   }
   let Some(cut) = cut_short(ws) else { return Ok(()) };
   if !cut.aside && cut.began_on.is_some_and(|began| began != ws.base) {
@@ -11571,7 +11585,7 @@ pub fn hard_reset_blocked(
 /// `gone_is_unchanged`: a tracked file removed from disk is not a change in the way, as Git has it
 /// for a merge: there is nothing on disk to lose, and the file is written back.
 pub fn apply_plan(store: &mut Store, ws: &Workspace, changes: &[Change], command: &str, gone_is_unchanged: bool) -> Result<Move> {
-  let changes = applied(store, ws, changes, gone_is_unchanged)?;
+  let changes = applied(store, ws, changes, gone_is_unchanged, false)?;
   let index = ws.load_index();
   let files = changes
     .into_iter()
@@ -11668,6 +11682,9 @@ impl Over {
   ) -> Result<Option<Indexed>> {
     let full = ws.root.join(to_path(path));
     placing(&ws.root, "take-placing")?;
+    if entry.is_some_and(|entry| entry.mode != MODE_GITLINK) && link_on_the_way(&ws.root, path).is_none() {
+      remove_empty_below(&full);
+    }
     let (written, displaced) = match entry {
       Some(entry) => {
         let (eols, ways) = (&mut self.eols, &mut self.ways);
@@ -11699,8 +11716,9 @@ impl Over {
 }
 
 /// The changes to write, file by file and what goes first, refused, with nothing
-/// touched, where a file was changed here or something untracked is in the way.
-fn applied(store: &mut Store, ws: &Workspace, changes: &[Change], gone_is_unchanged: bool) -> Result<Vec<Change>> {
+/// touched, where a file was changed here or something untracked is in the way. `empty_makes_way`:
+/// not a directory with no file in it, however deep.
+fn applied(store: &mut Store, ws: &Workspace, changes: &[Change], gone_is_unchanged: bool, empty_makes_way: bool) -> Result<Vec<Change>> {
   // A change to a whole directory is, on disk, the files that differ.
   let root = match ws.head {
     Some(head) => root_of(store, &head)?,
@@ -11721,6 +11739,8 @@ fn applied(store: &mut Store, ws: &Workspace, changes: &[Change], gone_is_unchan
   // And what nv does not track, standing where something has to be written: found before the first write.
   let mut blocking = self::in_the_way(&ws.root, changes);
   blocking.extend(untracked_in_the_way(store, &ws.root, root, changes, false, false)?);
+  // Directories with nothing in them are nobody's work, where what writes takes them away first.
+  blocking.retain(|path| !(empty_makes_way && ws.root.join(to_path(path)).is_dir() && !holds_a_file(&ws.root.join(to_path(path)))));
   if !blocking.is_empty() {
     blocking.sort();
     blocking.dedup();
@@ -11739,7 +11759,7 @@ pub fn take_changes(store: &mut Store, ws: &mut Workspace, changes: Vec<Change>,
   // In nv's words: Git's are for what `nv git` answers as Git (thirtieth round: `nv unlink` was
   // refused with "Your local changes to the following files would be overwritten").
   let verb = command.split_whitespace().next().unwrap_or("link");
-  let written = applied(store, ws, &changes, false).map_err(|why| {
+  let written = applied(store, ws, &changes, false, true).map_err(|why| {
     let listed = |said: &str| said.split_once(":\n\t").map(|(_, list)| list.split("\n\t").collect::<Vec<_>>().join(", "));
     if why.starts_with("Your local changes") {
       format!(
@@ -11781,7 +11801,7 @@ pub fn taking(ws: &Workspace) -> PathBuf {
 
 /// The command of a `take_changes` cut short, if one was.
 pub fn taken_half(ws: &Workspace) -> Option<String> {
-  let text = std::fs::read_to_string(taking(ws)).ok()?;
+  let text = crate::taken::read_note(&taking(ws))?;
   let command = text.split_whitespace().nth(2).and_then(unhex).and_then(|b| String::from_utf8(b).ok());
   Some(command.unwrap_or_else(|| "link".to_string()))
 }
@@ -11799,11 +11819,74 @@ fn holds_a_file(dir: &Path) -> bool {
   })
 }
 
+/// What a `take_changes` cut short left at a path.
+#[derive(PartialEq, Eq)]
+enum Half {
+  Written,
+  Not,
+  /// Neither what it was to be nor what it was: someone's since.
+  Other,
+}
+
+fn half_written(store: &mut Store, ws: &Workspace, eols: &mut Eols, from: Option<Id>, path: &[u8], entry: Option<Entry>) -> Result<Half> {
+  if on_disk_is(store, ws, eols, path, entry.map(|entry| (entry.mode, entry.id)))? {
+    return Ok(Half::Written);
+  }
+  let before = match from {
+    // A directory was no file: gone or still there, what is at its path is no one's edit of it.
+    Some(root) => crate::manifest::lookup(store, root, path)?.filter(|e| !e.is_dir()).map(|entry| (entry.mode, entry.id)),
+    None => None,
+  };
+  // But what was written in it since is, and it stays, with the directory it is in.
+  let written_in = entry.is_some_and(|e| e.mode != MODE_GITLINK) && holds_a_file(&ws.root.join(to_path(path)));
+  Ok(if written_in || !on_disk_is(store, ws, eols, path, before)? { Half::Other } else { Half::Not })
+}
+
+/// Beside Git, a `take_changes` cut short that Git has moved past since is given up, as a restore
+/// is (`given_up_once_git_moved`): its note goes, and what it wrote stays as files on disk.
+fn give_up_taking(ws: &Workspace) -> Result<()> {
+  let command = taken_half(ws).unwrap_or_default();
+  std::fs::remove_file(taking(ws)).map_err(|e| format!("cannot remove {}: {e}", taking(ws).display()))?;
+  crate::sync_dir(&ws.root.join(META)).map_err(|e| format!("{}: {e}", ws.root.join(META).display()))?;
+  eprintln!(
+    "nv: a `nv {command}` was cut short while it was writing files here, and Git has moved since: it is given up, and the files stay as it and Git left them. `nv {command}` again brings the rest"
+  );
+  Ok(())
+}
+
+/// Whether the workspace stands elsewhere than a `take_changes` cut short was going from and to.
+fn moved_past_taking(ws: &Workspace) -> bool {
+  let Some(text) = crate::taken::read_note(&taking(ws)) else { return false };
+  let mut ids = text.split_whitespace().take(2).map(|field| unhex(field).and_then(|b| Id::try_from(b).ok()));
+  matches!((ids.next(), ids.next()), (Some(Some(target)), Some(was)) if ws.head != Some(target) && ws.head != was)
+}
+
+/// Remove a directory where it has nothing in it but directories with nothing in them.
+fn remove_empty_below(dir: &Path) {
+  if std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()) && !holds_a_file(dir) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+      remove_empty_below(&entry.path());
+    }
+    let _ = std::fs::remove_dir(dir);
+  }
+}
+
 /// Finish a `take_changes` cut short, from its note: each file not yet what it was to become is
 /// written, except one that is neither that nor what it was, which someone changed since and
 /// which stays as it is, a change on top. Says whether there was one.
+///
+/// Another workspace's checkpoint is not finished over such a change: left as it is, the file
+/// would be this writer's answer to what never came (a review of `nv take`: a file made here after
+/// the kill, under the name of one still to come, was then taken for the later of the two by its
+/// other writer, whose own it replaced). What was written of it is put back, and it is taken anew.
 pub fn finish_taking(store: &mut Store, ws: &mut Workspace) -> Result<bool> {
-  let Ok(text) = std::fs::read_to_string(taking(ws)) else { return Ok(false) };
+  let Some(text) = crate::taken::read_note(&taking(ws)) else {
+    // Nothing else is to be done while something stands there that is not read.
+    return match std::fs::symlink_metadata(taking(ws)) {
+      Ok(_) => Err(format!("{} is not a note nv wrote: look at it, and remove it if it is nothing", taking(ws).display())),
+      Err(_) => Ok(false),
+    };
+  };
   let fields: Vec<&str> = text.split_whitespace().collect();
   let id = |field: Option<&&str>| field.and_then(|f| unhex(f)).and_then(|b| Id::try_from(b).ok());
   let not_ours = || format!("{} is not a note nv wrote: look at it, and remove it if it is nothing", taking(ws).display());
@@ -11820,6 +11903,10 @@ pub fn finish_taking(store: &mut Store, ws: &mut Workspace) -> Result<bool> {
   // "changes made here that linking would write over", the link's own files).
   {
     if ws.head != Some(target) && ws.head != was {
+      if crate::colocated::shared(&ws.root) {
+        give_up_taking(ws)?;
+        return Ok(false);
+      }
       return Err(format!(
         "{} says a change was being written onto {}, and the workspace is on {}: look at it, and remove it to go on from the files as they are",
         taking(ws).display(),
@@ -11829,47 +11916,62 @@ pub fn finish_taking(store: &mut Store, ws: &mut Workspace) -> Result<bool> {
     }
     let root = |store: &mut Store, id: Option<Id>| id.map_or(Ok(None), |id| root_of(store, &id));
     let (from, to) = (root(store, was)?, root(store, Some(target))?);
+    let mut over = Over::begin(ws);
+    let command = taken_half(ws).unwrap_or_default();
+    let mut changed = Vec::new();
+    if command == "take" && ws.head != Some(target) {
+      for (path, entry) in crate::manifest::diff(store, from, to)?.into_iter().filter(|(path, _)| in_view(&ws.prefixes, path, false)) {
+        if half_written(store, ws, &mut over.eols, from, &path, entry)? == Half::Other {
+          changed.push(shown(&path));
+        }
+      }
+    }
+    let undo = !changed.is_empty();
+    let (from, to) = if undo { (to, from) } else { (from, to) };
     let changes: Vec<Change> =
       crate::manifest::diff(store, from, to)?.into_iter().filter(|(path, _)| in_view(&ws.prefixes, path, false)).collect();
     let mut index = ws.load_index();
     let mut placed = Placed::default();
-    let mut over = Over::begin(ws);
     let mut kept = Vec::new();
     let changes = removals_first(changes);
     for (path, entry) in &changes {
       let (path, entry) = (path.clone(), *entry);
-      let after = entry.map(|entry| (entry.mode, entry.id));
-      if on_disk_is(store, ws, &mut over.eols, &path, after)? {
-        match entry {
-          // Written before the kill: what it is, the next look says.
-          Some(entry) => index.insert(path, Indexed { entry, size: 0, mtime: 0, ctime: 0 }),
-          None => {
-            unplace_left(&ws.root, &path);
-            over.ways.forget();
-            index.remove(&path);
-          }
-        }
-        continue;
-      }
-      let before = match from {
-        // A directory was no file: gone or still there, what is at its path is no one's edit of it.
-        Some(root) => crate::manifest::lookup(store, root, &path)?.filter(|e| !e.is_dir()).map(|entry| (entry.mode, entry.id)),
-        None => None,
-      };
-      // But what was written in it since is, and it stays, with the directory it is in.
       let looked = Over::looked(ws, &path);
-      let written_in = entry.is_some_and(|e| e.mode != MODE_GITLINK) && holds_a_file(&ws.root.join(to_path(&path)));
-      if written_in || !on_disk_is(store, ws, &mut over.eols, &path, before)? {
-        kept.push(String::from_utf8_lossy(&path).into_owned());
-        continue;
+      match half_written(store, ws, &mut over.eols, from, &path, entry)? {
+        // Written before the kill: what it is, the next look says.
+        Half::Written => {
+          match entry {
+            Some(entry) => index.insert(path, Indexed { entry, size: 0, mtime: 0, ctime: 0 }),
+            None => {
+              unplace_left(&ws.root, &path);
+              over.ways.forget();
+              index.remove(&path);
+            }
+          }
+          continue;
+        }
+        Half::Other => {
+          kept.push(String::from_utf8_lossy(&path).into_owned());
+          continue;
+        }
+        Half::Not => {}
       }
       match over.put_seen(store, ws, &index, &path, looked, entry)? {
         Some(indexed) => placed.add(path.clone(), indexed),
         None => index.remove(&path),
       }
     }
-    let command = taken_half(ws).unwrap_or_default();
     over.end(store, ws, &index, &changes, &mut placed, &command)?;
+    if undo {
+      placed.into_index(&mut index);
+      index.save()?;
+      eprintln!(
+        "nv: changed since the `nv {command}` was cut short: {}. What it had written here is put back, and nothing of it is in",
+        changed.join(", ")
+      );
+      std::fs::remove_file(taking(ws)).map_err(|e| format!("cannot remove {}: {e}", taking(ws).display()))?;
+      return Ok(false);
+    }
     if !kept.is_empty() {
       eprintln!(
         "nv: changed since the `nv {}` was cut short, and left as they are: {}",

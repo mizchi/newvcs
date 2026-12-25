@@ -734,6 +734,13 @@ before the files are). Both binaries on the same files later that day, medians
 of seven taken in turns: 554 ms before the change and 529 after, 16 and 16
 with nothing new there: within the noise, on a slower hour of the machine.
 
+Since the second pass of that review the two are merged from the versions of
+each file (`src/versions.rs`). Medians of seven, taken in turns with the
+binary from before: 402 ms against 397, and 14 against 13 with nothing new
+there. After 40 takings one with nothing new takes 16 ms, and after 1,000
+snapshots more 27 ms: every state since the two last had a commit in common is
+looked at. What is noted of those 40 is 212 KB on disk.
+
 After the hundred and second round, which had it keep what is known of each state taken in and ask
 the files what is left of it, the same way and on the same kind of machine: 510 ms with the binary
 the round reviewed and 465 after, 15 and 15 with nothing new there. With forty takings behind it, 464

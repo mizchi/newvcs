@@ -827,7 +827,8 @@ impl Store {
   /// Git's id of an object, if it has been given one.
   pub fn git_of(&mut self, id: &Id) -> Option<GitOid> {
     // Not known here, it may be one another process gave since this one looked.
-    self.git_ids().git_of(id).or_else(|| self.git_ids_now().git_of(id))
+    let known = self.git_ids().git_of(id).or_else(|| self.git_ids_now().git_of(id));
+    known.or_else(|| self.beside.as_mut().and_then(|beside| beside.git_of(id)))
   }
 
   /// What kind of object this is, read from its record.
