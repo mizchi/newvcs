@@ -78,6 +78,14 @@ nv: an experiment in keeping Git's object ids without Git's storage
         With `[commit] each = true` in nv.toml a state that passed them all
         is committed, there and then, under its drafted message or a
         provisional one, to be made again with `nv rebuild` before a push
+  nv take <dir> <other-dir> [--try]
+        Take in the last checkpoint of another workspace on this machine: the
+        last state that passed every condition it declares. It is merged with
+        what is here in a copy, this workspace's own conditions are run
+        there, and only where they pass do the files here change: changes of
+        this workspace then, not committed. With --try, only say how it went.
+        Exits 1 where they did not pass; 2, with nothing run, where the two
+        changed the same lines
   nv publish <dir> [--message <line>]
         Wait as `nv pending --wait` does, make the commits not pushed into
         one at each `nv note`, of everything since the one before (what
@@ -745,6 +753,7 @@ fn outside_the_safe_range(args: &[String]) -> Result<()> {
   let view = |from: usize| args.iter().skip(from).any(|a| !a.starts_with("--"));
   match given(0) {
     Some("link") => newvcs::safe::refuse("`nv link`"),
+    Some("take") => newvcs::safe::refuse("`nv take`"),
     Some("unlink") => newvcs::safe::refuse("`nv unlink`"),
     Some("links") if args.iter().any(|a| a == "--update") => newvcs::safe::refuse("`nv links --update`"),
     Some("clone") if view(4) => newvcs::safe::refuse("a clone of some directories of the tree (a view)"),
@@ -1449,6 +1458,54 @@ fn run(args: &[String]) -> Result<()> {
         return Ok(());
       }
       println!("{} passed every condition, in {:.1} ms", hex(&run.state), ms(started));
+    }
+    "take" => {
+      use newvcs::take::Taken;
+      let root = workspace::top_of(Path::new(arg(1)?)).ok_or("not in a workspace")?;
+      let only_try = args.iter().any(|a| a == "--try");
+      let there = arg(2)?;
+      match newvcs::take::take(&root, Path::new(there), only_try, AUTHOR)? {
+        Taken::Already(state) => println!("{}, the last checkpoint of {there}, is in already, in {:.1} ms", hex(&state), ms(started)),
+        Taken::Not { state, run, logs, moved } => {
+          eprint!("{}", run.said());
+          let why = match moved {
+            true => "the files here changed while the conditions ran, and what passed is not what is here: take it again".to_string(),
+            false => {
+              let said: Vec<String> = run
+                .results
+                .iter()
+                .filter(|(_, outcome, _)| !matches!(outcome, newvcs::checks::Outcome::Passed | newvcs::checks::Outcome::NotRun))
+                .map(|(name, _, _)| logs.join(format!("{name}.log")).display().to_string())
+                .collect();
+              let said = if said.is_empty() { String::new() } else { format!(" (what was said is in {})", said.join(", ")) };
+              format!("the conditions here do not pass on the two together{said}")
+            }
+          };
+          eprintln!("{}, the last checkpoint of {there}, is not taken in, and nothing here was touched: {why}", hex(&state));
+          exit(1);
+        }
+        Taken::Passed { state, run, paths, before, held } => {
+          eprint!("{}", run.said());
+          let files = if paths == 1 { "1 file".to_string() } else { format!("{paths} files") };
+          match before {
+            None => println!(
+              "{}, the last checkpoint of {there}, passes every condition here with what is here ({files}), and is not taken in (`--try`), in {:.1} ms",
+              hex(&state),
+              ms(started)
+            ),
+            Some(before) => println!(
+              "took in {}, the last checkpoint of {there}: {files}, changes of this workspace now and not committed. `nv restore {} {}` goes back to before it, in {:.1} ms",
+              hex(&state),
+              arg(1)?,
+              hex(&before),
+              ms(started)
+            ),
+          }
+          if let Some(held) = held {
+            eprintln!("nv: {held}");
+          }
+        }
+      }
     }
     "publish" => {
       // Its commits are nv's making beside Git as well.
@@ -2944,6 +3001,7 @@ const COMMANDS: &[(&str, usize, usize, &[&str])] = &[
   ("snapshot", 1, 1, &["--recorded", "--tracked"]),
   ("commit", 1, 2, &["--recorded", "--tracked", "--no-checks"]),
   ("checkpoint", 1, 1, &["--until-still"]),
+  ("take", 2, 2, &["--try"]),
   ("note", 2, 2, &[]),
   ("tell", 2, 2, &[]),
   ("inbox", 1, 1, &[]),
@@ -3286,7 +3344,7 @@ fn command() -> ExitCode {
   }
   // One writer at a time in a workspace. A watcher takes the lock for each snapshot instead, not for as long as it runs.
   let _lock = match (args.first().map(String::as_str), args.get(1)) {
-    (Some(command), Some(dir)) if command != "watch" && command != "fork" && command != "checkpoint" => {
+    (Some(command), Some(dir)) if command != "watch" && command != "fork" && command != "checkpoint" && command != "take" => {
       match workspace::top_of(Path::new(dir)).map(|top| workspace::lock(&top)) {
         Some(Ok(held)) => Some(held),
         // Another command holds the workspace and did not let go in time: this one does not go

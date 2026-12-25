@@ -2054,7 +2054,7 @@ fn rescue_aside(dir: &Path) -> bool {
 
 /// Whether the process of that number is another than this one and is not there any more: what
 /// it left under its number is nobody's.
-fn process_gone(pid: u32) -> bool {
+pub(crate) fn process_gone(pid: u32) -> bool {
   // SAFETY: signal 0 sends nothing; it asks whether the process is there.
   pid != std::process::id()
     && i32::try_from(pid).is_ok_and(|pid| {
@@ -6993,6 +6993,42 @@ impl Restored {
   }
 }
 
+/// Whether something can neither be made in a directory nor removed from it, or it cannot be listed.
+fn closed_to_writes(dir: &Path) -> bool {
+  use std::os::unix::fs::PermissionsExt;
+  // Listed is not gone into: one that may be read and not searched stopped a restore half-way
+  // (fifteenth round). What its mode says, and what the system says this process may do.
+  let may = |how| {
+    std::ffi::CString::new(dir.as_os_str().as_bytes()).is_ok_and(|c| {
+      // SAFETY: a path that is a C string for as long as the call.
+      unsafe { libc::access(c.as_ptr(), how) == 0 }
+    })
+  };
+  std::fs::read_dir(dir).is_err()
+    || std::fs::metadata(dir).is_ok_and(|meta| meta.permissions().mode() & 0o300 != 0o300)
+    || !may(libc::W_OK | libc::X_OK)
+}
+
+/// The directories of the workspace that writing these paths, or removing them, would have to
+/// write in, and may not.
+pub(crate) fn closed_on_the_way<'a>(ws: &Workspace, paths: impl Iterator<Item = &'a [u8]>) -> Vec<String> {
+  let mut asked: std::collections::HashMap<PathBuf, bool> = Default::default();
+  for path in paths {
+    let full = ws.root.join(to_path(path));
+    let dirs = full.ancestors().skip(1).take_while(|dir| dir.starts_with(&ws.root));
+    if let Some(dir) = dirs.into_iter().find(|dir| std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir())) {
+      asked.entry(dir.to_path_buf()).or_insert_with(|| closed_to_writes(dir));
+    }
+  }
+  let mut closed: Vec<String> = asked
+    .into_iter()
+    .filter(|(_, closed)| *closed)
+    .map(|(dir, _)| dir.strip_prefix(&ws.root).map_or_else(|_| dir.display().to_string(), |under| format!("{}/", under.display())))
+    .collect();
+  closed.sort();
+  closed
+}
+
 /// Make the files what they were at `target`, a snapshot or a commit.
 ///
 /// What is on disk is recorded first, so going back loses nothing: the state
@@ -7540,20 +7576,7 @@ fn restore_noted_as(
         if !meta.is_dir() {
           break;
         }
-        let closed = *unlistable.entry(dir.to_path_buf()).or_insert_with(|| {
-          use std::os::unix::fs::PermissionsExt;
-          // Listed is not gone into: one that may be read and not searched stopped a restore half-way
-          // (fifteenth round). What its mode says, and what the system says this process may do.
-          let may = |how| {
-            std::ffi::CString::new(dir.as_os_str().as_bytes()).is_ok_and(|c| {
-              // SAFETY: a path that is a C string for as long as the call.
-              unsafe { libc::access(c.as_ptr(), how) == 0 }
-            })
-          };
-          std::fs::read_dir(dir).is_err()
-            || std::fs::metadata(dir).is_ok_and(|meta| meta.permissions().mode() & 0o300 != 0o300)
-            || !may(libc::W_OK | libc::X_OK)
-        });
+        let closed = *unlistable.entry(dir.to_path_buf()).or_insert_with(|| closed_to_writes(dir));
         if closed {
           closed_dirs.push(dir.strip_prefix(&ws.root).unwrap_or(dir).as_os_str().as_bytes().to_vec());
         }
@@ -11654,6 +11677,19 @@ pub fn taken_half(ws: &Workspace) -> Option<String> {
   Some(command.unwrap_or_else(|| "link".to_string()))
 }
 
+/// Whether this is a directory with anything in it, however deep, but directories; or one that
+/// cannot be looked through.
+fn holds_a_file(dir: &Path) -> bool {
+  if !std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()) {
+    return false;
+  }
+  let Ok(listing) = std::fs::read_dir(dir) else { return true };
+  listing.into_iter().any(|entry| match entry {
+    Ok(entry) => !entry.file_type().is_ok_and(|t| t.is_dir()) || holds_a_file(&entry.path()),
+    Err(_) => true,
+  })
+}
+
 /// Finish a `take_changes` cut short, from its note: each file not yet what it was to become is
 /// written, except one that is neither that nor what it was, which someone changed since and
 /// which stays as it is, a change on top. Says whether there was one.
@@ -11706,10 +11742,13 @@ pub fn finish_taking(store: &mut Store, ws: &mut Workspace) -> Result<bool> {
         continue;
       }
       let before = match from {
-        Some(root) => crate::manifest::lookup(store, root, &path)?.map(|entry| (entry.mode, entry.id)),
+        // A directory was no file: gone or still there, what is at its path is no one's edit of it.
+        Some(root) => crate::manifest::lookup(store, root, &path)?.filter(|e| !e.is_dir()).map(|entry| (entry.mode, entry.id)),
         None => None,
       };
-      if !on_disk_is(store, ws, &mut eols, &path, before)? {
+      // But what was written in it since is, and it stays, with the directory it is in.
+      let written_in = entry.is_some_and(|e| e.mode != MODE_GITLINK) && holds_a_file(&ws.root.join(to_path(&path)));
+      if written_in || !on_disk_is(store, ws, &mut eols, &path, before)? {
         kept.push(String::from_utf8_lossy(&path).into_owned());
         continue;
       }
@@ -11958,6 +11997,16 @@ pub fn fork(from: &Path, to: &Path) -> Result<()> {
 /// `fork`, refused where `check` refuses the workspace as it is once it is held: what was made
 /// there while the fork started is counted (sixty-second round: a commit made then was not).
 pub fn fork_checked(from: &Path, to: &Path, check: &dyn Fn(&Workspace) -> Result<()>) -> Result<()> {
+  fork_as(from, to, check, true)
+}
+
+/// A fork that something is tried in and that is removed after: it is not put on the store's list
+/// of the workspaces that stand on it, which is only ever added to.
+pub(crate) fn fork_to_try(from: &Path, to: &Path) -> Result<()> {
+  fork_as(from, to, &|_| Ok(()), false)
+}
+
+fn fork_as(from: &Path, to: &Path, check: &dyn Fn(&Workspace) -> Result<()>, stays: bool) -> Result<()> {
   let opened = Workspace::open(from)?;
   if to.exists() {
     // A fork cut short leaves nothing under the name (it copies beside it), so what is there is
@@ -12029,7 +12078,8 @@ pub fn fork_checked(from: &Path, to: &Path, check: &dyn Fn(&Workspace) -> Result
     // A fork of a workspace that stands on another's store stands on it too (eighty-sixth round:
     // not on the store's list, it was not found when nv was taken out of the directory it is in).
     .and_then(|()| match Workspace::open(to).ok().and_then(|ws| std::fs::canonicalize(ws.store).ok()) {
-      Some(store) => note_standing(&store, to),
+      Some(store) if stays => note_standing(&store, to),
+      Some(_) => Ok(()),
       None => Ok(()),
     });
   clear(&beside);
@@ -12053,7 +12103,7 @@ fn log_at(root: &Path, what: &str, ids: &[Id]) -> Result<()> {
 }
 
 /// Where a fork is being made: a note of it in the directory beside the target the copy is made in.
-const FORKING: &str = "forking";
+pub(crate) const FORKING: &str = "forking";
 
 /// `fork`'s copy of `from`, made at `to`, which is not there yet, and made a workspace.
 fn fork_into(from: &Path, opened: &Workspace, to: &Path, check: &dyn Fn(&Workspace) -> Result<()>) -> Result<()> {

@@ -710,6 +710,30 @@ ms after, within the noise. A checkout of 1,000 of them under ten
 directories took 19 to 21 ms with each (the first run of the old binary,
 30 ms, aside).
 
+## Taking in a checkpoint
+
+`nv take` (`docs/agents.md`) on 20,001 files (200 directories of 100), one
+file changed on the other side, the one condition `true`; a 4-core Linux VM
+on tmpfs, the median of five in fresh forks (of three for `--try`):
+
+| | |
+| --- | --- |
+| `nv fork` of the workspace, for comparison | 187 ms |
+| `nv take` | 453 ms |
+| `nv take --try` | 439 ms |
+| `nv take` with nothing new there | 14 ms |
+| `nv checkpoint` with the same condition | 146 ms |
+
+It is one fork, one run of the conditions, and a look over the tree on each
+side of them. What is worked out before the fork costs what differs between
+the two, and how many states apart they are, and not the history.
+
+The table is older than what was changed after the first review of it (the
+conditions read from the recorded state, what is being taken in written down
+before the files are). Both binaries on the same files later that day, medians
+of seven taken in turns: 554 ms before the change and 529 after, 16 and 16
+with nothing new there: within the noise, on a slower hour of the machine.
+
 ## Diffs as Git chooses them
 
 `nv git show`, `diff`, `log -p` and `blame` used a Myers diff of nv's own for

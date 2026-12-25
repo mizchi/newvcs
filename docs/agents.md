@@ -529,6 +529,51 @@ commit is whole again under its own message (a checkpoint's settling;
 `nv commit` of it is a commit of its own). Where the workspace had no
 commit of its own, the settling is one, on the ref's tip, never a change
 to another writer's. Conditions do not run in a copy, so a slow test
-suite and a busy writer may never agree on a state. Nothing is shared
-with other workspaces yet: taking another writer's checkpoint in early,
-and running one's own conditions on the two together, is the next step.
+suite and a busy writer may never agree on a state.
+
+#### Taking in another writer's checkpoint early
+
+Two writers on one task find out at the ref that their work does not go
+together, after both have finished it. `nv take <dir> <other-dir>` finds
+out before: it takes the last checkpoint of another workspace on this
+machine (the last state that passed *every* condition it declares), puts
+it together with what is here, and runs this workspace's own conditions
+on the two.
+
+```console
+$ nv take . ../parser
+unit: passed in … s
+took in 99b80cb5…, the last checkpoint of ../parser: 3 files, changes of
+this workspace now and not committed. `nv restore . 95de53e7…` goes back
+to before it, in … ms
+```
+
+- **Nothing here changes unless they pass.** The two are put together and
+  tried in a fork beside the workspace (`.<name>.nv-take-<pid>`), with its
+  build output and untracked files, which is removed at the end; one that a
+  kill left behind is removed by the next `nv take`. With `--try` it stops
+  there and only says how it went. Exit 1 is conditions that did not pass,
+  or files written here while they ran; what a condition said is in
+  `.nv/checks/take/<pid>/<name>.log` until the next `nv take`.
+- **Changes that meet are refused, with nothing run** (exit 2), naming the
+  files. A sync leaves both versions to settle, because the ref has to be
+  caught up with; nobody has to take a checkpoint in.
+- **The conditions are this workspace's**, as its files declare them, not
+  the other's. An `nv.toml` that comes in with the checkpoint is held until
+  `nv trust`, as one from a server is. The other writer's *code* does run,
+  as it does under one's own tests after any sync.
+- **What comes in is a change of this workspace, not a commit.** The
+  other's states stay its own, and nothing of it is published by this. A
+  commit made here afterwards has those changes in it, under this writer's
+  name (with `[commit] each`, the next run makes one). Whichever of the two
+  pushes first, the other's sync finds the same changes there already.
+- **Again, later.** The next checkpoint is merged from the one taken before,
+  so a line the other changed twice does not meet itself. The same holds
+  for two that take from each other, and for work that came by way of a
+  third (`limitations.md` has where it does not). `nv restore` to a state
+  from before a taking undoes that taking, and the next brings all of it.
+- **Commits of the ref come by the ref.** Where the checkpoint stands on
+  commits this workspace does not have, `nv sync` is asked for first.
+
+The two need no store in common, only a commit. With nothing new there it
+says so in 14 ms on 20,000 files, and may be asked often.

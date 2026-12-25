@@ -453,7 +453,7 @@ fn paths_conflict(a: &[u8], b: &[u8]) -> bool {
 /// A path of the tree at `root` that a file system folding case and composition takes for
 /// `path`, or for a directory on its way, and that is spelled otherwise: the server refuses a
 /// commit that holds both, on any platform.
-fn spelled_otherwise(store: &mut Store, root: Option<Id>, path: &[u8]) -> Result<Option<Vec<u8>>> {
+pub(crate) fn spelled_otherwise(store: &mut Store, root: Option<Id>, path: &[u8]) -> Result<Option<Vec<u8>>> {
   let Some(mut dir) = root else { return Ok(None) };
   let mut at: Vec<u8> = Vec::new();
   for part in path.split(|&b| b == b'/') {
@@ -476,7 +476,7 @@ fn spelled_otherwise(store: &mut Store, root: Option<Id>, path: &[u8]) -> Result
 
 /// Whether `changes` take away everything the tree at `root` has at `path`: a file removed, or
 /// every file below a directory.
-fn all_removed(store: &mut Store, root: Option<Id>, path: &[u8], changes: &[Change]) -> Result<bool> {
+pub(crate) fn all_removed(store: &mut Store, root: Option<Id>, path: &[u8], changes: &[Change]) -> Result<bool> {
   let gone = |p: &[u8]| changes.iter().any(|(other, entry)| other.as_slice() == p && entry.is_none());
   let Some(root) = root else { return Ok(true) };
   let Some(entry) = crate::manifest::lookup(store, root, path)? else { return Ok(true) };

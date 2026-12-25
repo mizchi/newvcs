@@ -35,6 +35,7 @@ pub mod remote;
 pub mod renames;
 pub mod safe;
 pub mod store;
+pub mod take;
 pub mod team;
 pub mod textdiff;
 pub mod union;
