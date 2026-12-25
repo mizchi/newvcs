@@ -9220,6 +9220,75 @@ can: the start is on the head's line, and a test now says so):
   set whole of 6 MB each, a file changed below each, were 18 MB of trees for one answer, and 4,096
   could be 31 MiB each. They are 16 MiB in all for one answer.
 
+## The hundred and second round
+
+The first review of `nv take`. Three reviewers were given the binary (e69a803) and the
+documentation: one used it as two and three writers do in a day's work, with real Git doing the
+same merges in twin clones; one tried to make it lose, leak or hang, with the other workspace's
+`.nv` as hostile as a file system allows; one wrote a random tester with a model of its own. Each
+finding below was reproduced, and is held by a test in `tests/take.rs` that failed on the reviewed
+binary, or by the reviewer's own script run again.
+
+**What it lost.**
+
+- **A file saved while the taking wrote it was written over,** in no file and no state, exit 0. Each
+  file is now swapped in, what comes out of its path is compared with what was last looked at, and
+  anything else is kept as a state and named.
+- **The same again, between two looks,** found by running the reviewer's script against the fix: the
+  file was asked whether it had been saved and then read for the comparison, so that a save between
+  the two was compared with itself. It is read first.
+- **After a kill between two files, an edit to one not yet written had the taking noted as done.** The
+  other's change to that file was never brought, and at the next taking the other way was removed
+  from its writer's own files. A taking is noted only where a recorded state has what it comes to.
+- **What was put back here counted as taken in still** (`git reset --hard`, `git stash`,
+  `git checkout --`, or the `nv restore` the taking itself had printed, once anything was recorded
+  after it): "is in already", and the writer of it lost it on taking this workspace. The files are
+  asked now, path by path (`src/taken.rs`).
+
+**What it brought back, or refused for nothing.**
+
+- **A line its writer had taken back came back to them** by way of another who had taken it in.
+- **A line taken in, committed, and then committed out was brought back.**
+- **Two that took the same checkpoint merged from the commit before it,** and met: refused, or one's
+  change left out and said to be in. So was a taking in turns with a fork, from the second round on.
+- **After a commit made with Git, the takings before it were forgotten,** and the next met itself.
+- **A writer gone back with `nv restore` was said to be in as they had been.** It is refused until
+  they have a checkpoint of where they are.
+- **A file under `ident` or a filter was "changed here"** though nobody had touched it.
+- **A workspace made again under a name was taken for the one before it:** what that one had given
+  was taken back out.
+
+**What it did where it should have done nothing.**
+
+- **It was done in the middle of a stopped `git merge`,** where neither the merge's commit nor its
+  `--abort` was then what the writer meant. It is refused, with how to go on.
+- **The other workspace's store was written:** an index brought up to date there, through a link in it
+  to any file the user may write. It is only read, and only regular files of it are.
+- **One wrong byte in the other's cache of trees had every file here removed as a change.** Trees are
+  worked out from its commits.
+- **A fifo in the other's `.nv` was waited on for half an hour with the lock here held; a link to
+  `/dev/zero` was read into memory without end; 41 forged trees, each holding the next three times,
+  were a walk without end.** What is read is bounded, by size, by depth, by how many there are and by
+  the command's own time.
+- **Removing the copy changed the modes of files outside it,** hard-linked into it by a condition (as
+  package caches do), and of the store's logs here. Only directories are made writable.
+- **A process a condition left running brought the copy back after it was removed,** for good. What a
+  condition started is stopped with it.
+- **`nv trust` printed a command's control characters as they were:** a terminal showed another
+  command than the one that would run. They are escaped, in what a taking prints as well.
+- **One file that could not be read was "cp failed".** The message is `cp`'s own.
+
+**Decided, and not changed.** The model had what is taken out by hand and not committed so as meant,
+and the first reviewer had it as lost work. It is taken again, and said (`docs/agents.md`).
+
+`tools/take-random.py` goes further since: half of its seeds are beside Git, with commits made by Git
+and `git reset --hard`, and workspaces are removed and forked again under their names. That found
+one more: **a checkpoint of a commit Git had made was in no line of the log,** only in its mark, and
+so counted as newer than what was taken after it, and as nothing the two had in common. Its 96 seeds
+of 40 steps (1,160 takings, 67 more killed on the way) find nothing now, nor do the third reviewer's
+tester's (some 30 seeds of about 1,000 steps), and three runs of the race with an editor lost none of
+4,899 saves.
+
 ## The open issues, gone through
 
 No round of review: the known problems written down as issues, taken one by one with two testers.

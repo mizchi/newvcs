@@ -153,7 +153,7 @@ impl Run {
 /// unread (round 18).
 pub fn load(root: &Path) -> Result<Option<Config>> {
   let Ok(text) = std::fs::read_to_string(root.join(FILE)) else { return Ok(None) };
-  trusted(root, parse(&text)?).map(Some)
+  trusted(root, parse(&text)?, text.as_bytes()).map(Some)
 }
 
 /// The note that `nv.toml` came from a server, and says where from: while it is there, nothing
@@ -167,24 +167,43 @@ fn runs_commands(config: &Config) -> bool {
   !config.checks.is_empty() || config.message.is_some() || config.body.is_some()
 }
 
-fn trusted(root: &Path, config: Config) -> Result<Config> {
+/// `config`, as `text` declares it, if it may run.
+fn trusted(root: &Path, config: Config, text: &[u8]) -> Result<Config> {
   if !runs_commands(&config) {
     return Ok(config);
   }
-  match std::fs::read_to_string(arrived_note(root)) {
-    Ok(from) => Err(format!(
-      "{FILE} came from {} with commands in it, and nothing of it runs until it is read: read it, then `nv trust {}`",
-      from.trim(),
+  match held_note(root, text) {
+    Some((from, _)) => Err(format!(
+      "{FILE} came from {from} with commands in it, and nothing of it runs until it is read: read it, then `nv trust {}`",
       root.display()
     )),
-    Err(_) => Ok(config),
+    None => Ok(config),
   }
 }
 
 /// Before an arrival from `url` writes `nv.toml`: the file is held until the writer trusts it.
 /// Noted before the file is written, so that a kill in between errs towards holding it.
 pub fn hold_arriving(root: &Path, url: &str) -> Result<()> {
-  crate::write_whole(&arrived_note(root), format!("{url}\n"))
+  // What was here and ran is this writer's still, should they go back to it. Held already, it is
+  // what was here before that arrival.
+  let now = std::fs::read(root.join(FILE)).ok();
+  let before =
+    held_note(root, now.as_deref().unwrap_or_default()).map_or_else(|| now.map(|text| blake3::hash(&text)), |(_, before)| before);
+  let before = before.map(|id| format!("{}\n", id.to_hex())).unwrap_or_default();
+  crate::write_whole(&arrived_note(root), format!("{url}\n{before}"))
+}
+
+/// Where the `nv.toml` that is held came from, and the one that was here before it; none where
+/// nothing is held, or where `text` is that one again (gone back to).
+fn held_note(root: &Path, text: &[u8]) -> Option<(String, Option<blake3::Hash>)> {
+  let note = std::fs::read_to_string(arrived_note(root)).ok()?;
+  let mut lines = note.lines();
+  let from = crate::visible(lines.next().unwrap_or_default());
+  let before = lines.next().and_then(|line| blake3::Hash::from_hex(line).ok());
+  if before.is_some_and(|before| blake3::hash(text) == before) {
+    return None;
+  }
+  Some((from, before))
 }
 
 /// What was to arrive did not, and nothing of it was written.
@@ -195,15 +214,15 @@ pub(crate) fn let_go_of_arriving(root: &Path) {
 /// After an arrival wrote `nv.toml`: held only if it runs something. What it says to the writer,
 /// if anything.
 pub fn arrived(root: &Path) -> Option<String> {
-  let from = std::fs::read_to_string(arrived_note(root)).ok()?;
-  let runs = std::fs::read_to_string(root.join(FILE)).is_ok_and(|text| parse(&text).map_or(true, |c| runs_commands(&c)));
+  let text = std::fs::read(root.join(FILE)).unwrap_or_default();
+  let (from, _) = held_note(root, &text)?;
+  let runs = std::str::from_utf8(&text).is_ok_and(|text| parse(text).map_or(true, |c| runs_commands(&c)));
   if !runs {
     let _ = std::fs::remove_file(arrived_note(root));
     return None;
   }
   Some(format!(
-    "{FILE} came from {} with commands in it: nothing of it runs until you have read it and said `nv trust {}`",
-    from.trim(),
+    "{FILE} came from {from} with commands in it: nothing of it runs until you have read it and said `nv trust {}`",
     root.display()
   ))
 }
@@ -220,7 +239,8 @@ pub fn trust(root: &Path) -> Result<Vec<String>> {
   let mut commands: Vec<String> = config.checks.iter().map(|c| format!("checks.{}: {}", c.name, c.run)).collect();
   commands.extend(config.message.iter().map(|h| format!("message: {}", h.run)));
   commands.extend(config.body.iter().map(|h| format!("body: {}", h.run)));
-  Ok(commands)
+  // As they are, whatever a terminal would make of them: what is read here is what will run.
+  Ok(commands.iter().map(|command| crate::visible(command)).collect())
 }
 
 /// The conditions a recorded state declares: its own `nv.toml`, as the store has it; where it has
@@ -231,7 +251,7 @@ pub(crate) fn declared_by(root: &Path, store: &mut Store, state: &Id) -> Result<
   let Some(tree) = root_of(store, state)? else { return unrecorded() };
   let Some(entry) = crate::manifest::lookup(store, tree, FILE.as_bytes())?.filter(|e| !e.is_dir()) else { return unrecorded() };
   let bytes = store.get(&entry.id)?.ok_or_else(|| format!("{FILE} of the state is not in the store"))?;
-  trusted(root, parse(&String::from_utf8_lossy(&bytes))?)
+  trusted(root, parse(&String::from_utf8_lossy(&bytes))?, &bytes)
 }
 
 pub fn parse(text: &str) -> Result<Config> {
@@ -516,16 +536,25 @@ pub(crate) fn run_given(root: &Path, config: &Config, logs: &Path, author: &str)
 }
 
 fn run_as(root: &Path, given: Option<(&Config, &Path)>, author: &str) -> Result<Run> {
-  let recorded = |look: Look| -> Result<(Workspace, Store)> {
+  let recorded = |look: Look, first: bool| -> Result<(Workspace, Store)> {
     let mut ws = Workspace::open(root)?;
     let mut store = Store::open(&ws.store)?;
     workspace::unfold(&mut store, &mut ws)?;
+    // Where Git moved on its own, that first: a state recorded below Git's commit would have the
+    // commit's changes in it as changes of its own, to whoever takes the checkpoint in. Not once
+    // the conditions have run: what they ran on is the state they began with.
+    if first
+      && given.is_none()
+      && let Some(done) = crate::colocated::follow_gits_moves(&mut store, &mut ws)?
+    {
+      eprintln!("nv: {done}");
+    }
     workspace::snapshot(&mut store, &mut ws, author, look)?;
     Ok((ws, store))
   };
   let (state, config, stamped) = {
     let _held = workspace::lock(root)?;
-    let (ws, mut store) = recorded(Look::Everywhere)?;
+    let (ws, mut store) = recorded(Look::Everywhere, true)?;
     let state = ws.head.ok_or("there is nothing recorded to run the conditions on")?;
     let config = match given {
       Some((config, _)) => config.clone(),
@@ -570,7 +599,14 @@ fn run_as(root: &Path, given: Option<(&Config, &Path)>, author: &str) -> Result<
       .stdout(log.try_clone().map_err(|e| e.to_string())?)
       .stderr(log);
     let started = Instant::now();
-    let outcome = match crate::limits::run(&mut command, Some(check.timeout), &format!("the condition `{}`", check.name)) {
+    let what = format!("the condition `{}`", check.name);
+    // In a copy that is removed after, nothing a condition left running goes on: it would write
+    // in a directory that is gone, and make it again.
+    let ran = match given {
+      Some(_) => crate::limits::run_whole(&mut command, Some(check.timeout), &what),
+      None => crate::limits::run(&mut command, Some(check.timeout), &what),
+    };
+    let outcome = match ran {
       Ok(status) if status.success() => Outcome::Passed,
       Ok(_) => Outcome::Failed,
       Err(why) if why.contains("did not finish") => Outcome::TimedOut,
@@ -585,7 +621,7 @@ fn run_as(root: &Path, given: Option<(&Config, &Path)>, author: &str) -> Result<
   // same now, was something else while they ran.
   let (after, now, mut store) = {
     let _held = workspace::lock(root)?;
-    let (ws, store) = recorded(Look::Everywhere)?;
+    let (ws, store) = recorded(Look::Everywhere, false)?;
     (ws.head, stamps(&ws), store)
   };
   let moved = match after {
@@ -621,7 +657,7 @@ fn run_as(root: &Path, given: Option<(&Config, &Path)>, author: &str) -> Result<
 
 /// The last state every condition passed on: what another workspace takes in (`nv take`).
 pub fn last_passed(root: &Path) -> Option<Id> {
-  let text = std::fs::read_to_string(runs_dir(root).join("passed")).ok()?;
+  let text = crate::taken::read_note(&runs_dir(root).join("passed"))?;
   crate::unhex(text.trim()).and_then(|bytes| Id::try_from(bytes).ok())
 }
 
@@ -1387,12 +1423,16 @@ pub fn condition_step(args: &[String]) -> i32 {
   // SAFETY: getppid(2) and kill(2) of this process's own group, which this process leads.
   let orphaned = || unsafe { libc::getppid() } != runner;
   let stop_all = || -> ! {
+    crate::limits::stop_all_started();
     unsafe { libc::kill(0, libc::SIGKILL) };
     std::process::exit(137)
   };
   if orphaned() {
     stop_all();
   }
+  // What the condition starts in a session of its own comes back to this process, to be stopped
+  // with the rest should the runner be gone.
+  crate::limits::adopt_orphans();
   let mut child = match std::process::Command::new("sh").arg("-c").arg(script).spawn() {
     Ok(child) => child,
     Err(e) => {

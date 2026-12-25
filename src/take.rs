@@ -11,13 +11,13 @@
 //! this one lacks is copied into it.
 
 use crate::checks::{self, Config, Run};
-use crate::commit::{Commit, root_of};
-use crate::manifest::{Change, Entry, MODE_GITLINK, diff, expand, in_view, lookup};
+use crate::commit::root_of;
+use crate::manifest::{Change, Entry, MODE_GITLINK, in_view, lookup};
 use crate::store::{Kind, Store};
+use crate::taken::{self, Bases, Between, Event, Side};
 use crate::workspace::{self, Look, META, Workspace};
 use crate::{Id, Result, hex, unhex};
-use std::collections::HashSet;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 /// How a taking ended.
@@ -27,14 +27,13 @@ pub enum Taken {
   /// The conditions here did not pass on the two together, or the files here changed while they ran.
   Not { state: Id, run: Run, logs: PathBuf, moved: bool },
   /// They passed. `before`: the state here without it, where it was taken in and not only tried.
-  Passed { state: Id, run: Run, paths: usize, before: Option<Id>, held: Option<String> },
+  Passed { state: Id, run: Run, files: Vec<(char, String)>, before: Option<Id>, held: Option<String> },
 }
 
-/// The other workspace: where it is, and the state to take.
+/// The other workspace, which nothing here writes in: where it is, and the state to take.
 struct Other {
-  root: PathBuf,
   ws: Workspace,
-  store: Store,
+  log: Vec<(u128, String, String)>,
   state: Id,
 }
 
@@ -45,35 +44,53 @@ impl Other {
     if root == here {
       return Err(format!("{} is this workspace itself: another's checkpoint is what is taken", dir.display()));
     }
+    // A pipe would be waited on, and a device read for ever.
+    for note in ["workspace", "oplog", "checks/passed"] {
+      let file = root.join(META).join(note);
+      if std::fs::metadata(&file).is_ok_and(|meta| !meta.is_file()) {
+        return Err(format!("{} is no file: nothing of {} is read", file.display(), root.display()));
+      }
+    }
     let ws = Workspace::open(&root)?;
-    let state = checks::last_passed(&root).ok_or_else(|| {
+    let none = || {
       format!(
         "{} has no checkpoint: no state of it has passed every condition it declares (`nv checkpoint {}` runs them)",
         root.display(),
         root.display()
       )
-    })?;
-    Other::with(root, ws, state)
+    };
+    let state = checks::last_passed(&root).ok_or_else(none)?;
+    let log = ws.operations();
+    // Gone back from since, it is work its writer let go of.
+    let (id, states) = (hex(&state), log.iter().enumerate());
+    if let Some(passed) = states.clone().rfind(|(_, (_, _, id_of))| *id_of == id).map(|(at, _)| at) {
+      let back = |to: &str, at: usize| !log[passed..at].iter().any(|(_, what, id)| what != "restore" && id == to);
+      if states.clone().skip(passed + 1).any(|(at, (_, what, to))| what == "restore" && back(to, at)) {
+        return Err(format!(
+          "{} has gone back from its last checkpoint, {}, since (`nv restore`): what it stands on now has not been checked. `nv checkpoint {}` there first, then take it. Nothing was touched",
+          root.display(),
+          &id[..12],
+          root.display()
+        ));
+      }
+    }
+    Ok(Other { ws, log, state })
   }
 
-  fn with(root: PathBuf, ws: Workspace, state: Id) -> Result<Other> {
-    let mut store = Store::open(&ws.store)?;
-    if store.kind_of(&state)? != Some(Kind::Commit) {
-      return Err(format!("the checkpoint of {}, {}, is not in its store", root.display(), &hex(&state)[..12]));
-    }
-    Ok(Other { root, ws, store, state })
+  fn root(&self) -> &Path {
+    &self.ws.root
   }
 }
 
 /// Take the last checkpoint of the workspace at `other` into the one at `root`, or only try it.
 pub fn take(root: &Path, other: &Path, only_try: bool, author: &str) -> Result<Taken> {
   let root = &std::fs::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
-  let mut other = Other::at(other, root)?;
+  let other = Other::at(other, root)?;
   let state = other.state;
   clear_dead(root);
   // What the two come to is worked out before anything is copied or run: most often nothing is
   // new there, or their changes meet, and either is said at once.
-  let (files, changes, config) = {
+  let (files, changes, config, key, on) = {
     let _held = workspace::lock(root)?;
     let (mut ws, mut store) = opened(root)?;
     // One cut short while it wrote the files here is what the other's checkpoint was already.
@@ -88,13 +105,34 @@ pub fn take(root: &Path, other: &Path, only_try: bool, author: &str) -> Result<T
     let here = ws.head.ok_or("there is nothing recorded here to take it into")?;
     // The conditions are those of the files the two are tried on, whatever is written since.
     let config = Some(checks::declared_by(root, &mut store, &here)?).filter(|c| !c.checks.is_empty()).ok_or_else(none)?;
-    let changes = together(&ws, &mut store, &here, &mut other)?;
+    let files = root_of(&mut store, &here)?;
     store.flush()?;
+    // Everything is read through one store: the other's, only read, with this one beside it.
+    let mut reader = Store::open_to_read(&other.ws.store, Store::open(&ws.store)?)?;
+    if reader.kind_of(&state)? != Some(Kind::Commit) {
+      return Err(format!("the checkpoint of {}, {}, is not in its store", other.root().display(), &hex(&state)[..12]));
+    }
+    let sides = (Side { ws: &ws, log: ws.operations(), state: here }, Side { ws: &other.ws, log: other.log.clone(), state });
+    let mut between = Between::found(&mut reader, sides.0, sides.1)?.ok_or_else(|| {
+      format!("{} has no commit in common with this workspace: there is nothing to merge the two from", other.root().display())
+    })?;
+    let changes = together(&ws, &mut store, files, &other, &mut reader, &mut between)?;
+    store.flush()?;
+    // A trial leaves nothing behind it, nor a note of what it found.
+    if !only_try {
+      between.keep_theirs(&mut reader, &mut store, &ws)?;
+    }
+    let (key, on) = (between.their_key(), between.on);
     if changes.is_empty() {
-      note_taken(&ws, &other, &here)?;
+      let at = between.our_place();
+      // Noted before, and all of it here still, there is nothing more to say of it.
+      if only_try || between.undone[0].is_empty() && taken::noted(root, &key) {
+        return Ok(Taken::Already(state));
+      }
+      taken::note(&ws, Event { key, state, before: here, into: here, from: ws.base, on, at, whose: said_as(other.root()) })?;
       return Ok(Taken::Already(state));
     }
-    (root_of(&mut store, &here)?, changes, config)
+    (files, changes, config, key, on)
   };
   let logs = checks::logs_of_takes(root).join(std::process::id().to_string());
   let Some(run) = tried(root, files, &changes, &config, &logs, author)? else {
@@ -103,12 +141,13 @@ pub fn take(root: &Path, other: &Path, only_try: bool, author: &str) -> Result<T
   if !run.passed() {
     return Ok(Taken::Not { state, run, logs, moved: false });
   }
-  if only_try {
-    return Ok(Taken::Passed { state, run, paths: changes.len(), before: None, held: None });
-  }
-  crate::limits::die_at("take-tried");
   let _held = workspace::lock(root)?;
   let (mut ws, mut store) = opened(root)?;
+  let listed = listed(&mut store, files, &changes)?;
+  if only_try {
+    return Ok(Taken::Passed { state, run, files: listed, before: None, held: None });
+  }
+  crate::limits::die_at("take-tried");
   workspace::interrupted(&ws)?;
   standing_still(&mut store, &ws)?;
   workspace::snapshot(&mut store, &mut ws, author, Look::Everywhere)?;
@@ -117,68 +156,82 @@ pub fn take(root: &Path, other: &Path, only_try: bool, author: &str) -> Result<T
   if root_of(&mut store, &before)? != files {
     return Ok(Taken::Not { state, run, logs, moved: true });
   }
-  let paths = changes.len();
   // Conditions of another writer's do not run here unread, wherever they come from.
   let configured = changes.iter().any(|(path, entry)| path == checks::FILE.as_bytes() && entry.is_some());
   if configured {
-    checks::hold_arriving(root, &other.root.display().to_string())?;
+    checks::hold_arriving(root, &other.root().display().to_string())?;
   }
   // What is taken in is said before the files say it: killed in between, the next taking finds out
   // which of the two it came to.
   let comes_to = crate::manifest::apply(&mut store, files, &changes)?;
-  let line = [Some(state), Some(before), comes_to].map(|id| hex(&id.unwrap_or_default())).join(" ");
-  crate::write_whole(&pending_file(&ws), format!("{line} {}\n", said_as(&other.root)))?;
+  let ids = [Some(key), Some(state), Some(before), comes_to, ws.base, Some(on)].map(|id| hex(&id.unwrap_or_default())).join(" ");
+  crate::write_whole(&pending_file(&ws), format!("{ids} {}\n", said_as(other.root())))?;
   crate::limits::die_at("take-pending");
-  let taken = match workspace::take_changes(&mut store, &mut ws, changes, author, "take") {
-    Ok(taken) => taken,
-    Err(why) => {
+  if let Err(why) = workspace::take_changes(&mut store, &mut ws, changes, author, "take") {
+    if !workspace::taking(&ws).exists() {
       // Refused before it wrote anything, the file here is still this writer's own.
-      if configured && !workspace::taking(&ws).exists() {
+      if configured {
         checks::let_go_of_arriving(root);
       }
-      if !workspace::taking(&ws).exists() {
-        let _ = std::fs::remove_file(pending_file(&ws));
-      }
-      return Err(why);
+      let _ = std::fs::remove_file(pending_file(&ws));
     }
-  };
+    return Err(why);
+  }
   crate::limits::die_at("take-written");
-  note_taken(&ws, &other, &taken)?;
-  std::fs::remove_file(pending_file(&ws)).map_err(|e| format!("cannot remove {}: {e}", pending_file(&ws).display()))?;
+  settle_pending(&ws, &mut store)?;
   let held = if configured { checks::arrived(root) } else { None };
-  Ok(Taken::Passed { state, run, paths, before: Some(before), held })
+  Ok(Taken::Passed { state, run, files: listed, before: Some(before), held })
 }
 
-/// What is being taken in, from before the first file is written until it is noted as in: `<their
-/// state> <the state here before> <the tree the two come to> <their directory, as hex>`.
+/// Each file of these changes, with whether it is added, changed or removed.
+fn listed(store: &mut Store, files: Option<Id>, changes: &[Change]) -> Result<Vec<(char, String)>> {
+  let mut out = Vec::new();
+  for (path, entry) in changes {
+    let was = files.map_or(Ok(None), |root| lookup(store, root, path))?.is_some_and(|e| !e.is_dir());
+    let how = match entry {
+      None => 'D',
+      Some(_) if was => 'M',
+      Some(_) => 'A',
+    };
+    out.push((how, name(path)));
+  }
+  Ok(out)
+}
+
+/// A path, for a terminal, whoever named it.
+fn name(path: &[u8]) -> String {
+  String::from_utf8_lossy(&crate::gitcli::quoted(path, false)).into_owned()
+}
+
+fn said_as(root: &Path) -> String {
+  hex(root.as_os_str().as_bytes())
+}
+
+/// What is being taken in, from before the first file is written until it is noted as in: what the
+/// note of it will say, the state here before, and the tree the two come to.
 fn pending_file(ws: &Workspace) -> PathBuf {
   ws.root.join(META).join("take-pending")
 }
 
-/// Note a taking that was killed before it was noted, where it got as far as the files: a state
-/// recorded since then is what the two come to. Where none is, it did not, and nothing is noted.
+/// Note a taking, where it got as far as the files: a state recorded since then is what the two
+/// come to. Where none is, it was killed before that, and nothing is noted.
 fn settle_pending(ws: &Workspace, store: &mut Store) -> Result<()> {
   let Ok(text) = std::fs::read_to_string(pending_file(ws)) else { return Ok(()) };
   let id = |text: &str| unhex(text).and_then(|bytes| Id::try_from(bytes).ok());
   let fields: Vec<&str> = text.split_whitespace().collect();
-  if let [state, before, comes_to, whose] = fields[..]
-    && let (Some(state), Some(comes_to), Some(root)) = (id(state), id(comes_to), unhex(whose))
+  if let [key, state, before, comes_to, from, on, whose] = fields[..]
+    && let (Some(key), Some(state), Some(comes_to), Some(from), Some(on)) = (id(key), id(state), id(comes_to), id(from), id(on))
+    && let Some(was) = id(before)
   {
     let log = ws.operations();
-    let since = log.iter().rposition(|(_, _, id)| id == before).map_or(&log[..0], |at| &log[at + 1..]);
-    let mut into = None;
-    for recorded in since.iter().filter_map(|(_, _, recorded)| id(recorded)) {
+    let since = log.iter().rposition(|(_, _, id)| id == before).map_or(0, |at| at + 1);
+    for (at, recorded) in log.iter().enumerate().skip(since).filter_map(|(at, (_, _, recorded))| Some((at, id(recorded)?))) {
       if store.kind_of(&recorded)? == Some(Kind::Commit) && root_of(store, &recorded)?.unwrap_or_default() == comes_to {
-        into = Some(recorded);
+        let from = Some(from).filter(|id| *id != Id::default());
+        let at = taken::place_of_line(at);
+        taken::note(ws, Event { key, state, before: was, into: recorded, from, on, at, whose: whose.to_string() })?;
         break;
       }
-    }
-    let root = PathBuf::from(std::ffi::OsString::from_vec(root));
-    // The other may be gone by now: what came from it is then met by the commit both have.
-    if let Some(into) = into
-      && let Ok(other) = Workspace::open(&root).and_then(|ws| Other::with(root, ws, state))
-    {
-      note_taken(ws, &other, &into)?;
     }
   }
   std::fs::remove_file(pending_file(ws)).map_err(|e| format!("cannot remove {}: {e}", pending_file(ws).display()))
@@ -198,6 +251,12 @@ fn opened(root: &Path) -> Result<(Workspace, Store)> {
 /// Refused in the middle of something else: a merge, a sync's files not settled, a move cut short.
 fn standing_still(store: &mut Store, ws: &Workspace) -> Result<()> {
   crate::colocated::refuse_standing(ws, "`nv take`")?;
+  if let Some(what) = crate::colocated::bringing_in(&ws.root) {
+    return Err(format!(
+      "Git is in the middle of {what}: the commit that ends it would have in it what is taken in now, and giving it up would take half of that away. To go on, {}; then take it. Nothing was touched",
+      crate::colocated::how_to_end(what)
+    ));
+  }
   crate::remote::refuse_in_stopped_merge(ws, "`nv take`")?;
   crate::colocated::refuse_revert_pending(store, ws)?;
   let unsettled = workspace::unsettled(ws);
@@ -210,112 +269,70 @@ fn standing_still(store: &mut Store, ws: &Workspace) -> Result<()> {
   Ok(())
 }
 
-/// The first commit or state that both lines have, followed back along first parents from each,
-/// a step of one and a step of the other: what it costs is how far apart the two are.
-fn meet(ours: &mut Store, a: Id, theirs: &mut Store, b: Id) -> Result<Option<Id>> {
-  let (mut a, mut b) = (Some(a), Some(b));
-  let (mut seen_a, mut seen_b) = (HashSet::new(), HashSet::new());
-  while a.is_some() || b.is_some() {
-    if let Some(id) = a {
-      seen_a.insert(id);
-      if seen_b.contains(&id) {
-        return Ok(Some(id));
-      }
-      a = Commit::parents_of(ours, &id)?.first().copied();
-    }
-    if let Some(id) = b {
-      seen_b.insert(id);
-      if seen_a.contains(&id) {
-        return Ok(Some(id));
-      }
-      b = Commit::parents_of(theirs, &id)?.first().copied();
-    }
-  }
-  Ok(None)
-}
-
-/// Whether `id` is on the line that ends at `tip`, no further back than `until`.
-fn on_the_way(store: &mut Store, tip: Id, until: Id, id: Id) -> Result<bool> {
-  let mut at = Some(tip);
-  while let Some(now) = at {
-    if now == id {
-      return Ok(true);
-    }
-    if now == until {
-      return Ok(false);
-    }
-    at = Commit::parents_of(store, &now)?.first().copied();
-  }
-  Ok(false)
-}
-
-/// What taking the other's checkpoint changes here, on top of the state `here`: each file as it is
+/// What taking the other's checkpoint changes here, on top of the files `ours`: each file as it is
 /// there where only it was changed there, and merged where both were. Refused, naming the files,
 /// where the two cannot be put together; what is merged is in the store, and nothing else is touched.
-fn together(ws: &Workspace, store: &mut Store, here: &Id, other: &mut Other) -> Result<Vec<Change>> {
-  let name = |path: &[u8]| String::from_utf8_lossy(path).into_owned();
-  let met = meet(store, *here, &mut other.store, other.state)?.ok_or_else(|| {
-    format!("{} has no commit in common with this workspace: there is nothing to merge the two from", other.root.display())
-  })?;
-  if met == other.state {
-    return Ok(Vec::new());
-  }
+fn together(
+  ws: &Workspace,
+  store: &mut Store,
+  our_root: Option<Id>,
+  other: &Other,
+  reader: &mut Store,
+  between: &mut Between,
+) -> Result<Vec<Change>> {
   // What the ref had there and not here is the ref's to give, as commits: taken in as a change,
   // it would be work of this workspace's that somebody else has published.
-  if let Some(pushed) = other.ws.pushed {
-    let mut again = Store::open(&other.ws.store)?;
-    if let Some(on_ref) = meet(&mut other.store, other.state, &mut again, pushed)?
-      && on_ref != met
-      && on_the_way(&mut other.store, other.state, met, on_ref)?
-    {
-      return Err(format!(
-        "the checkpoint of {} stands on commits of the ref that this workspace does not have: `nv sync {}` first, then take it. Nothing was touched",
-        other.root.display(),
-        ws.root.display()
-      ));
-    }
+  if let Some(pushed) = other.ws.pushed
+    && let Some(on_ref) = taken::meet(reader, other.state, pushed)?
+    && on_ref != between.on
+    && between.is_above(&on_ref)
+  {
+    return Err(format!(
+      "the checkpoint of {} stands on commits of the ref that this workspace does not have: `nv sync {}` first, then take it. Nothing was touched",
+      other.root().display(),
+      ws.root.display()
+    ));
   }
-  // What either took in of the other's before is common to both, and later than the commit both
-  // have: what each changed since is what there is to merge.
-  let their_state = other.state;
-  let between = Between::found(ws, store, here, other, &their_state, met)?;
-  let our_root = root_of(store, here)?;
-  let their_root = root_of(&mut other.store, &their_state)?;
-  let at = |store: &mut Store, root: Option<Id>, path: &[u8]| root.map_or(Ok(None), |root| lookup(store, root, path));
-  let mut paths: Vec<Vec<u8>> = Vec::new();
-  between.paths(store, other, &mut paths)?;
-  let theirs = diff(&mut other.store, between.there, their_root)?;
-  paths.extend(expand(&mut other.store, between.there, &theirs)?.into_iter().map(|(path, _)| path));
+  let their_root = root_of(reader, &other.state)?;
+  let at = |store: &mut Store, root: Option<Id>, path: &[u8]| -> Result<Option<Entry>> {
+    // A directory is what its files are, and those are asked about each by its own path.
+    Ok(root.map_or(Ok(None), |root| lookup(store, root, path))?.filter(|e| !e.is_dir()))
+  };
+  let mut paths = taken::paths_between(reader, our_root, their_root)?;
   paths.sort();
   paths.dedup();
 
+  let some_converted = std::cell::OnceCell::new();
+  let converted = || *some_converted.get_or_init(|| crate::eol::converted_somewhere(&ws.root, true));
   let mut changes: Vec<Change> = Vec::new();
-  let (mut clash, mut outside) = (Vec::new(), Vec::new());
+  let (mut clash, mut outside): (Vec<(Vec<u8>, &str)>, Vec<String>) = (Vec::new(), Vec::new());
+  let (mut again, mut kept) = (Vec::new(), Vec::new());
   for path in paths {
-    let their = at(&mut other.store, their_root, &path)?.filter(|e| !e.is_dir());
-    // A directory is what its files are, and those are asked about each by its own path.
-    let ours = at(store, our_root, &path)?.filter(|e| !e.is_dir());
+    let (ours, their) = (at(reader, our_root, &path)?, at(reader, their_root, &path)?);
     if ours == their {
+      continue;
+    }
+    let bases = between.at(reader, &path)?;
+    let was = settled(ws, reader, &path, bases)?;
+    if between.undone[1].contains(&path) {
+      kept.push(name(&path));
+    }
+    if their == was.entry {
       continue;
     }
     if !in_view(&ws.prefixes, &path, false) {
       outside.push(name(&path));
       continue;
     }
-    let was = between.at(ws, store, other, &path)?;
-    if their == was.entry {
-      continue;
+    if between.undone[0].contains(&path) {
+      again.push(name(&path));
     }
     if ours == was.entry {
       changes.push((path, their));
       continue;
     }
-    let merged = match (ours, their) {
-      (Some(ours), Some(their)) => merged(ws, store, other, &path, &was, ours, their)?,
-      _ => None,
-    };
-    match merged {
-      Some(both) => {
+    match merged(ws, reader, &path, &was, ours, their)? {
+      Ok(both) => {
         if both.entry != ours
           && let Some(entry) = both.entry
         {
@@ -325,38 +342,54 @@ fn together(ws: &Workspace, store: &mut Store, here: &Id, other: &mut Other) -> 
           changes.push((path, Some(entry)));
         }
       }
-      None => clash.push(name(&path)),
+      // A file Git writes through a filter, or with `ident`, is recorded as it is on disk: other
+      // bytes than the commit's, and changed by nobody.
+      Err(_) if converted() && as_the_commit(ws, reader, &path, &was, ours)? => changes.push((path, their)),
+      Err(_) if converted() && as_the_commit(ws, reader, &path, &was, their)? => {}
+      Err(why) => clash.push((path, why)),
     }
   }
   // A file where the other side has a directory, and a name this file system, or somebody's,
   // takes for another one here.
   for (path, _) in changes.iter().filter(|(_, entry)| entry.is_some()) {
     let above = path.iter().enumerate().filter(|(_, b)| **b == b'/').map(|(cut, _)| &path[..cut]);
-    let mut beside = false;
+    let mut beside = None;
     for dir in above {
-      let stands = at(store, our_root, dir)?.is_some_and(|e| !e.is_dir());
-      beside |= stands && !changes.iter().any(|(p, e)| p == dir && e.is_none());
+      if at(store, our_root, dir)?.is_some() && !changes.iter().any(|(p, e)| p == dir && e.is_none()) {
+        beside = Some("a directory in one and a file in the other");
+      }
     }
-    if at(store, our_root, path)?.is_some_and(|e| e.is_dir()) {
-      beside |= !crate::remote::all_removed(store, our_root, path, &changes)?;
+    if our_root.map_or(Ok(None), |root| lookup(store, root, path))?.is_some_and(|e| e.is_dir())
+      && !crate::remote::all_removed(store, our_root, path, &changes)?
+    {
+      beside = Some("a directory in one and a file in the other");
     }
-    if let Some(spelled) = crate::remote::spelled_otherwise(store, our_root, path)? {
-      beside |= !crate::remote::all_removed(store, our_root, &spelled, &changes)?;
+    if let Some(spelled) = crate::remote::spelled_otherwise(store, our_root, path)?
+      && !crate::remote::all_removed(store, our_root, &spelled, &changes)?
+    {
+      beside = Some("a name here that some file systems take for the same one");
     }
-    if beside {
-      clash.push(name(path));
+    if let Some(why) = beside {
+      clash.push((path.clone(), why));
     }
   }
   if !clash.is_empty() {
+    let before = |path: &Vec<u8>| match (between.undone[0].contains(path), between.undone[1].contains(path)) {
+      (false, false) => "",
+      (true, _) => "; taken in before, put back here since, and not committed so",
+      (_, true) => "; taken in there before, put back there since, and not committed so",
+    };
+    let named: Vec<String> = clash.iter().map(|(path, why)| format!("{} ({why}{})", name(path), before(path))).collect();
+    let there = other.root().display();
     return Err(format!(
-      "changed here and in {}, and not to be merged: {}. Nothing was run or touched. Taken in early is what goes together with what is here; this will meet at the ref, where `nv sync` leaves both versions to settle",
-      other.root.display(),
-      clash.join(", ")
+      "changed here and in {there}, and not to be merged: {}. Nothing was run or touched.\nLeave it, and the two meet once both are committed, where `nv sync` or `git merge` has you settle them. Or settle it now: put each of these files here as {there} has it (yours is kept: `nv snapshot {}` first), take it, and make your change again on top",
+      named.join(", "),
+      ws.root.display()
     ));
   }
   if !outside.is_empty() {
     return Err(format!(
-      "outside the directories this workspace has, and so not to be tried here: {}. Nothing was run or touched",
+      "outside the directories this workspace has, and so not to be tried here: {}. A checkpoint is taken whole or not at all. Nothing was run or touched",
       outside.join(", ")
     ));
   }
@@ -368,14 +401,32 @@ fn together(ws: &Workspace, store: &mut Store, here: &Id, other: &mut Other) -> 
     ));
   }
   for entry in changes.iter().filter_map(|(_, entry)| *entry).filter(|e| e.mode != MODE_GITLINK) {
-    if !store.contains(&entry.id) {
-      let bytes = content(&mut other.store, &entry)?;
-      if store.put(Kind::Blob, &bytes, None)? != entry.id {
-        return Err(format!("{} is not what the store of {} says it is", hex(&entry.id), other.root.display()));
-      }
-    }
+    taken::copy_content(reader, store, &entry.id, None)?;
+  }
+  if !again.is_empty() {
+    eprintln!(
+      "nv: taken in before, put back since to what was here before it, and not committed so: {}. It is taken in again. To have it stay out, commit with it in, and then commit without it",
+      again.join(", ")
+    );
+  }
+  if !kept.is_empty() {
+    eprintln!(
+      "nv: taken in by {} from here before, and put back there since, not committed so: {}. What is here of it stays",
+      other.root().display(),
+      kept.join(", ")
+    );
   }
   Ok(changes)
+}
+
+/// Whether this version of a file is, to Git, the one the two are merged from.
+fn as_the_commit(ws: &Workspace, store: &mut Store, path: &[u8], was: &Version, now: Option<Entry>) -> Result<bool> {
+  let (Some(was), Some(now)) = (was.entry.filter(|_| was.bytes.is_none()), now) else { return Ok(false) };
+  if was.mode != now.mode || !regular(&was) {
+    return Ok(false);
+  }
+  let (kept, bytes) = (content(store, &was)?, content(store, &now)?);
+  crate::colocated::same_to_git(&ws.root, path, &bytes, &kept)
 }
 
 fn regular(entry: &Entry) -> bool {
@@ -389,263 +440,87 @@ struct Version {
   bytes: Option<Vec<u8>>,
 }
 
+/// The one version of a file to merge from, of the several there may be: put together in turn, as
+/// Git merges its merge bases, and where two do not go together, what those two were made from.
+fn settled(ws: &Workspace, store: &mut Store, path: &[u8], bases: Bases) -> Result<Version> {
+  let mut version = Version { entry: bases.first, bytes: None };
+  for (entry, from) in bases.rest {
+    let from = settled(ws, store, path, from)?;
+    if entry == version.entry || entry == from.entry {
+      continue;
+    }
+    if version.entry == from.entry {
+      version = Version { entry, bytes: None };
+      continue;
+    }
+    version = match version.bytes {
+      // Put together already of two others, it is in no store to be read again.
+      Some(_) => from,
+      None => merged(ws, store, path, &from, version.entry, entry)?.unwrap_or(from),
+    };
+  }
+  Ok(version)
+}
+
 fn content(store: &mut Store, entry: &Entry) -> Result<std::sync::Arc<Vec<u8>>> {
+  if store.kind_of(&entry.id)?.is_some_and(|kind| kind != Kind::Blob) {
+    return Err(format!("{} is named as the content of a file and is none", hex(&entry.id)));
+  }
   store.get(&entry.id)?.ok_or_else(|| format!("the content {} is missing", hex(&entry.id)))
 }
 
-/// The content of a file that this workspace's store has, or the other's.
-fn content_of_either(store: &mut Store, other: &mut Other, entry: &Entry) -> Result<std::sync::Arc<Vec<u8>>> {
-  if store.contains(&entry.id) { content(store, entry) } else { content(&mut other.store, entry) }
-}
-
-/// One file both changed, by the rules a sync merges by: `None` where their lines meet, or one of
-/// the two has none to merge.
+/// One file both changed, by the rules a sync merges by: or why the two cannot be put together.
 fn merged(
   ws: &Workspace,
   store: &mut Store,
-  other: &mut Other,
   path: &[u8],
   was: &Version,
-  ours: Entry,
-  theirs: Entry,
-) -> Result<Option<Version>> {
+  ours: Option<Entry>,
+  theirs: Option<Entry>,
+) -> Result<std::result::Result<Version, &'static str>> {
+  let (ours, theirs) = match (ours, theirs) {
+    (Some(ours), Some(theirs)) => (ours, theirs),
+    (Some(_), None) => return Ok(Err("changed here, removed there")),
+    (None, _) => return Ok(Err("removed here, changed there")),
+  };
   if !regular(&ours) || !regular(&theirs) {
-    return Ok(None);
+    return Ok(Err("a link or a repository, and another one there"));
   }
   let base = was.entry.filter(regular);
   let mode = match base {
     Some(base) if base.mode == ours.mode => theirs.mode,
     _ => ours.mode,
   };
-  let as_it_is = |id: Id| Ok(Some(Version { entry: Some(Entry { mode, id }), bytes: None }));
+  let as_it_is = |id: Id| Ok(Ok(Version { entry: Some(Entry { mode, id }), bytes: None }));
   if ours.id == theirs.id || base.is_some_and(|base| base.id == theirs.id) {
     return as_it_is(ours.id);
   }
   if base.is_some_and(|base| base.id == ours.id) {
     return as_it_is(theirs.id);
   }
-  let base = match (&was.bytes, &base) {
+  let base_bytes = match (&was.bytes, &base) {
     (Some(bytes), Some(_)) => std::sync::Arc::new(bytes.clone()),
-    (None, Some(base)) => content_of_either(store, other, base)?,
+    (None, Some(base)) => content(store, base)?,
     (_, None) => Default::default(),
   };
-  let (o, t) = (content_of_either(store, other, &ours)?, content_of_either(store, other, &theirs)?);
+  let (o, t) = (content(store, &ours)?, content(store, &theirs)?);
   let how = crate::drivers::merge_of(&ws.root, path);
   let driven = matches!(how, crate::union::Merge::Driver(ref d) if crate::drivers::command(&ws.root, d).is_some());
   if ((o.contains(&0) || t.contains(&0)) && !driven) || how == crate::union::Merge::Binary {
-    return Ok(None);
+    return Ok(Err("changed in both, with no lines to merge by"));
   }
   let text = if path == crate::links::FILE.as_bytes()
-    && let Some(text) = crate::links::merged(&base, &o, &t)
+    && let Some(text) = crate::links::merged(&base_bytes, &o, &t)
   {
     text
   } else {
-    match crate::drivers::merge_file_marked(&ws.root, path, &base, &o, &t)? {
+    match crate::drivers::merge_file_marked(&ws.root, path, &base_bytes, &o, &t)? {
       (text, true) => text,
-      (_, false) => return Ok(None),
+      (_, false) if base.is_none() => return Ok(Err("made in both, and not the same")),
+      (_, false) => return Ok(Err("the same lines changed in both")),
     }
   };
-  Ok(Some(Version { entry: Some(Entry { mode, id: crate::store::object_id(Kind::Blob, &text) }), bytes: Some(text) }))
-}
-
-/// That a state of another workspace was taken in, and is in the state `into` here.
-struct Note {
-  state: Id,
-  into: Id,
-  /// The other workspace's directory, as hex.
-  whose: String,
-}
-
-fn said_as(root: &Path) -> String {
-  hex(root.as_os_str().as_bytes())
-}
-
-/// The states taken in of other workspaces, oldest first, a line each: `<their state> <the state
-/// here it is in> <their directory, as hex>`. Several of one workspace, because what it has of
-/// this one may be a checkpoint from before the last taking.
-fn taken_file(ws: &Workspace) -> PathBuf {
-  ws.root.join(META).join("taken")
-}
-
-fn notes(ws: &Workspace) -> Vec<Note> {
-  let id = |text: &str| unhex(text).and_then(|bytes| Id::try_from(bytes).ok());
-  let kept = std::fs::read_to_string(taken_file(ws)).unwrap_or_default();
-  let line = |line: &str| {
-    let mut fields = line.split(' ');
-    Some(Note { state: id(fields.next()?)?, into: id(fields.next()?)?, whose: fields.next()?.to_string() })
-  };
-  kept.lines().filter_map(line).collect()
-}
-
-/// How many of one workspace are kept: what is older than so many takings is met by the commit both
-/// have, or refused as changes that meet.
-const KEPT: usize = 32;
-
-/// Note that the other's checkpoint is in the state `here`, and with it what the other had taken in
-/// of others, where that is later than what was taken in of them here.
-fn note_taken(ws: &Workspace, other: &Other, here: &Id) -> Result<()> {
-  let mut all = notes(ws);
-  let mut new = vec![Note { state: other.state, into: *here, whose: said_as(&other.root) }];
-  let (my_log, their_log) = (ws.operations(), other.ws.operations());
-  let theirs = notes(&other.ws);
-  let mut whose: Vec<&str> = theirs.iter().map(|note| note.whose.as_str()).filter(|whose| *whose != said_as(&ws.root)).collect();
-  whose.sort();
-  whose.dedup();
-  for whose in whose {
-    let Some(brought) = last_held(&theirs, whose, &their_log, &other.state) else { continue };
-    let later = last_held(&all, whose, &my_log, here).is_none_or(|had| later_there(whose, &had.state, &brought.state));
-    if later {
-      new.push(Note { state: brought.state, into: *here, whose: whose.to_string() });
-    }
-  }
-  // Taken in again with nothing new, it is noted already.
-  new.retain(|new| last_held(&all, &new.whose, &my_log, here).is_none_or(|had| had.state != new.state));
-  if new.is_empty() {
-    return Ok(());
-  }
-  for note in new {
-    let of = |n: &Note| n.whose == note.whose;
-    while all.iter().filter(|n| of(n)).count() >= KEPT {
-      let oldest = all.iter().position(of).expect("counted");
-      all.remove(oldest);
-    }
-    all.push(note);
-  }
-  let lines: String = all.iter().map(|note| format!("{} {} {}\n", hex(&note.state), hex(&note.into), note.whose)).collect();
-  crate::write_whole(&taken_file(ws), lines)
-}
-
-/// Whether the workspace whose directory this is recorded `now` after `then`, and has `then` in it.
-fn later_there(whose: &str, then: &Id, now: &Id) -> bool {
-  let Some(root) = unhex(whose).map(|bytes| PathBuf::from(std::ffi::OsString::from_vec(bytes))) else { return false };
-  then != now && Workspace::open(&root).is_ok_and(|ws| holds(&ws.operations(), then, now))
-}
-
-/// What a workspace recorded and where it went, oldest first: when, what, and the state.
-type Log = [(u128, String, String)];
-
-/// The last state of `whose` that a workspace with this log had in it at its state `at`.
-fn last_held<'a>(notes: &'a [Note], whose: &str, log: &Log, at: &Id) -> Option<&'a Note> {
-  notes.iter().rev().find(|note| note.whose == whose && holds(log, &note.into, at))
-}
-
-/// Whether a workspace with this log, at its recorded state `at`, still stood on what it had
-/// recorded as `state`: recorded before it, and not gone back from since. Where its log does not
-/// say, no.
-fn holds(log: &Log, state: &Id, at: &Id) -> bool {
-  let (state, at) = (hex(state), hex(at));
-  let Some(end) = log.iter().rposition(|(_, _, id)| *id == at) else { return false };
-  let Some(from) = log[..=end].iter().rposition(|(_, _, id)| *id == state) else { return false };
-  let since = &log[from..=end];
-  // Going back to a state recorded since is not going back from it.
-  !since.iter().any(|(_, what, to)| what == "restore" && !since.iter().any(|(_, what, id)| what != "restore" && id == to))
-}
-
-/// What a state here and one of the other's have in common, by the commit both have and by what each
-/// took in of the other.
-struct Between {
-  /// The tree of the commit both have.
-  met: Option<Id>,
-  /// The tree of the last state of this workspace that is in theirs, where there is one.
-  ours: Option<Id>,
-  /// The tree, in their store, of the last state of theirs that is here: or that of the commit.
-  there: Option<Id>,
-  /// Where each has a state of the other's and neither of those has the other (the two took each
-  /// other's in at once), what those two have in common: Git's merge of merge bases.
-  crossed: Option<Box<Between>>,
-}
-
-impl Between {
-  fn found(ws: &Workspace, store: &mut Store, here: &Id, other: &mut Other, theirs: &Id, met: Id) -> Result<Between> {
-    let (my_log, their_log) = (ws.operations(), other.ws.operations());
-    let (my_notes, their_notes) = (notes(ws), notes(&other.ws));
-    let mine = last_held(&my_notes, &said_as(&other.root), &my_log, here);
-    let their = last_held(&their_notes, &said_as(&ws.root), &their_log, theirs);
-    let mut mine = match mine {
-      Some(note) if still_in(&mut other.store, &note.state, &met, store, here)? => Some(note),
-      _ => None,
-    };
-    let mut their = match their {
-      Some(note) if still_in(store, &note.state, &met, &mut other.store, theirs)? => Some(note),
-      _ => None,
-    };
-    // One of them may be in the other: then the later says all there is to say.
-    let mut crossed = None;
-    if let (Some(m), Some(t)) = (mine, their) {
-      if holds(&my_log, &m.into, &t.state) {
-        mine = None;
-      } else if holds(&their_log, &t.into, &m.state) {
-        their = None;
-      } else {
-        // Both are from before what they are in, so this ends.
-        let (ours, theirs) = (t.state, m.state);
-        if let Some(met) = meet(store, ours, &mut other.store, theirs)? {
-          crossed = Some(Box::new(Between::found(ws, store, &ours, other, &theirs, met)?));
-        }
-      }
-    }
-    let met = root_of(&mut other.store, &met)?;
-    Ok(Between {
-      met,
-      ours: their.map_or(Ok(None), |note| root_of(store, &note.state))?,
-      there: mine.map_or(Ok(met), |note| root_of(&mut other.store, &note.state))?,
-      crossed,
-    })
-  }
-
-  /// The paths where what the two have in common may differ from `there`.
-  fn paths(&self, store: &mut Store, other: &mut Other, into: &mut Vec<Vec<u8>>) -> Result<()> {
-    let there = diff(&mut other.store, self.met, self.there)?;
-    into.extend(expand(&mut other.store, self.met, &there)?.into_iter().map(|(path, _)| path));
-    if self.ours.is_some() {
-      let ours = diff(store, self.met, self.ours)?;
-      into.extend(expand(store, self.met, &ours)?.into_iter().map(|(path, _)| path));
-    }
-    self.crossed.as_ref().map_or(Ok(()), |before| before.paths(store, other, into))
-  }
-
-  /// The version of a file the two are merged from.
-  fn at(&self, ws: &Workspace, store: &mut Store, other: &mut Other, path: &[u8]) -> Result<Version> {
-    let version = |entry: Option<Entry>| Version { entry: entry.filter(|e| !e.is_dir()), bytes: None };
-    let there = version(self.there.map_or(Ok(None), |root| lookup(&mut other.store, root, path))?);
-    let Some(ours) = self.ours else { return Ok(there) };
-    let ours = version(lookup(store, ours, path)?);
-    let Some(crossed) = &self.crossed else { return Ok(ours) };
-    if ours.entry == there.entry {
-      return Ok(ours);
-    }
-    let before = crossed.at(ws, store, other, path)?;
-    if ours.entry == before.entry {
-      return Ok(there);
-    }
-    if there.entry == before.entry {
-      return Ok(ours);
-    }
-    let both = match (ours.entry, there.entry) {
-      (Some(ours), Some(there)) => merged(ws, store, other, path, &before, ours, there)?,
-      _ => None,
-    };
-    Ok(both.unwrap_or(before))
-  }
-}
-
-/// Whether `state`, of the workspace whose store is `whose`, is later on its line than the commit
-/// both have, and something of what it changed is still in `at`: a workspace may have undone what
-/// it took in without going back to a state.
-fn still_in(whose: &mut Store, state: &Id, met: &Id, holder: &mut Store, at: &Id) -> Result<bool> {
-  if whose.kind_of(state)? != Some(Kind::Commit) || !on_the_way(whose, *state, *met, *met)? {
-    return Ok(false);
-  }
-  let (was, then, now) = (root_of(whose, met)?, root_of(whose, state)?, root_of(holder, at)?);
-  let changed = diff(whose, was, then)?;
-  let changed = expand(whose, was, &changed)?;
-  for (path, _) in &changed {
-    let before = was.map_or(Ok(None), |root| lookup(whose, root, path))?;
-    if now.map_or(Ok(None), |root| lookup(holder, root, path))? != before {
-      return Ok(true);
-    }
-  }
-  Ok(changed.is_empty())
+  Ok(Ok(Version { entry: Some(Entry { mode, id: crate::store::object_id(Kind::Blob, &text) }), bytes: Some(text) }))
 }
 
 /// Run `config` on the files at `root` with `changes` on them, in a fork beside it that is gone
@@ -653,9 +528,15 @@ fn still_in(whose: &mut Store, state: &Id, met: &Id, holder: &mut Store, at: &Id
 fn tried(root: &Path, files: Option<Id>, changes: &[Change], config: &Config, logs: &Path, author: &str) -> Result<Option<Run>> {
   let (parent, own) = copies_of(root)?;
   let dir = parent.join(format!("{own}{}", std::process::id()));
-  workspace::fork_to_try(root, &dir)?;
+  // Stopped by a signal, it takes the copy with it: what is there under the name and says it is no
+  // copy of this kind is left.
+  crate::limits::remove_on_stop(Some((dir.clone(), remove_copy)));
+  if let Err(why) = workspace::fork_to_try(root, &dir) {
+    crate::limits::remove_on_stop(None);
+    return Err(why);
+  }
   // Only what was made here is removed: a fork refused, for something that stands there, made nothing.
-  let copy = Copy(dir);
+  let copy = Copy::of(dir)?;
   {
     let _held = workspace::lock(&copy.0)?;
     let mut ws = Workspace::open(&copy.0)?;
@@ -684,29 +565,44 @@ fn copies_of(root: &Path) -> Result<(PathBuf, String)> {
   })
 }
 
-/// A copy something is tried in, removed when it is let go.
-struct Copy(PathBuf);
+/// A copy something is tried in, removed when it is let go, and held until then: another process
+/// that sees none of this one's (in a container of its own) sees that.
+struct Copy(PathBuf, #[expect(dead_code, reason = "held for its lock")] std::fs::File);
+
+impl Copy {
+  fn of(dir: PathBuf) -> Result<Copy> {
+    let note = dir.join(META).join(workspace::TRYING);
+    let file = std::fs::File::open(&note).map_err(|e| format!("{}: {e}", note.display()))?;
+    crate::limits::lock(&file, &format!("the copy {}", dir.display()))?;
+    Ok(Copy(dir, file))
+  }
+}
 
 impl Drop for Copy {
   fn drop(&mut self) {
     remove_copy(&self.0);
+    crate::limits::remove_on_stop(None);
   }
 }
 
-/// Remove a copy: its files, and last the directory that says it is a workspace of nv's.
+/// Remove a copy made to try something in, and nothing that does not say it is one: its files, and
+/// last the note that says so.
 fn remove_copy(dir: &Path) {
-  if !std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()) {
+  let is = |path: PathBuf| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file());
+  if !std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir())
+    || !(is(dir.join(META).join(workspace::TRYING)) || is(dir.join(workspace::FORKING)))
+  {
     return;
   }
-  // Its modes were copied with it, and may not let it be removed.
-  let _ = std::process::Command::new("chmod").args(["-R", "u+rwx", "--"]).arg(dir).stderr(std::process::Stdio::null()).status();
   for entry in std::fs::read_dir(dir).into_iter().flatten().flatten().filter(|e| e.file_name() != META) {
-    let _ = match entry.file_type() {
-      Ok(kind) if kind.is_dir() => std::fs::remove_dir_all(entry.path()),
-      _ => std::fs::remove_file(entry.path()),
-    };
+    match entry.file_type() {
+      Ok(kind) if kind.is_dir() => workspace::remove_copied(&entry.path()),
+      _ => {
+        let _ = std::fs::remove_file(entry.path());
+      }
+    }
   }
-  let _ = std::fs::remove_dir_all(dir);
+  workspace::remove_copied(dir);
 }
 
 /// Remove the copies takings that were killed left beside the workspace, the half-made ones too.
@@ -723,9 +619,15 @@ fn clear_dead(root: &Path) {
     let Some(name) = name.to_str() else { continue };
     let gone = |pid: &str| pid.parse::<u32>().is_ok_and(workspace::process_gone);
     let dir = entry.path();
-    let made = name.strip_prefix(own.as_str()).is_some_and(gone) && dir.join(META).is_dir();
+    let held = || {
+      std::fs::File::open(dir.join(META).join(workspace::TRYING)).is_ok_and(|note| match note.try_lock() {
+        Ok(()) => false,
+        Err(why) => matches!(why, std::fs::TryLockError::WouldBlock),
+      })
+    };
+    let made = name.strip_prefix(own.as_str()).is_some_and(gone) && !held();
     let making = name.strip_prefix(&format!(".{own}")).and_then(|rest| rest.split_once(".nv-fork-"));
-    if made || making.is_some_and(|(_, pid)| gone(pid)) && dir.join(workspace::FORKING).is_file() {
+    if made || making.is_some_and(|(_, pid)| gone(pid)) {
       remove_copy(&dir);
     }
   }

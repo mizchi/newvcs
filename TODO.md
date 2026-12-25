@@ -937,6 +937,7 @@ Nothing known: case 33 covers what was found, and everything listed before is fi
 - [x] Share checkpoints with other workspaces, and run one's own conditions on another writer's
   checkpoint merged in, to take it in early: `nv take` (`docs/agents.md`), held to a model by
   `tools/take-random.py`.
-- [ ] `nv take` has not been before a reviewer, and is outside the safe range until it has.
+- [ ] `nv take` was before three reviewers once (hundred and second round; what they found is fixed),
+  and is outside the safe range until a review finds nothing that loses work.
 - [ ] A checkpoint of a workspace on another machine: through the server, without making it a
   commit of a ref.

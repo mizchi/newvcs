@@ -146,16 +146,19 @@ const IDX_RECORD: usize = 32 + 8 + 4 + 4 + 1 + 1 + 2 + 32;
 
 impl Sorted {
   fn open(path: &Path, segment_len: u64) -> Option<(Sorted, Stats)> {
-    let file = File::open(path).ok()?;
+    Sorted::of(&File::open(path).ok()?, segment_len)
+  }
+
+  fn of(file: &File, segment_len: u64) -> Option<(Sorted, Stats)> {
     // SAFETY: the file is replaced by rename, never written in place.
-    let map = unsafe { memmap2::Mmap::map(&file) }.ok()?;
+    let map = unsafe { memmap2::Mmap::map(file) }.ok()?;
     if map.len() < IDX_HEADER + IDX_FANOUT || &map[..8] != IDX_MAGIC {
       return None;
     }
     let word = |i: usize| u64::from_le_bytes(map[8 + i * 8..16 + i * 8].try_into().unwrap());
     let (covered, count) = (word(0), word(1) as usize);
     // An index for more of the segment than there is belongs to another segment.
-    if covered > segment_len || map.len() != IDX_HEADER + IDX_FANOUT + count * IDX_RECORD {
+    if covered > segment_len || count.checked_mul(IDX_RECORD).is_none_or(|records| map.len() - IDX_HEADER - IDX_FANOUT != records) {
       return None;
     }
     let mut stats =
@@ -235,6 +238,10 @@ pub struct Store {
   synced: std::sync::Mutex<[Option<FileStamp>; 3]>,
   /// How many files this store has synced: what tests count.
   syncs: std::sync::atomic::AtomicUsize,
+  /// Another workspace's store, only read (`open_to_read`), and what is asked where it does not have it.
+  beside: Option<Box<Store>>,
+  /// How deep in deltas of deltas the object being read is.
+  reading: usize,
 }
 
 /// A file's size, the time it was written and the time it last changed in any way.
@@ -620,7 +627,64 @@ impl Store {
       stats,
       synced: std::sync::Mutex::new([None; 3]),
       syncs: std::sync::atomic::AtomicUsize::new(0),
+      beside: None,
+      reading: 0,
     })
+  }
+
+  /// Another workspace's store, to read from and nothing else: no file of it is made or written,
+  /// whatever this process works out from it stays with the process, and nothing in it is waited
+  /// on or followed that is no file (a review of `nv take`: a missing map was made there, one that
+  /// was a link was appended to where it led, a pipe was waited on). What it has worked out itself,
+  /// the trees of its commits and their Git ids, is not taken on its word: objects are hashed as
+  /// they are read, and a tree is what the commit's changes make of one `beside`, this
+  /// workspace's own store, knows. What it does not have is asked of `beside`.
+  pub fn open_to_read(dir: &Path, beside: Store) -> Result<Store> {
+    let path = dir.join("objects.seg");
+    let segment = open_regular(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let len = segment.metadata().map_err(|e| e.to_string())?.len();
+    let index = dir.join("objects.idx");
+    let (sorted, mut stats) = match open_regular(&index).ok().and_then(|file| Sorted::of(&file, len)) {
+      Some((sorted, stats)) => (Some(sorted), stats),
+      None => (None, Stats::default()),
+    };
+    let covered = sorted.as_ref().map_or(0, |s| s.covered);
+    let mut index: IdMap<Slot> = IdMap::default();
+    let at = scan(&segment, covered, len, &mut index, sorted.as_ref(), &mut stats).map_err(|e| format!("{e} ({})", path.display()))?;
+    let none = || File::open("/dev/null").map_err(|e| format!("cannot open /dev/null: {e}"));
+    Ok(Store {
+      dir: dir.to_path_buf(),
+      segment,
+      flushed: covered + at,
+      pending: Vec::new(),
+      sorted,
+      index,
+      cache: IdMap::default(),
+      cache_bytes: 0,
+      dirs: IdMap::default(),
+      dir_entries: 0,
+      git_log: none()?,
+      git: Some(GitIds::default()),
+      roots_log: none()?,
+      roots: IdMap::default(),
+      roots_sorted: None,
+      roots_added: 0,
+      unread: len - covered - at,
+      pending_ids: Vec::new(),
+      pending_roots: Vec::new(),
+      pending_gits: Vec::new(),
+      taking_in: false,
+      stats,
+      synced: std::sync::Mutex::new([None; 3]),
+      syncs: std::sync::atomic::AtomicUsize::new(0),
+      beside: Some(Box::new(beside)),
+      reading: 0,
+    })
+  }
+
+  /// Whether this process keeps to itself what it works out from this store.
+  fn only_read(&self) -> bool {
+    self.beside.is_some() || ONLY_LOOKING.load(std::sync::atomic::Ordering::Relaxed)
   }
 
   fn slot(&self, id: &Id) -> Option<Slot> {
@@ -633,14 +697,14 @@ impl Store {
   }
 
   pub fn contains(&self, id: &Id) -> bool {
-    self.slot(id).is_some()
+    self.slot(id).is_some() || self.beside.as_ref().is_some_and(|beside| beside.contains(id))
   }
 
   /// Write `objects.idx` anew to account for everything in the segment, so
   /// that the next open has nothing to scan.
   pub fn checkpoint(&mut self) -> Result<()> {
     // An index of the segment is worked out from it: one that only looks writes none.
-    if ONLY_LOOKING.load(std::sync::atomic::Ordering::Relaxed) && !self.taking_in {
+    if self.only_read() && !self.taking_in {
       return Ok(());
     }
     self.flush()?;
@@ -768,7 +832,7 @@ impl Store {
 
   /// What kind of object this is, read from its record.
   pub fn kind_of(&mut self, id: &Id) -> Result<Option<Kind>> {
-    let Some(slot) = self.slot(id) else { return Ok(None) };
+    let Some(slot) = self.slot(id) else { return self.beside.as_mut().map_or(Ok(None), |beside| beside.kind_of(id)) };
     let head = (HEADER + if slot.flags & F_DELTA != 0 { BASE } else { 0 }) as u64;
     let at = slot.offset - head;
     let mut byte = [0u8; 1];
@@ -887,7 +951,7 @@ impl Store {
     }
     // What a command that only looks worked out from the store is kept to itself (thirty-first
     // round: the first `nv status` after a snapshot appended the snapshot's trees and roots).
-    if ONLY_LOOKING.load(std::sync::atomic::Ordering::Relaxed) && !self.taking_in {
+    if self.beside.is_some() || self.only_read() && !self.taking_in {
       return Ok(());
     }
     use std::os::fd::AsRawFd;
@@ -1162,16 +1226,28 @@ impl Store {
       // Another process may have written it since this one opened the store.
       None => {
         self.catch_up()?;
-        let Some(slot) = self.slot(id) else { return Ok(None) };
-        slot
+        match self.slot(id) {
+          Some(slot) => slot,
+          None => return self.beside.as_mut().map_or(Ok(None), |beside| beside.get(id)),
+        }
       }
     };
+    // Nobody here wrote it: what it says it unpacks to is not made room for beyond this.
+    if self.beside.is_some() && slot.raw > READ_UP_TO {
+      return Err(format!("{} is {} bytes, more than is read from another workspace's store", crate::hex(id), slot.raw));
+    }
     let (kind, stored) = self.stored_bytes(&slot)?;
     let kind = Kind::said_by(kind).ok_or_else(|| format!("{} is damaged in the store: it does not say what it is", crate::hex(id)))?;
     let bytes = if slot.flags & F_RAW != 0 {
       stored
     } else if slot.flags & F_DELTA != 0 {
-      let base = self.get(&slot.base)?.ok_or_else(|| format!("the base of {} is missing", crate::hex(id)))?;
+      if self.reading > 4 * MAX_CHAIN as usize {
+        return Err(format!("{} is a delta of a delta, more of them than a store has in one line", crate::hex(id)));
+      }
+      self.reading += 1;
+      let base = self.get(&slot.base);
+      self.reading -= 1;
+      let base = base?.ok_or_else(|| format!("the base of {} is missing", crate::hex(id)))?;
       apply_delta(&base, &stored, slot.raw as usize, &|bytes| object_id(kind, bytes) == *id)?
     } else {
       unpacked(slot.raw as usize, |d, out| d.decompress(out, &stored))
@@ -1214,6 +1290,9 @@ impl Store {
   pub fn root_known(&self, commit: &Id) -> Option<Option<Id>> {
     if let Some(root) = self.roots.get(commit) {
       return Some(*root);
+    }
+    if let Some(beside) = &self.beside {
+      return beside.root_known(commit);
     }
     let (map, count) = self.roots_sorted.as_ref()?;
     let record = |i: usize| &map[ROOTS_IDX_HEADER + i * ROOT_RECORD..ROOTS_IDX_HEADER + (i + 1) * ROOT_RECORD];
@@ -1296,7 +1375,10 @@ impl Store {
     // process that only looks, kept to itself with what else it worked out, even where the tree
     // was in the store already (thirty-second round: at a state seen before, nothing waited with
     // the root, and the first `nv status` appended it to `roots.map`).
-    let kept = ONLY_LOOKING.load(std::sync::atomic::Ordering::Relaxed) && !self.taking_in;
+    if self.beside.is_some() {
+      return Ok(());
+    }
+    let kept = self.only_read() && !self.taking_in;
     if self.pending.is_empty() && !kept {
       self.roots_log.write_all(&record).map_err(|e| format!("cannot write the roots map: {e}"))
     } else {
@@ -1530,7 +1612,7 @@ const CHECKPOINT_AT: usize = 512;
 impl Drop for Store {
   fn drop(&mut self) {
     let _ = self.flush();
-    if ONLY_LOOKING.load(std::sync::atomic::Ordering::Relaxed) {
+    if self.only_read() {
       return;
     }
     if self.index.len() >= CHECKPOINT_AT {
@@ -1547,6 +1629,17 @@ impl Drop for Store {
 
 /// A blob larger than this is not kept in memory once it is read or written.
 const KEPT_UP_TO: usize = 8 << 20;
+
+/// The largest object read from another workspace's store.
+const READ_UP_TO: u32 = 256 << 20;
+
+/// A file of another workspace's, for reading: not waited on where it is a pipe, and refused where
+/// it is anything but a file with an end.
+pub(crate) fn open_regular(path: &Path) -> std::io::Result<File> {
+  use std::os::unix::fs::OpenOptionsExt;
+  let file = File::options().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY).open(path)?;
+  if file.metadata()?.is_file() { Ok(file) } else { Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "it is no file")) }
+}
 
 /// An object compressed by itself, or `None` where that saves nothing. Of a large one a sample
 /// is tried first, from its start, middle and end: bytes that do not compress (a video, an

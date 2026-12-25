@@ -136,12 +136,28 @@ pub fn run(command: &mut std::process::Command, limit: Option<Duration>, what: &
   run_noting(command, limit, what, |_| {})
 }
 
+/// `run`, of a child nothing of which goes on once it has ended: what it left running, in its
+/// process group or in a session of its own, is stopped with it.
+pub fn run_whole(command: &mut std::process::Command, limit: Option<Duration>, what: &str) -> Result<std::process::ExitStatus> {
+  run_as(command, limit, what, |_| {}, true)
+}
+
 /// `run`, telling `started` the child's process id once it is started.
 pub fn run_noting(
   command: &mut std::process::Command,
   limit: Option<Duration>,
   what: &str,
   started: impl FnOnce(u32),
+) -> Result<std::process::ExitStatus> {
+  run_as(command, limit, what, started, false)
+}
+
+fn run_as(
+  command: &mut std::process::Command,
+  limit: Option<Duration>,
+  what: &str,
+  started: impl FnOnce(u32),
+  whole: bool,
 ) -> Result<std::process::ExitStatus> {
   use std::os::unix::process::CommandExt;
   command.process_group(0);
@@ -217,7 +233,15 @@ pub fn run_noting(
     };
     // Told once the end has come, it signals nothing after it.
     let _ = watchdog.join();
+    if whole {
+      // SAFETY: as the watchdog's: the child has not been taken in, and the group is still its.
+      unsafe { libc::kill(-group, libc::SIGKILL) };
+    }
     let status = child.wait().map_err(|e| e.to_string())?;
+    if whole && !stopped {
+      // And what it started in a session of its own, which is this process's by now.
+      stop_new_children(&before);
+    }
     if stopped {
       stop_new_children(&before);
       return Err(format!("{what} did not finish in {} s and was stopped, with what it had started", limit.as_secs()));
@@ -328,6 +352,7 @@ fn stop_with_this_process() {
       if let Some((_, before)) = running.first() {
         stop_new_children(before);
       }
+      clean_up();
       // A lock this process took of another program's (Git's index), and holds: let go of, as the
       // one it was taken from lets go of it when interrupted (twenty-fifth round: a commit stopped
       // by SIGTERM a few milliseconds in left Git's index locked for every Git after it). Only
@@ -350,6 +375,24 @@ fn stop_with_this_process() {
       unsafe { libc::signal(signal, on_stop as *const () as libc::sighandler_t) };
     }
   });
+}
+
+/// A directory this process made for the time it runs, and what removes it.
+type Made = (std::path::PathBuf, fn(&std::path::Path));
+static REMOVE_ON_STOP: std::sync::Mutex<Option<Made>> = std::sync::Mutex::new(None);
+
+/// A signal or the command's own limit, from here on, has this removed before the process ends;
+/// or nothing, once it is removed.
+pub fn remove_on_stop(made: Option<Made>) {
+  stop_with_this_process();
+  *REMOVE_ON_STOP.lock().unwrap_or_else(|e| e.into_inner()) = made;
+}
+
+/// What the process made for its own time goes with it.
+fn clean_up() {
+  if let Some((made, remove)) = REMOVE_ON_STOP.lock().unwrap_or_else(|e| e.into_inner()).take() {
+    remove(&made);
+  }
 }
 
 /// A lock file this process holds, and what it says while it does: removed if a signal stops the
@@ -427,7 +470,7 @@ pub fn let_step_go() {
 
 /// Have orphans of this process's descendants come back to it (Linux), so that a limit reached can
 /// find them.
-fn adopt_orphans() {
+pub(crate) fn adopt_orphans() {
   #[cfg(target_os = "linux")]
   {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -452,6 +495,11 @@ fn children() -> Vec<i32> {
     }
   }
   out
+}
+
+/// Stop every child this process has, and theirs.
+pub(crate) fn stop_all_started() {
+  stop_new_children(&[]);
 }
 
 /// Stop the children this process has that it did not have `before`, and theirs as they come back
@@ -511,6 +559,7 @@ pub fn watch_the_clock(what: &str) {
     if let Some((_, before)) = running.first() {
       stop_new_children(before);
     }
+    clean_up();
     pause_at("stopping");
     std::process::exit(124);
   });

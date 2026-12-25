@@ -460,9 +460,31 @@ pub fn diff(store: &mut Store, a: Option<Id>, b: Option<Id>) -> Result<Vec<Chang
 /// change, however many files it has: it was put there as that directory,
 /// and is still exactly it.
 pub fn diff_keeping(store: &mut Store, a: Option<Id>, b: Option<Id>, whole: &HashSet<Id>) -> Result<Vec<Change>> {
-  fn go(store: &mut Store, a: Option<Id>, b: Option<Id>, whole: &HashSet<Id>, at: &mut Vec<u8>, out: &mut Vec<Change>) -> Result<()> {
+  diff_within(store, a, b, whole, usize::MAX)
+}
+
+/// `diff_keeping`, given up where the paths that differ come to more than `room` bytes: of trees
+/// somebody else made, a few small objects can name more paths than there is memory for.
+pub fn diff_within(store: &mut Store, a: Option<Id>, b: Option<Id>, whole: &HashSet<Id>, room: usize) -> Result<Vec<Change>> {
+  struct Out {
+    changes: Vec<Change>,
+    room: usize,
+  }
+  impl Out {
+    fn push(&mut self, change: Change) -> Result<()> {
+      self.room = self.room.checked_sub(change.0.len() + 64).ok_or("two trees differ in more paths than are looked at")?;
+      self.changes.push(change);
+      Ok(())
+    }
+  }
+  fn go(store: &mut Store, a: Option<Id>, b: Option<Id>, whole: &HashSet<Id>, at: &mut Vec<u8>, out: &mut Out) -> Result<()> {
     if a == b {
       return Ok(());
+    }
+    // No path is longer, with room for the directory a view is of: a tree that goes on was made
+    // to be gone through without end.
+    if at.len() > 2 * MAX_PATH {
+      return Err(format!("a tree is deeper than a path may be long ({MAX_PATH} bytes)"));
     }
     let mut load_or_empty = |id: Option<Id>| match id {
       Some(id) => load(store, &id),
@@ -483,12 +505,12 @@ pub fn diff_keeping(store: &mut Store, a: Option<Id>, b: Option<Id>, whole: &Has
       let dir_of = |e: Option<Entry>| e.filter(Entry::is_dir).map(|e| e.id);
       if let Some(kept) = n.filter(|e| e.is_dir() && whole.contains(&e.id)) {
         // Whatever was there, file or directory, this takes its place.
-        out.push((at.clone(), Some(kept)));
+        out.push((at.clone(), Some(kept)))?;
       } else {
         // A file that is gone or replaced by a directory is removed; one that appears or changed is set.
         match (o.filter(|e| !e.is_dir()), n.filter(|e| !e.is_dir())) {
-          (_, Some(file)) => out.push((at.clone(), Some(file))),
-          (Some(_), None) => out.push((at.clone(), None)),
+          (_, Some(file)) => out.push((at.clone(), Some(file)))?,
+          (Some(_), None) => out.push((at.clone(), None))?,
           (None, None) => {}
         }
         go(store, dir_of(o), dir_of(n), whole, at, out)?;
@@ -497,9 +519,9 @@ pub fn diff_keeping(store: &mut Store, a: Option<Id>, b: Option<Id>, whole: &Has
     }
     Ok(())
   }
-  let mut out = Vec::new();
+  let mut out = Out { changes: Vec::new(), room };
   go(store, a, b, whole, &mut Vec::new(), &mut out)?;
-  Ok(out)
+  Ok(out.changes)
 }
 
 /// `changes`, made on `root`, with every change to a whole directory opened

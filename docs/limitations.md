@@ -1741,25 +1741,61 @@
 
 ## Taking in another workspace's checkpoint (`nv take`)
 
-- The other workspace has to be on this machine: it is read where it is.
-  A checkpoint does not go through a server. A writer elsewhere pushes to a
-  ref of its own, and that is what is synced or checked there.
+- The other workspace has to be on this machine: it is read where it is, and
+  nothing in it is written. A checkpoint does not go through a server. A
+  writer elsewhere pushes to a ref of its own, and that is what is synced or
+  checked there.
 - What is taken in is committed under the name of whoever commits it here.
   Nothing says in the commit whose work it was.
-- What each took in is kept in `.nv/taken`, the last 32 of each workspace,
-  by the directory it was in: one that moved is met again by the commit both
-  have, and what it changed twice then meets itself and is refused.
-- A taking killed after the files were written and before it was noted is noted
-  by the next one, where the other workspace is still where it was.
-- Two that each took in a third's work at different times, and never each
-  other's, have only the commit in common for it: where the third changed a
-  line twice, the two meet there and the taking is refused, with nothing
-  touched. Taking from the third first settles it. `tools/take-random.py`
-  counts these.
+- What each took in is kept in `.nv/taken`, the last 32 of each other
+  workspace and 256 in all, and what is known of each state in `.nv/takings`.
+  What is older is forgotten: what it brought and the other changed since then
+  meets itself and is refused.
+- **What was put back uncommitted is taken again,** said each time
+  (`docs/agents.md` has why, and how to keep it out). Going back is by the
+  file: where one file loses what was taken and something of the writer's own
+  at once, all of it counts as put back, and the other workspace, taking this
+  one, keeps the file's lines as it has them and says so. After `nv restore`
+  to before a taking, what was taken comes again and one's own work that was
+  gone back from does not.
+- **Three or more workspaces may be refused where nobody disagrees.** Where a
+  third's work came to the two by ways that crossed, what they are merged from
+  is itself a merge, and where that has no one answer the taking is refused,
+  with nothing touched. Taking from the third first settles it.
+  `tools/take-random.py` counts these: about one taking in a thousand.
+- A fork of a workspace with edits no state has: neither can tell whose they
+  are. Changed on by either, they meet and are refused; a file among them that
+  is removed in the fork comes back at the next taking, said. `nv snapshot`
+  the workspace before forking it.
+- A renamed file is one removed and one made: a change the other made to it
+  under its old name is refused as changed there and removed here.
+- A workspace that has part of the tree (a view) needs its `nv.toml` in the
+  view, and a checkpoint that changes something outside the view is refused
+  whole.
+- An untracked file at a path that comes in is in the way, even with the very
+  bytes that come. Add it, or move it.
+- A file changed on both sides under a `filter` or `ident` is refused: the bytes merged would be those of the disk, not of the
+  commit. A file under `ident` that only the other changed arrives with
+  `$Id$` as the commit has it until Git next writes it.
+- An ignore rule that the checkpoint drops is dropped here too: a file it
+  covered (a `.env`) is then one more untracked file, and the next command
+  that records it all has it.
+- A file written while the copy is made is found before anything ran, and is
+  exit 2 ("take it again"); one written while the conditions run is exit 1.
+- The conditions have the environment the command was started in, `NV_TOKEN`
+  included, as `nv checkpoint`'s do, and what they print goes to a log of no
+  bounded size. The code they run is the other writer's.
+- A taking killed after the files were written and before it was noted is
+  noted by the next one. That run says what it finished and not the state from
+  before it, which is in `nv log`.
 - Conditions that name the workspace by its absolute path run on the
   workspace and not on the copy the two are tried in.
 - Where the file system has no clones, the copy is one of every byte of the
-  build output, as `nv fork` is.
+  build output, as `nv fork` is. One file that may not be read, ignored or
+  not, and there is no copy: it is named, and nothing is taken.
+- A file saved while it is written over is kept as a state, and said. What a
+  program writes, through a file it had open since before, after the taking
+  has ended goes to a file that is no longer there.
 
 ## Teams (mizchi/newvcs#98)
 

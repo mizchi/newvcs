@@ -370,9 +370,23 @@ fn clone_tree(from: &Path, to: &Path) -> std::io::Result<()> {
   } else {
     cp.arg("-Rp");
   }
+  cp.arg(from).arg(to);
+  copy_with(cp)
+}
+
+/// Run `cp`, and where it fails say what it said: one file it may not read is most of what it
+/// fails for, and "cp failed" does not say which.
+fn copy_with(mut cp: std::process::Command) -> std::io::Result<()> {
   ends_with_us(&mut cp);
-  let status = cp.arg(from).arg(to).status()?;
-  if status.success() { Ok(()) } else { Err(std::io::Error::other("cp failed")) }
+  let done = cp.stdin(std::process::Stdio::null()).output()?;
+  if done.status.success() {
+    return Ok(());
+  }
+  let said = String::from_utf8_lossy(&done.stderr);
+  let mut lines = said.lines().filter(|line| !line.trim().is_empty());
+  let first = lines.next().unwrap_or("cp failed").to_string();
+  let more = lines.count();
+  Err(std::io::Error::other(if more > 0 { format!("{first} (and {more} more)") } else { first }))
 }
 
 /// The store's files that are only ever appended to, and the indexes of them, which are replaced
@@ -436,10 +450,7 @@ fn clone_around_store(from: &Path, to: &Path) -> std::io::Result<()> {
     for some in names.chunks(256) {
       let mut cp = std::process::Command::new("cp");
       cp.args(["-R", "-P", "--preserve=mode,timestamps", "--reflink=auto", "--"]).args(some).arg(to);
-      ends_with_us(&mut cp);
-      if !cp.status()?.success() {
-        return Err(std::io::Error::other("cp failed"));
-      }
+      copy_with(cp)?;
     }
     Ok(())
   };
@@ -10740,7 +10751,7 @@ pub fn write_entries(
   let writing: std::collections::HashSet<&[u8]> = entries.iter().map(|(path, _)| path.as_slice()).collect();
   let filling = fill_made_way(store, &ws.root, &ws.load_index(), &|path| writing.contains(path))?;
   late.keep(store, ws, filling.displaced, |_| None)?;
-  late.say(command);
+  late.say(&format!("nv git {command}"));
   unfilled(ws, &filling.unwritten)?;
   Ok(())
 }
@@ -10782,12 +10793,18 @@ impl Late {
     for (at, aside) in displaced {
       let rel = at.strip_prefix(&ws.root).unwrap_or(&at).as_os_str().as_encoded_bytes().to_vec();
       if let Some(found) = set_aside_kept(store, &aside, looked(&rel), None)? {
-        self.kept = Some(keep_found(store, ws, crate::AUTHOR, self.kept.or(ws.head), &rel, found)?);
-        let said = String::from_utf8_lossy(&rel).into_owned();
-        if !self.paths.contains(&said) {
-          self.paths.push(said);
-        }
+        self.found(store, ws, &rel, found)?;
       }
+    }
+    Ok(())
+  }
+
+  /// Keep this, found at a path, on the last state kept.
+  fn found(&mut self, store: &mut Store, ws: &Workspace, rel: &[u8], found: Entry) -> Result<()> {
+    self.kept = Some(keep_found(store, ws, crate::AUTHOR, self.kept.or(ws.head), rel, found)?);
+    let said = String::from_utf8_lossy(rel).into_owned();
+    if !self.paths.contains(&said) {
+      self.paths.push(said);
     }
     Ok(())
   }
@@ -10795,7 +10812,7 @@ impl Late {
   fn say(&self, command: &str) {
     if let Some(state) = self.kept {
       eprintln!(
-        "nv: written to while `nv git {command}` wrote over them, after they were looked at: {}. What reached them then is in no file now: it is kept in state {} (`nv restore <dir> {}` goes to it)",
+        "nv: written to while `{command}` wrote over them, after they were looked at: {}. What reached them then is in no file now: it is kept in state {} (`nv restore <dir> {}` goes to it)",
         self.paths.join(", "),
         &hex(&state)[..12],
         &hex(&state)[..12]
@@ -11180,7 +11197,7 @@ fn make_move(store: &mut Store, ws: &mut Workspace, planned: &Move, resuming: bo
     }
   }
   late.keep(store, ws, filling.displaced, |_| None)?;
-  late.say(&planned.command);
+  late.say(&format!("nv git {}", planned.command));
   unfilled(ws, &filling.unwritten)?;
   if !kept.is_empty() {
     eprintln!("nv: changed since the {} was cut short, and left as they are: {}", planned.command, kept.join(", "));
@@ -11535,13 +11552,8 @@ pub fn hard_reset_blocked(
   Ok(shown_all(&blocking))
 }
 
-/// Make the workspace's files what `changes` say, on top of what it has.
-/// Refused, with nothing touched, if one of those files was changed here.
-pub fn apply_changes(store: &mut Store, ws: &Workspace, changes: &[Change]) -> Result<()> {
-  apply_into(store, ws, changes)?.save()
-}
-
-/// What `apply_changes` would do, as a move (to which the commit the workspace goes to is added).
+/// The workspace's files made what `changes` say, on top of what it has, as a move (to which the
+/// commit the workspace goes to is added). Refused if one of those files was changed here.
 ///
 /// `gone_is_unchanged`: a tracked file removed from disk is not a change in the way, as Git has it
 /// for a merge: there is nothing on disk to lose, and the file is written back.
@@ -11558,38 +11570,122 @@ pub fn apply_plan(store: &mut Store, ws: &Workspace, changes: &[Change], command
   Ok(Move { command: command.to_string(), files, ..Move::default() })
 }
 
-/// `apply_changes`, with the index left for the caller to save.
-fn apply_into(store: &mut Store, ws: &Workspace, changes: &[Change]) -> Result<Index> {
-  let changes = &applied(store, ws, changes, false)?;
-  write_changes(store, ws, changes)
-}
-
-/// Write the files of changes found to be writable (`applied`), and the index that knows them.
-fn write_changes(store: &mut Store, ws: &Workspace, changes: &[Change]) -> Result<Index> {
+/// Write the files of changes found to be writable (`applied`), and the index that knows them. Each
+/// is swapped in, and what is taken out of its path is kept where it is not what was looked at.
+fn write_changes(store: &mut Store, ws: &Workspace, changes: &[Change], command: &str) -> Result<Index> {
   let mut index = ws.load_index();
   let mut placed = Placed::default();
-  let mut eols = Eols::of_worktree(&ws.root);
-  let mut ways = Ways::default();
+  let mut over = Over::begin(ws);
   for (path, entry) in changes {
     // What is outside the view is the commit's, not the disk's: nothing there is written.
     if !in_view(&ws.prefixes, path, false) {
       continue;
     }
-    match entry {
-      Some(entry) => placed.add(path.clone(), place_as(store, &ws.root, path, *entry, &mut eols, None, &mut ways)?),
-      None => {
-        ways.forget();
-        unplace(&ws.root, path);
-        index.remove(path);
-      }
+    match over.put(store, ws, &index, path, *entry)? {
+      Some(indexed) => placed.add(path.clone(), indexed),
+      None => index.remove(path),
     }
     crate::limits::die_at("take-file");
   }
+  over.end(store, ws, &index, changes, &mut placed, command)?;
   placed.into_index(&mut index);
   Ok(index)
 }
 
-/// The changes `apply_changes` writes, file by file and what goes first, refused, with nothing
+/// Files written over what is in the workspace, one after another: each swapped in, and what comes
+/// out of its path kept as a state where it is not what was there when it was last looked at (a
+/// review of `nv take`: a file an editor saved in that window was written over, and was in no file
+/// and no state).
+struct Over {
+  eols: Eols,
+  ways: Ways,
+  late: Late,
+  _aside: SetAside,
+}
+
+impl Over {
+  fn begin(ws: &Workspace) -> Over {
+    made_way_begin();
+    Over { eols: Eols::of_worktree(&ws.root), ways: Ways::default(), late: Late::default(), _aside: SetAside::hold() }
+  }
+
+  /// The file at `path` becomes `entry`, or none.
+  fn put(&mut self, store: &mut Store, ws: &Workspace, index: &Index, path: &[u8], entry: Option<Entry>) -> Result<Option<Indexed>> {
+    // Read before it is asked whether it was saved since the look: the other way about, one saved
+    // between the two is what is then compared with, and is taken for what was looked at.
+    let looked = Over::looked(ws, path);
+    crate::limits::pause_at("take-looked");
+    // One saved since the look is kept as it is.
+    match saved_since_looked(store, ws, index, path, &mut self.eols)? {
+      Since::Same => {}
+      Since::Saved(found) => self.late.found(store, ws, path, found)?,
+      Since::Unread => {
+        return Err(format!(
+          "{} was changed while files were written here, and may not be read: nothing to keep it as, so it is not written over",
+          String::from_utf8_lossy(path)
+        ));
+      }
+    }
+    self.put_seen(store, ws, index, path, looked, entry)
+  }
+
+  /// The file at a path, byte for byte, whatever the rules of line endings make of it.
+  fn looked(ws: &Workspace, path: &[u8]) -> Option<Entry> {
+    let full = ws.root.join(to_path(path));
+    match link_on_the_way(&ws.root, path) {
+      Some(_) => None,
+      None => std::fs::symlink_metadata(&full)
+        .ok()
+        .filter(|meta| meta.is_file() || meta.file_type().is_symlink())
+        .and_then(|meta| read_content(&full, &meta).ok())
+        .map(|(mode, bytes)| Entry { mode, id: object_id(Kind::Blob, &bytes) }),
+    }
+  }
+
+  /// The same, where the caller found, after `looked` was read, that nothing at the path is to be
+  /// kept: what comes out of it is kept where it is not that.
+  fn put_seen(
+    &mut self,
+    store: &mut Store,
+    ws: &Workspace,
+    index: &Index,
+    path: &[u8],
+    looked: Option<Entry>,
+    entry: Option<Entry>,
+  ) -> Result<Option<Indexed>> {
+    let full = ws.root.join(to_path(path));
+    placing(&ws.root, "take-placing")?;
+    let (written, displaced) = match entry {
+      Some(entry) => {
+        let (eols, ways) = (&mut self.eols, &mut self.ways);
+        let (written, displaced) = swapping(|| place_as(store, &ws.root, path, entry, eols, None, ways));
+        (written.map(Some), displaced)
+      }
+      None => {
+        self.ways.forget();
+        let (_, aside) = unplace_setting_aside(&ws.root, path);
+        (Ok(None), aside.map(|aside| (full, aside)).into_iter().collect())
+      }
+    };
+    self.late.keep(store, ws, displaced, |rel| if rel == path { looked } else { index.get(rel).map(|known| known.entry) })?;
+    written
+  }
+
+  /// Each directory made where a link stood is given all the workspace had under it that was not
+  /// written here (`fill_made_way`), and what was kept is said.
+  fn end(mut self, store: &mut Store, ws: &Workspace, index: &Index, changes: &[Change], placed: &mut Placed, command: &str) -> Result<()> {
+    let own: std::collections::HashSet<&[u8]> = changes.iter().map(|(path, _)| path.as_slice()).collect();
+    let filling = fill_made_way(store, &ws.root, index, &|path| own.contains(path))?;
+    for (file, indexed) in filling.placed {
+      placed.add(file, indexed);
+    }
+    self.late.keep(store, ws, filling.displaced, |_| None)?;
+    self.late.say(&format!("nv {command}"));
+    unfilled(ws, &filling.unwritten)
+  }
+}
+
+/// The changes to write, file by file and what goes first, refused, with nothing
 /// touched, where a file was changed here or something untracked is in the way.
 fn applied(store: &mut Store, ws: &Workspace, changes: &[Change], gone_is_unchanged: bool) -> Result<Vec<Change>> {
   // A change to a whole directory is, on disk, the files that differ.
@@ -11654,7 +11750,7 @@ pub fn take_changes(store: &mut Store, ws: &mut Workspace, changes: Vec<Change>,
   // next commit published as ordinary files, the link not written down).
   let before = ws.head.map_or("-".to_string(), |head| hex(&head));
   crate::write_durable(&taking(ws), format!("{} {before} {}\n", hex(&id), hex(command.as_bytes())))?;
-  let mut index = write_changes(store, ws, &written)?;
+  let mut index = write_changes(store, ws, &written, command)?;
   ws.log("snapshot", &id)?;
   ws.head = Some(id);
   ws.save()?;
@@ -11724,18 +11820,19 @@ pub fn finish_taking(store: &mut Store, ws: &mut Workspace) -> Result<bool> {
       crate::manifest::diff(store, from, to)?.into_iter().filter(|(path, _)| in_view(&ws.prefixes, path, false)).collect();
     let mut index = ws.load_index();
     let mut placed = Placed::default();
-    let mut eols = Eols::of_worktree(&ws.root);
-    let mut ways = Ways::default();
+    let mut over = Over::begin(ws);
     let mut kept = Vec::new();
-    for (path, entry) in removals_first(changes) {
+    let changes = removals_first(changes);
+    for (path, entry) in &changes {
+      let (path, entry) = (path.clone(), *entry);
       let after = entry.map(|entry| (entry.mode, entry.id));
-      if on_disk_is(store, ws, &mut eols, &path, after)? {
+      if on_disk_is(store, ws, &mut over.eols, &path, after)? {
         match entry {
           // Written before the kill: what it is, the next look says.
           Some(entry) => index.insert(path, Indexed { entry, size: 0, mtime: 0, ctime: 0 }),
           None => {
             unplace_left(&ws.root, &path);
-            ways.forget();
+            over.ways.forget();
             index.remove(&path);
           }
         }
@@ -11747,20 +11844,19 @@ pub fn finish_taking(store: &mut Store, ws: &mut Workspace) -> Result<bool> {
         None => None,
       };
       // But what was written in it since is, and it stays, with the directory it is in.
+      let looked = Over::looked(ws, &path);
       let written_in = entry.is_some_and(|e| e.mode != MODE_GITLINK) && holds_a_file(&ws.root.join(to_path(&path)));
-      if written_in || !on_disk_is(store, ws, &mut eols, &path, before)? {
+      if written_in || !on_disk_is(store, ws, &mut over.eols, &path, before)? {
         kept.push(String::from_utf8_lossy(&path).into_owned());
         continue;
       }
-      match entry {
-        Some(entry) => placed.add(path.clone(), place_as(store, &ws.root, &path, entry, &mut eols, None, &mut ways)?),
-        None => {
-          ways.forget();
-          unplace(&ws.root, &path);
-          index.remove(&path);
-        }
+      match over.put_seen(store, ws, &index, &path, looked, entry)? {
+        Some(indexed) => placed.add(path.clone(), indexed),
+        None => index.remove(&path),
       }
     }
+    let command = taken_half(ws).unwrap_or_default();
+    over.end(store, ws, &index, &changes, &mut placed, &command)?;
     if !kept.is_empty() {
       eprintln!(
         "nv: changed since the `nv {}` was cut short, and left as they are: {}",
@@ -12043,12 +12139,7 @@ fn fork_as(from: &Path, to: &Path, check: &dyn Fn(&Workspace) -> Result<()>, sta
     if std::fs::symlink_metadata(beside).is_ok_and(|meta| meta.is_dir())
       && std::fs::symlink_metadata(&says).is_ok_and(|meta| meta.is_file())
     {
-      let files = beside.join("files");
-      // Its modes were copied with it, and may not let it be removed.
-      if std::fs::symlink_metadata(&files).is_ok() {
-        let _ = std::process::Command::new("chmod").arg("-R").arg("u+rwx").arg(&files).status();
-        let _ = std::fs::remove_dir_all(&files);
-      }
+      remove_copied(&beside.join("files"));
       // The note last: killed here, what is left still says what it is.
       let _ = std::fs::remove_file(&says);
     }
@@ -12068,6 +12159,10 @@ fn fork_as(from: &Path, to: &Path, check: &dyn Fn(&Workspace) -> Result<()>, sta
   let made = std::fs::write(beside.join(FORKING), format!("a fork of {}\n", from.display()))
     .map_err(|e| format!("cannot write {}: {e}", beside.join(FORKING).display()))
     .and_then(|()| fork_into(from, &opened, &beside.join("files"), check))
+    .and_then(|()| match stays {
+      true => Ok(()),
+      false => crate::write_whole(&beside.join("files").join(META).join(TRYING), format!("a copy of {}\n", from.display())),
+    })
     .and_then(|()| {
       crate::limits::die_at("fork-made");
       if std::fs::symlink_metadata(to).is_ok() {
@@ -12102,8 +12197,38 @@ fn log_at(root: &Path, what: &str, ids: &[Id]) -> Result<()> {
   crate::append_whole(&mut file, record.as_bytes()).map_err(|e| e.to_string())
 }
 
+/// Remove a directory that was copied, whatever modes were copied with it: only the directories
+/// are given modes that let it, because a file in it may be one with a name outside as well (a
+/// review of `nv take`: `chmod -R` changed the modes of the store's logs, which a fork has as the
+/// same files, and of what a build had linked in from its cache). No link is followed.
+pub(crate) fn remove_copied(dir: &Path) {
+  if !std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()) {
+    return;
+  }
+  if std::fs::remove_dir_all(dir).is_ok() {
+    return;
+  }
+  let mut within = vec![dir.to_path_buf()];
+  while let Some(at) = within.pop() {
+    let Ok(meta) = std::fs::symlink_metadata(&at) else { continue };
+    if meta.permissions().mode() & 0o700 != 0o700 {
+      let _ = std::fs::set_permissions(&at, std::fs::Permissions::from_mode(meta.permissions().mode() | 0o700));
+    }
+    for entry in std::fs::read_dir(&at).into_iter().flatten().flatten() {
+      if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+        within.push(entry.path());
+      }
+    }
+  }
+  let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Where a fork is being made: a note of it in the directory beside the target the copy is made in.
 pub(crate) const FORKING: &str = "forking";
+
+/// What says, in its `.nv`, that a workspace is a copy something is tried in (`fork_to_try`), held
+/// by the process that tries it.
+pub(crate) const TRYING: &str = "trying";
 
 /// `fork`'s copy of `from`, made at `to`, which is not there yet, and made a workspace.
 fn fork_into(from: &Path, opened: &Workspace, to: &Path, check: &dyn Fn(&Workspace) -> Result<()>) -> Result<()> {

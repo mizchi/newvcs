@@ -5964,6 +5964,11 @@ const NV_NAMES: &[&str] = &[
   "rules-doubt",
   "settling",
   "taking",
+  "taken",
+  "takings",
+  "take-pending",
+  "trying",
+  "checks",
   "undoing",
   "writing",
   "aside",
@@ -6257,6 +6262,22 @@ fn ask_git_given(root: &Path, args: &[&str], input: &[u8]) -> Result<Option<Vec<
   let _ = std::fs::remove_file(&ask);
   let _ = std::fs::remove_file(&answer);
   Ok(ran?.success().then_some(answered))
+}
+
+/// Whether Git takes these bytes of a file for `kept`, what it has of it: put through what the
+/// path's attributes ask for on the way in (a clean filter, `ident`), they are the same. `false`
+/// where no Git shares the directory, or it does not say.
+pub(crate) fn same_to_git(root: &Path, path: &[u8], bytes: &[u8], kept: &[u8]) -> Result<bool> {
+  use sha1::{Digest, Sha1};
+  let Ok(named) = std::str::from_utf8(path) else { return Ok(false) };
+  if !shared(root) {
+    return Ok(false);
+  }
+  let Some(oid) = ask_git_given(root, &["hash-object", "--path", named, "--stdin"], bytes)? else { return Ok(false) };
+  let mut h = Sha1::new();
+  h.update(format!("blob {}\0", kept.len()).as_bytes());
+  h.update(kept);
+  Ok(String::from_utf8_lossy(&oid).trim() == hex(h.finalize().as_slice()))
 }
 
 /// Where `.nv` goes, whole, when nv is taken out: into Git's directory, so that a kill after the

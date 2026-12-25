@@ -36,6 +36,7 @@ pub mod renames;
 pub mod safe;
 pub mod store;
 pub mod take;
+mod taken;
 pub mod team;
 pub mod textdiff;
 pub mod union;
@@ -210,6 +211,21 @@ pub fn write_synced(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> Result<(
 pub fn write_durable(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> Result<()> {
   write_synced(path, bytes)?;
   sync_dir(path.parent().unwrap_or(std::path::Path::new("."))).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+/// Text somebody else wrote, for a terminal: what would move the cursor, take back what was
+/// printed, or turn the order of what is read around is written out as an escape.
+pub fn visible(text: &str) -> String {
+  let mut out = String::with_capacity(text.len());
+  for c in text.chars() {
+    let turns = matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}');
+    if c.is_control() || turns {
+      out.extend(c.escape_default());
+    } else {
+      out.push(c);
+    }
+  }
+  out
 }
 
 /// A name for a ref, as the server holds it (`refOk` in `server/src/commit.ts`): a name Git can

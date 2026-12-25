@@ -734,6 +734,12 @@ before the files are). Both binaries on the same files later that day, medians
 of seven taken in turns: 554 ms before the change and 529 after, 16 and 16
 with nothing new there: within the noise, on a slower hour of the machine.
 
+After the hundred and second round, which had it keep what is known of each state taken in and ask
+the files what is left of it, the same way and on the same kind of machine: 510 ms with the binary
+the round reviewed and 465 after, 15 and 15 with nothing new there. With forty takings behind it, 464
+to 493 ms and 17 to 19; with forty takings and a thousand snapshots of the workspace, 499 to 524 ms
+and 33 to 36: the log is read whole. The notes were then 212 KB.
+
 ## Diffs as Git chooses them
 
 `nv git show`, `diff`, `log -p` and `blame` used a Myers diff of nv's own for

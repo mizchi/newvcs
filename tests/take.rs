@@ -185,10 +185,11 @@ fn two_that_take_from_each_other_do_not_meet_themselves() {
   edit("theirs", 2, "t4");
   ok(&dir, "$NV take mine theirs 2>&1");
   holds("mine", "t4 m4");
-  // Put back there, what was taken from here is put back here too.
+  // Put back there and not committed so, what was taken from here is only not there.
   edit("theirs", 9, "9");
-  let (code, said) = code_of(&dir, "$NV take mine theirs 2>&1");
-  assert!(code == 2 && said.contains("a.txt"), "changed here since, and put back there: {said}");
+  let said = ok(&dir, "$NV take mine theirs 2>&1");
+  assert!(said.contains("put back there since, not committed so: a.txt"), "{said}");
+  holds("mine", "t4 m4");
   // By way of a third: what the first already brought does not meet the second's own next.
   let dir = two("third");
   ok(&dir, "$NV fork mine third");
@@ -463,4 +464,361 @@ fn what_was_taken_in_early_meets_itself_at_the_ref() {
     ok(&dir, &format!("$NV commit {second} last 2>&1 && $NV push {second} 2>&1 && $NV sync {first} 2>&1"));
     assert_eq!(files(&dir, "mine"), files(&dir, "theirs"), "{first} first");
   }
+}
+
+/// Workspaces `a`, `b`, ... of one history, each with `f` of twenty lines and `g` of five.
+fn several(name: &str, of: &[&str]) -> PathBuf {
+  let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("take-{name}"));
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(dir.join("p")).unwrap();
+  std::fs::write(dir.join("p/nv.toml"), "[checks.t]\nrun = \"true\"\n").unwrap();
+  ok(&dir, "cd p && $NV git init -q -b main . && seq 1 20 > f && seq 1 5 > g && $NV git add -A && $NV git commit -q -m base");
+  for name in of {
+    ok(&dir, &format!("$NV fork p {name}"));
+  }
+  dir
+}
+
+/// The same beside Git: each a repository of its own.
+fn several_beside_git(name: &str, of: &[&str]) -> PathBuf {
+  let dir = several(name, &[]);
+  ok(&dir, "rm -rf p/.nv && cd p && git init -q -b main . && git add -A && git commit -q -m base && $NV adopt .");
+  for name in of {
+    ok(&dir, &format!("$NV fork p {name}"));
+  }
+  dir
+}
+
+fn line(dir: &Path, of: &str, n: usize) -> String {
+  ok(dir, &format!("sed -n {n}p {of}"))
+}
+
+/// A second later, or the same work recorded in two workspaces is one state.
+const LATER: &str = "sleep 1.1";
+
+#[test]
+fn a_line_its_writer_took_back_stays_out_by_whatever_way_it_comes() {
+  let dir = several("back", &["a", "b", "c"]);
+  ok(&dir, &format!("sed -i 's/^5$/five/' c/f && $NV checkpoint c 2>&1 && {LATER}"));
+  ok(&dir, "sed -i 's/^10$/aa/' a/f && $NV take a c 2>&1");
+  ok(&dir, &format!("sed -i 's/^five$/5/' c/f && $NV checkpoint c 2>&1 && {LATER}"));
+  ok(&dir, "sed -i 's/^15$/bb/' b/f && $NV take b c 2>&1");
+  ok(&dir, "$NV checkpoint a 2>&1 && $NV take b a 2>&1");
+  assert_eq!((line(&dir, "b/f", 5), line(&dir, "b/f", 10), line(&dir, "b/f", 15)), ("5".into(), "aa".into(), "bb".into()));
+  ok(&dir, "$NV checkpoint b 2>&1 && $NV take c b 2>&1");
+  assert_eq!(line(&dir, "c/f", 5), "5");
+}
+
+#[test]
+fn two_that_took_the_same_checkpoint_merge_from_it() {
+  let dir = several("same", &["a", "b", "c"]);
+  ok(&dir, &format!("sed -i 's/^5$/five/; s/^15$/fifteen/' a/f && $NV checkpoint a 2>&1 && echo c > c/c && {LATER}"));
+  ok(&dir, "$NV take b a 2>&1 && $NV take c a 2>&1");
+  // One goes on with a line, the other takes another out.
+  ok(&dir, "sed -i 's/^five$/fuenf/' b/f && $NV checkpoint b 2>&1");
+  ok(&dir, "sed -i 's/^fifteen$/15/' c/f && $NV checkpoint c 2>&1");
+  ok(&dir, "$NV take b c 2>&1 && $NV checkpoint b 2>&1 && $NV take c b 2>&1");
+  for of in ["b/f", "c/f"] {
+    assert_eq!((line(&dir, of, 5), line(&dir, of, 15)), ("fuenf".into(), "15".into()), "{of}");
+  }
+}
+
+#[test]
+fn work_goes_round_through_three_without_meeting_itself() {
+  let dir = several_beside_git("round", &["a", "b", "c"]);
+  for round in 1..=3 {
+    for (n, (of, from)) in [("a", "c"), ("b", "a"), ("c", "b")].into_iter().enumerate() {
+      let at = 4 * n + 2;
+      ok(&dir, &format!("sed -i '{at}s/.*/{of} {round}/' {of}/f && $NV checkpoint {of} 2>&1"));
+      if round > 1 || of != "a" {
+        ok(&dir, &format!("$NV take {of} {from} 2>&1 && $NV checkpoint {of} 2>&1"));
+      }
+    }
+  }
+  assert_eq!((line(&dir, "c/f", 2), line(&dir, "c/f", 6), line(&dir, "c/f", 10)), ("a 3".into(), "b 3".into(), "c 3".into()));
+}
+
+/// Put back and not committed so, as `git reset --hard` and `git stash` do it, is nothing anybody
+/// meant for the other's work: it comes again, and nothing of it is taken from its writer. Taken
+/// out of a commit that had it, it stays out.
+#[test]
+fn what_was_put_back_is_taken_again_and_what_was_committed_out_is_not() {
+  let dir = several_beside_git("reset", &["a", "b"]);
+  ok(&dir, &format!("sed -i 's/^5$/five/' b/f && echo new > b/new && $NV checkpoint b 2>&1 && {LATER} && $NV take a b 2>&1"));
+  ok(&dir, "git -C a stash -q -u && sed -i 's/^5$/5 by a/' a/g && $NV checkpoint a 2>&1");
+  let said = ok(&dir, "$NV take b a 2>&1");
+  assert!(said.contains("put back there since, not committed so: f, new"), "{said}");
+  assert_eq!((line(&dir, "b/f", 5), line(&dir, "b/new", 1), line(&dir, "b/g", 5)), ("five".into(), "new".into(), "5 by a".into()));
+  let said = ok(&dir, "$NV take a b 2>&1");
+  assert!(said.contains("taken in before, put back since"), "{said}");
+  assert_eq!((line(&dir, "a/f", 5), line(&dir, "a/new", 1)), ("five".into(), "new".into()));
+  // Committed, by Git itself, and then taken out.
+  ok(&dir, "cd a && git add -A && git commit -qm with && sed -i 's/^five$/5/' f && rm new && git commit -qam without");
+  ok(&dir, "sed -i 's/^15$/more/' b/f && $NV checkpoint b 2>&1 && $NV take a b 2>&1");
+  assert_eq!((line(&dir, "a/f", 5), line(&dir, "a/f", 15)), ("5".into(), "more".into()));
+  assert!(!dir.join("a/new").exists());
+  ok(&dir, "$NV checkpoint a 2>&1 && $NV take b a 2>&1");
+  assert_eq!(line(&dir, "b/f", 5), "5");
+  assert!(!dir.join("b/new").exists());
+}
+
+/// What a workspace wrote itself, and took in again from one that had it from there, is its own to
+/// take out.
+#[test]
+fn its_own_line_come_back_to_a_writer_is_still_its_own() {
+  let dir = several("own", &["a", "b"]);
+  ok(&dir, &format!("sed -i 's/^5$/five/' b/f && $NV checkpoint b 2>&1 && {LATER} && $NV take a b 2>&1 && $NV checkpoint a 2>&1"));
+  ok(&dir, "$NV take b a 2>&1 && sed -i 's/^five$/5/' b/f && $NV checkpoint b 2>&1 && $NV take a b 2>&1");
+  assert_eq!(line(&dir, "a/f", 5), "5");
+}
+
+/// Two whose work is all in the other: neither is what the other is to be merged from less of.
+#[test]
+fn two_that_each_have_all_of_the_other_merge_from_that() {
+  let dir = several("each", &["a", "b"]);
+  ok(&dir, &format!("sed -i 's/^5$/five/' b/f && $NV checkpoint b 2>&1 && {LATER} && $NV take a b 2>&1 && $NV checkpoint a 2>&1"));
+  ok(&dir, "$NV take b a 2>&1 && $NV take a b 2>&1");
+  ok(&dir, "sed -i 's/^five$/fuenf/' b/f && $NV take b a 2>&1 && $NV checkpoint b 2>&1 && $NV take a b 2>&1");
+  assert_eq!(line(&dir, "a/f", 5), "fuenf");
+}
+
+#[test]
+fn going_back_undoes_a_taking_whatever_is_recorded_after_it() {
+  for then in ["checkpoint a", "commit a gone-back"] {
+    let dir = several(&format!("restore-{}", &then[..4]), &["a", "b"]);
+    ok(&dir, &format!("sed -i 's/^1$/one/' a/f && sed -i 's/^5$/five/' b/f && $NV checkpoint b 2>&1 && {LATER}"));
+    let said = ok(&dir, "$NV take a b 2>&1");
+    let id = said.split("nv restore a ").nth(1).unwrap().split('`').next().unwrap().to_string();
+    ok(&dir, &format!("$NV restore a {id} 2>&1 && $NV {then} 2>&1"));
+    assert_eq!(line(&dir, "a/f", 5), "5");
+    ok(&dir, "$NV checkpoint a 2>&1 && $NV take b a 2>&1");
+    assert_eq!(line(&dir, "b/f", 5), "five", "after {then}: its writer lost it");
+    ok(&dir, "$NV take a b 2>&1");
+    assert_eq!(line(&dir, "a/f", 5), "five", "after {then}");
+  }
+}
+
+/// Gone back, and the same line written otherwise: what comes by a third meets it, and is not said
+/// to be in.
+#[test]
+fn another_line_in_the_place_of_one_undone_is_not_it() {
+  let dir = several("instead", &["a", "b", "c"]);
+  ok(&dir, &format!("$NV mark a before && sed -i 's/^5$/five/' b/f && $NV checkpoint b 2>&1 && {LATER}"));
+  ok(&dir, "$NV take c b 2>&1 && $NV checkpoint c 2>&1 && $NV take a b 2>&1");
+  ok(&dir, "$NV restore a before 2>&1 && sed -i 's/^5$/cinq/' a/f");
+  let (code, said) = code_of(&dir, "$NV take a c 2>&1");
+  assert!(code == 2 && said.contains("the same lines changed in both"), "{code} {said}");
+  assert_eq!(line(&dir, "a/f", 5), "cinq");
+}
+
+/// And where the writer went back themselves, that is what is taken, once it is checked.
+#[test]
+fn a_writer_who_went_back_is_followed() {
+  let dir = several("gone", &["a", "b"]);
+  ok(&dir, &format!("$NV mark b before && sed -i 's/^5$/five/' b/f && $NV checkpoint b 2>&1 && {LATER} && $NV take a b 2>&1"));
+  ok(&dir, "$NV restore b before 2>&1");
+  let was = ok(&dir, "cat a/f");
+  let (code, said) = code_of(&dir, "$NV take a b 2>&1");
+  assert!(code == 2 && said.contains("has gone back from its last checkpoint") && said.contains("nv checkpoint"), "{code} {said}");
+  assert_eq!(ok(&dir, "cat a/f"), was);
+  ok(&dir, "$NV checkpoint b 2>&1 && $NV take a b 2>&1");
+  assert_eq!(line(&dir, "a/f", 5), "5");
+}
+
+/// A directory removed, and another workspace made under its name: what the first gave is no work
+/// of the second's to take back.
+#[test]
+fn a_workspace_made_again_under_a_name_is_another() {
+  let dir = several("again", &["a", "b"]);
+  ok(&dir, "sed -i 's/^5$/five/' b/f && echo new > b/new && $NV checkpoint b 2>&1 && $NV take a b 2>&1");
+  ok(&dir, "rm -rf b && $NV fork p b && sed -i 's/^15$/more/' b/f && $NV checkpoint b 2>&1 && $NV take a b 2>&1");
+  assert_eq!((line(&dir, "a/f", 5), line(&dir, "a/f", 15), line(&dir, "a/new", 1)), ("five".into(), "more".into(), "new".into()));
+}
+
+#[test]
+fn a_commit_made_with_git_is_no_reason_to_forget() {
+  let dir = several_beside_git("commit", &["a", "b"]);
+  ok(&dir, "sed -i 's/^5$/five/' b/f && $NV checkpoint b 2>&1 && $NV take a b 2>&1 && git -C a commit -qam with");
+  ok(&dir, "sed -i 's/^five$/fuenf/' b/f && $NV checkpoint b 2>&1 && $NV take a b 2>&1");
+  assert_eq!(line(&dir, "a/f", 5), "fuenf");
+  // Both on a commit of Git's that nv has not been told of: a checkpoint stands on it.
+  ok(&dir, "git -C b commit -qam b && git -C a reset -q --hard && git -C a pull -q --no-rebase --no-edit -X theirs ../b main");
+  ok(&dir, "git -C b pull -q ../a main && sed -i 's/^fuenf$/cinq/' b/f && $NV checkpoint b 2>&1 && $NV take a b 2>&1");
+  assert_eq!(line(&dir, "a/f", 5), "cinq");
+}
+
+/// A checkpoint on a commit Git made is in the log by its mark alone: it is what the two have in
+/// common all the same.
+#[test]
+fn a_checkpoint_of_a_commit_of_gits_is_one_the_workspace_was_at() {
+  let dir = several_beside_git("marked", &["a", "b"]);
+  ok(&dir, "sed -i 's/^5$/five/' a/f && git -C a commit -qam five && $NV checkpoint a 2>&1");
+  ok(&dir, "$NV take b a 2>&1 && echo b > b/b && $NV checkpoint b 2>&1");
+  ok(&dir, "sed -i 's/^five$/cinq/' a/f && $NV take a b 2>&1");
+  assert_eq!((line(&dir, "a/f", 5), line(&dir, "a/b", 1)), ("cinq".into(), "b".into()));
+}
+
+#[test]
+fn in_the_middle_of_a_merge_of_gits_nothing_is_taken_in() {
+  let dir = several_beside_git("merge", &["a", "b"]);
+  ok(&dir, "echo x > b/x && $NV checkpoint b 2>&1");
+  ok(
+    &dir,
+    "cd a && git checkout -qb side && sed -i 's/^5$/side/' f && git commit -qam side && git checkout -q main && sed -i 's/^5$/main/' f && git commit -qam main && ! git merge -q side",
+  );
+  let (code, said) = code_of(&dir, "$NV take a b 2>&1");
+  assert!(code == 2 && said.contains("Git is in the middle of"), "{code} {said}");
+  assert!(!dir.join("a/x").exists());
+  ok(&dir, "git -C a merge --abort && $NV take a b 2>&1");
+  assert_eq!(line(&dir, "a/x", 1), "x");
+}
+
+/// A file Git writes otherwise than it keeps it is changed by nobody for that.
+#[test]
+fn a_file_under_ident_or_a_filter_is_as_the_commit_has_it() {
+  for (name, rule) in [("ident", "ident"), ("filter", "filter=up")] {
+    let dir = several_beside_git(&format!("rule-{name}"), &[]);
+    ok(&dir, "cd p && rm -rf .nv && git config filter.up.clean 'tr A-Z a-z' && git config filter.up.smudge 'tr a-z A-Z'");
+    ok(
+      &dir,
+      &format!(
+        "cd p && (echo '$Id$'; echo one; seq 2 20) > v.c && echo '*.c {rule}' > .gitattributes && git add -A && git commit -qm rule && rm v.c && git checkout -q v.c && $NV adopt . 2>&1"
+      ),
+    );
+    ok(&dir, "$NV fork p a && $NV fork p b && cp b/v.c v.c && rm b/v.c && $NV checkpoint b 2>&1 && $NV take a b --try 2>&1");
+    // Beside the line that is written otherwise.
+    ok(&dir, "sed 's/^one$/first/; s/^ONE$/FIRST/' v.c > b/v.c && $NV checkpoint b 2>&1 && $NV take a b 2>&1");
+    assert_eq!(ok(&dir, "cat a/v.c"), ok(&dir, "cat b/v.c"), "{name}");
+  }
+}
+
+/// A file saved while the two are being put here is the writer's, wherever in it the save falls.
+#[test]
+fn a_file_saved_while_it_is_written_is_kept() {
+  // Between the two looks at it before it is written over, and between the last and the writing.
+  for point in ["take-looked", "take-placing"] {
+    saved_while_written(point);
+  }
+}
+
+fn saved_while_written(point: &str) {
+  let dir = several(&format!("saved-{point}"), &["a", "b"]);
+  ok(&dir, "sed -i 's/^5$/five/' b/f && $NV checkpoint b 2>&1");
+  let taking = format!("(NV_PAUSE_AT={point} $NV take a b > said 2>&1; echo $? > code) & sleep");
+  // The point is reached some time after the start: a save every 20 ms, and each has to be somewhere.
+  let (_, said) = code_of(
+    &dir,
+    &format!(
+      "{taking} 0.01; while ! [ -e a/.nv/take-pending ] && ! [ -e code ]; do sleep 0.01; done; for i in $(seq 1 200); do echo \"save $i\" >> a/f; [ -e code ] && break; sleep 0.02; done; wait; echo $i; cat said"
+    ),
+  );
+  let saves: usize = said.lines().next().unwrap().trim().parse().unwrap();
+  assert!(saves > 10, "{said}");
+  let mut held = ok(&dir, "cat a/f");
+  for id in ok(&dir, "$NV log a | awk '{print $3}' | sort -u").lines() {
+    let (code, text) =
+      code_of(&dir, &format!("rm -rf at && $NV fork a at >/dev/null 2>&1 && $NV restore at {id} >/dev/null 2>&1 && cat at/f"));
+    if code == 0 {
+      held.push('\n');
+      held.push_str(&text);
+    }
+  }
+  for n in 1..=saves {
+    assert!(held.lines().any(|line| line == format!("save {n}")), "save {n} is nowhere ({point}):\n{said}");
+  }
+}
+
+/// Killed between two files, and the one not written yet edited: what the other has of it is not
+/// in, and is not taken for it.
+#[test]
+fn an_edit_to_a_file_a_killed_taking_had_not_written_leaves_the_others_to_be_taken() {
+  let dir = several("half", &["a", "b"]);
+  ok(&dir, &format!("sed -i 's/^5$/five/' b/f && sed -i 's/^1$/one/' b/g && $NV checkpoint b 2>&1 && {LATER}"));
+  // Two files are written in the copy first.
+  let (code, _) = code_of(&dir, "NV_DIE_AT=take-file:3 $NV take a b 2>&1");
+  assert_ne!(code, 0);
+  assert_ne!(line(&dir, "a/f", 5) == "5", line(&dir, "a/g", 1) == "1", "one of the two is written");
+  let left = if line(&dir, "a/f", 5) == "5" { ("f", 15, 5, "five") } else { ("g", 5, 1, "one") };
+  ok(&dir, &format!("sed -i '{}s/.*/mine/' a/{}", left.1, left.0));
+  ok(&dir, "$NV take a b 2>&1");
+  let of = format!("a/{}", left.0);
+  assert_eq!((line(&dir, &of, left.1), line(&dir, &of, left.2)), ("mine".into(), left.3.into()));
+  ok(&dir, "$NV checkpoint a 2>&1 && $NV take b a 2>&1");
+  assert_eq!((line(&dir, "b/f", 5), line(&dir, "b/g", 1)), ("five".into(), "one".into()));
+}
+
+/// The other workspace is only read, and read as what somebody else may have written.
+#[test]
+fn nothing_of_the_others_is_written_or_waited_for() {
+  let sum = "(cd b && find . -type f | LC_ALL=C sort | xargs sha256sum; ls -lR --time-style=full-iso .nv | grep -v ^total)";
+  let dir = several("read", &["a", "o"]);
+  // Of its own, not sharing the files of the store.
+  ok(&dir, "cp -r o b && rm -rf o && echo new > b/new && $NV checkpoint b 2>&1 && rm b/.nv/store/roots.map && cp -r b was");
+  let was = ok(&dir, sum);
+  ok(&dir, "$NV take a b --try 2>&1 && $NV take a b 2>&1");
+  assert_eq!(ok(&dir, sum), was);
+  for note in ["oplog", "checks/passed", "taken", "store/objects.idx", "store/roots.map"] {
+    let fresh = "rm -rf a b && $NV fork p a && cp -r was b";
+    ok(&dir, &format!("{fresh} && rm -f b/.nv/{note} && mkfifo b/.nv/{note}"));
+    let (code, said) = code_of(&dir, "NV_TIMEOUT=20 $NV take a b 2>&1");
+    assert!(code == 0 || code == 2 && said.contains("is no file"), "{note}: {code} {said}");
+    ok(&dir, &format!("{fresh} && seq 1 9 > precious && rm -f b/.nv/{note} && ln -s ../../../precious b/.nv/{note} && cp precious kept"));
+    code_of(&dir, "NV_TIMEOUT=20 $NV take a b 2>&1");
+    ok(&dir, "cmp precious kept");
+  }
+  // A cache of trees that is wrong: they are worked out from the commits.
+  ok(&dir, "rm -rf a b && $NV fork p a && $NV fork p o && cp -r o b && rm -rf o && echo new > b/new && $NV checkpoint b 2>&1");
+  ok(&dir, "perl -e 'open F,\"+<\",\"b/.nv/store/roots.map\"; seek F,-33,2; print F \"\\0\"x33'");
+  ok(&dir, "$NV take a b 2>&1");
+  assert_eq!(ok(&dir, "ls a | tr '\\n' ' '"), "f g new nv.toml");
+}
+
+/// What the conditions leave behind goes with the copy, and nothing outside it is touched.
+#[test]
+fn the_copy_goes_whole_and_takes_nothing_with_it() {
+  let dir = several("copy", &["a", "b"]);
+  ok(&dir, "echo build/ > a/.gitignore && echo x > b/x && $NV checkpoint b 2>&1 && echo c > cached && chmod 444 cached");
+  std::fs::write(
+    dir.join("a/nv.toml"),
+    "[checks.t]\nrun = \"mkdir build && ln ../cached build/cached && chmod 500 build; (while sleep 0.1; do echo x >> ../ran; done) >/dev/null 2>&1 & sleep 0.3\"\n",
+  )
+  .unwrap();
+  ok(&dir, "$NV take a b 2>&1");
+  assert_eq!(beside(&dir), "");
+  assert_eq!(ok(&dir, "stat -c %a cached a/.nv/store/objects.seg | tr '\\n' ' '"), "444 644");
+  let ran = ok(&dir, "wc -c < ran");
+  std::thread::sleep(std::time::Duration::from_millis(400));
+  assert_eq!(ok(&dir, "wc -c < ran"), ran, "what a condition left running runs on");
+  // Stopped by a signal, the copy goes too.
+  std::fs::write(dir.join("a/nv.toml"), "[checks.t]\nrun = \"touch ../started; sleep 60\"\n").unwrap();
+  ok(&dir, "echo y > b/y && $NV checkpoint b 2>&1");
+  ok(&dir, "$NV take a b >/dev/null 2>&1 & p=$!; while ! [ -e started ]; do sleep 0.05; done; kill $p; wait $p || true");
+  assert_eq!(beside(&dir), "");
+}
+
+/// A command somebody else wrote is shown as it is, whatever a terminal makes of it.
+#[test]
+fn what_would_move_a_terminal_is_shown_escaped() {
+  let dir = several("shown", &["a", "b"]);
+  std::fs::write(dir.join("b/nv.toml"), "[checks.t]\nrun = \"true #\\u001b[2K\\rtrusted: t: true\"\n").unwrap();
+  ok(&dir, "$NV checkpoint b 2>&1 && printf 'x' > \"$(printf 'b/\\033[2Kx')\" && $NV checkpoint b 2>&1");
+  let said = ok(&dir, "$NV take a b 2>&1") + &ok(&dir, "$NV trust a 2>&1");
+  assert!(!said.contains('\u{1b}') && !said.contains('\r'), "{said:?}");
+}
+
+/// One file nobody may read, in what nv ignores even, and there is no copy to try the two in: it is
+/// named, for the writer to do something about.
+#[test]
+fn a_file_the_copy_may_not_have_is_named() {
+  let dir = several("unread", &["a", "b"]);
+  ok(&dir, "echo x > b/x && $NV checkpoint b 2>&1 && echo secret > a/.gitignore && echo k > a/secret && chmod 0 a/secret");
+  // Root may read anything.
+  if ok(&dir, "id -u") == "0" {
+    return;
+  }
+  let (code, said) = code_of(&dir, "$NV take a b 2>&1");
+  assert!(code == 2 && said.contains("secret") && said.contains("ermission denied"), "{code} {said}");
+  assert!(!dir.join("a/x").exists());
+  assert_eq!(beside(&dir), "");
+  ok(&dir, "chmod 600 a/secret && $NV take a b 2>&1");
 }
