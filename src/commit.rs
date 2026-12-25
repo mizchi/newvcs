@@ -242,10 +242,13 @@ impl Commit {
       };
       // A commit may have come from anyone. Its paths will be written by whoever takes it in.
       if !crate::manifest::path_ok(&path) {
-        return Err(format!("a commit names `{}`, which is not a path a tree may have", String::from_utf8_lossy(&path)));
+        return Err(format!(
+          "a commit names `{}`, which is not a path a tree may have",
+          String::from_utf8_lossy(&crate::gitcli::quoted(&path, false))
+        ));
       }
       if entry.is_some_and(|entry| !crate::manifest::mode_ok(entry.mode)) {
-        return Err(format!("a commit gives `{}` a mode no file has", String::from_utf8_lossy(&path)));
+        return Err(format!("a commit gives `{}` a mode no file has", String::from_utf8_lossy(&crate::gitcli::quoted(&path, false))));
       }
       if entry.is_some_and(|entry| !crate::manifest::gitlink_ok(entry.mode, &entry.id)) {
         return Err(format!("a commit names another repository's commit at `{}` by more than its Git id", String::from_utf8_lossy(&path)));

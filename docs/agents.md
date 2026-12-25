@@ -557,7 +557,10 @@ to before it, in … ms
   `.nv/checks/take/<pid>/<name>.log` until the next `nv take`.
 - **Changes that meet are refused, with nothing run** (exit 2), naming the
   files. A sync leaves both versions to settle, because the ref has to be
-  caught up with; nobody has to take a checkpoint in.
+  caught up with; nobody has to take a checkpoint in. The message says what
+  met in each file. Leave it until both are committed, or make those files the
+  other's (yours are kept: `nv snapshot` first), take, and make your change
+  again on top.
 - **The conditions are this workspace's**, as its files declare them, not
   the other's. An `nv.toml` that comes in with the checkpoint is held until
   `nv trust`, as one from a server is. The other writer's *code* does run,
@@ -570,8 +573,33 @@ to before it, in … ms
 - **Again, later.** The next checkpoint is merged from the one taken before,
   so a line the other changed twice does not meet itself. The same holds
   for two that take from each other, and for work that came by way of a
-  third (`limitations.md` has where it does not). `nv restore` to a state
-  from before a taking undoes that taking, and the next brings all of it.
+  third (`limitations.md` has where it does not).
+- **What was taken in and put back comes again,** with a message that names
+  the files, whether `nv restore`, `git reset --hard`, `git stash` or an
+  editor put it back: from the files alone, giving it up for now and not
+  wanting it look the same, and the one that is wrong to guess would take the
+  other writer's work out of their own files at their next taking. To keep it
+  out, commit with it in and then commit without it: that says so, and is
+  followed by everybody. Part of it taken out is an edit like any other.
+- **What the other writer took back goes.** A line they wrote and took out
+  themselves is taken out here, and in whoever has it from here.
+- **What is yours leaves your files only for a reason.** Where the other had a
+  change of this workspace's and has it no more, that takes it out here only if
+  a commit of theirs says so, if they had written it themselves, or if they put
+  something new in its place. A `git checkout`, `git stash` or `nv restore` of
+  theirs is none of these: what is here stays, and the message names the files.
+  To have a change of another's taken out of their files, commit without it.
+- **Gone back is not checked.** Where they went back with `nv restore` since their last
+  checkpoint, the taking is refused until they have run `nv checkpoint`: what
+  they stand on now was not checked.
+- **Record before forking.** `nv snapshot` a workspace with edits before
+  `nv fork` of it where the two will take from each other: an edit no state
+  has is in both, and neither can tell whose it was.
+- **Take once more just before merging.** Work taken in early and committed
+  here is in two commits, and where its writer went on with the same lines a
+  `git merge` or `nv sync` of the finished branches meets itself. After one
+  more `nv take` and a commit, the two sides have the same lines, and it does
+  not.
 - **Commits of the ref come by the ref.** Where the checkpoint stands on
   commits this workspace does not have, `nv sync` is asked for first.
 

@@ -1741,25 +1741,110 @@
 
 ## Taking in another workspace's checkpoint (`nv take`)
 
-- The other workspace has to be on this machine: it is read where it is.
-  A checkpoint does not go through a server. A writer elsewhere pushes to a
-  ref of its own, and that is what is synced or checked there.
+- The other workspace has to be on this machine: it is read where it is, and
+  nothing in it is written. A checkpoint does not go through a server. A
+  writer elsewhere pushes to a ref of its own, and that is what is synced or
+  checked there.
 - What is taken in is committed under the name of whoever commits it here.
   Nothing says in the commit whose work it was.
-- What each took in is kept in `.nv/taken`, the last 32 of each workspace,
-  by the directory it was in: one that moved is met again by the commit both
-  have, and what it changed twice then meets itself and is refused.
-- A taking killed after the files were written and before it was noted is noted
-  by the next one, where the other workspace is still where it was.
-- Two that each took in a third's work at different times, and never each
-  other's, have only the commit in common for it: where the third changed a
-  line twice, the two meet there and the taking is refused, with nothing
-  touched. Taking from the third first settles it. `tools/take-random.py`
-  counts these.
+- What each took in is kept in `.nv/taken`, the last 32 of each other
+  workspace and 256 in all, and what is known of each state in `.nv/takings`.
+  What is older is forgotten: what it brought and the other changed since then
+  meets itself and is refused.
+- **What was put back uncommitted is taken again,** said each time
+  (`docs/agents.md` has why, and how to keep it out). Going back is by the
+  file: where one file loses what was taken and something of the writer's own
+  at once, all of it counts as put back, and the other workspace, taking this
+  one, keeps the file's lines as it has them and says so. An edit made to the
+  very lines that were just put back, before nv looked, is not told from the
+  putting back, and the taking brings the other's over it or is refused. After `nv restore`
+  to before a taking, what was taken comes again and one's own work that was
+  gone back from does not.
+- **Three or more workspaces may be refused where nobody disagrees.** Where a
+  third's work came to the two by ways that crossed, what they are merged from
+  is itself a merge, and where that has no one answer the taking is refused,
+  with nothing touched. Taking from the third first settles it. How often that
+  is depends on what they write: writers who each keep to lines of their own
+  met it 5 times in 26,000 takings (`tools/take-random.py`), writers who edit
+  the same lines, stash and rename in 41 of 913.
+- **In doubt a change stays.** What this workspace has and the other had is
+  taken out here only for a reason (`docs/agents.md`), so that a line, a file
+  or a mode may stay that both writers thought gone, or the taking be refused.
+  The message names the files.
+- **`git commit --amend`, `git reset` and `git rebase` do not say that something
+  is to go.** A line of one's own committed and then amended away, or a commit
+  of it dropped, comes back from whoever has it. A new commit without the line
+  is what says so. And of a taken change that was gone on with, an amended
+  commit of it is a second change to the same lines: refused.
+- **A line put in on one side, and changed by the other together with the lines
+  beside it,** is refused in both directions as the same lines changed in both.
+  Commit both and settle it with `nv sync` or `git merge`.
+- **A path that went from a file to a directory and back** on one side may be
+  refused as a directory in one and a file in the other.
+- **To remove something is not settled by copying.** After a refusal where one
+  side removed a line or a file, copying the other's over one's own and removing
+  it again meets them again until the removal is committed.
+- **A third writer's work that comes by Git to one and by a taking to the
+  other is two changes, as far as nv can tell.** A commit does not say whose
+  uncommitted work is in it. Where B took A's line in and committed it, C
+  pulled that commit with Git, and A has taken the line out since, A gets it
+  back on taking C, or C keeps it on taking A. Among workspaces that take from
+  each other only with `nv take`, or that exchange only commits, this does
+  not happen.
+- **A file settled by copying the other's over it is that file,** without what
+  a third had in it here before. The message of the refusal says to copy the
+  file and make one's change again on top: that is true of what was taken in
+  from others too, and whoever takes this checkpoint gets the file without it.
+- **What is put back is told from each file.** A later version that took a file
+  out which was not here changes nothing here, and so is not put back with the
+  rest: an earlier version that has the file does not bring it.
+- A checkpoint is what its writer had then. What they threw away since with
+  `git reset --hard` or an editor, and have not checked again, comes with it;
+  only `nv restore` is seen for what it is, and refused.
+- To rename or remove a file that was only taken in, uncommitted, is to put it
+  back: it comes again. Commit it first.
+- Two changes in one place, both taken back here, may be refused at the next
+  taking as the same lines changed in both. Nothing is touched.
+- A fork of a workspace with edits no state has: neither can tell whose they
+  are. Changed on by either, they meet and are refused; a file among them that
+  is removed in the fork comes back at the next taking, said. `nv snapshot`
+  the workspace before forking it.
+- A renamed file is one removed and one made: a change the other made to it
+  under its old name is refused as changed there and removed here.
+- A workspace that has part of the tree (a view) needs its `nv.toml` in the
+  view, and a checkpoint that changes something outside the view is refused
+  whole.
+- An untracked file at a path that comes in is in the way, even with the very
+  bytes that come. Add it, or move it.
+- A file changed on both sides under a `filter` or `ident` is refused: the bytes merged would be those of the disk, not of the
+  commit. A file under `ident` that only the other changed arrives with
+  `$Id$` as the commit has it until Git next writes it.
+- An ignore rule that the checkpoint drops is dropped here too: a file it
+  covered (a `.env`) is then one more untracked file, and the next command
+  that records it all has it.
+- A file written while the copy is made is found before anything ran, and is
+  exit 2 ("take it again"); one written while the conditions run is exit 1.
+- The conditions have the environment the command was started in, `NV_TOKEN`
+  included, as `nv checkpoint`'s do, and what they print goes to a log of no
+  bounded size. The code they run is the other writer's.
+- A taking killed after the files were written and before it was noted is
+  noted by the next one. That run says what it finished and not the state from
+  before it, which is in `nv log`.
 - Conditions that name the workspace by its absolute path run on the
   workspace and not on the copy the two are tried in.
 - Where the file system has no clones, the copy is one of every byte of the
-  build output, as `nv fork` is.
+  build output, as `nv fork` is. One file that may not be read, ignored or
+  not, and there is no copy: it is named, and nothing is taken.
+- A taking killed while it wrote is finished by the next one. Where a file it
+  was to write was changed here since, what it had written is put back instead
+  and it is taken anew, and where Git made a commit since, it is given up and
+  the files stay as they are. Both are said.
+- A file saved while it is written over is kept as a state, and said. What a
+  program writes through a file it had open since before goes, from when the
+  new file is in its place, to one that is no longer there: that may be while
+  the taking still runs, and nothing says so. An editor that writes a new file
+  and renames it, as most do, is not one of these; a program that appends to
+  a log is, and a log is better left out (`.gitignore`).
 
 ## Teams (mizchi/newvcs#98)
 

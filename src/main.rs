@@ -1484,9 +1484,9 @@ fn run(args: &[String]) -> Result<()> {
           eprintln!("{}, the last checkpoint of {there}, is not taken in, and nothing here was touched: {why}", hex(&state));
           exit(1);
         }
-        Taken::Passed { state, run, paths, before, held } => {
+        Taken::Passed { state, run, files: listed, before, held } => {
           eprint!("{}", run.said());
-          let files = if paths == 1 { "1 file".to_string() } else { format!("{paths} files") };
+          let files = counted(listed.len(), "file");
           match before {
             None => println!(
               "{}, the last checkpoint of {there}, passes every condition here with what is here ({files}), and is not taken in (`--try`), in {:.1} ms",
@@ -1500,6 +1500,13 @@ fn run(args: &[String]) -> Result<()> {
               hex(&before),
               ms(started)
             ),
+          }
+          const NAMED: usize = 50;
+          for (how, path) in listed.iter().take(NAMED) {
+            println!("{how} {path}");
+          }
+          if listed.len() > NAMED {
+            println!("and {} more", listed.len() - NAMED);
           }
           if let Some(held) = held {
             eprintln!("nv: {held}");

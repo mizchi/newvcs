@@ -734,6 +734,27 @@ before the files are). Both binaries on the same files later that day, medians
 of seven taken in turns: 554 ms before the change and 529 after, 16 and 16
 with nothing new there: within the noise, on a slower hour of the machine.
 
+Since the second pass of that review the two are merged from the versions of
+each file (`src/versions.rs`). Medians of seven, taken in turns with the
+binary from before: 402 ms against 397, and 14 against 13 with nothing new
+there. After 40 takings one with nothing new takes 16 ms, and after 1,000
+snapshots more 27 ms: every state since the two last had a commit in common is
+looked at. What is noted of those 40 is 212 KB on disk.
+
+After the hundred and second round, which had it keep what is known of each state taken in and ask
+the files what is left of it, the same way and on the same kind of machine: 510 ms with the binary
+the round reviewed and 465 after, 15 and 15 with nothing new there. With forty takings behind it, 464
+to 493 ms and 17 to 19; with forty takings and a thousand snapshots of the workspace, 499 to 524 ms
+and 33 to 36: the log is read whole. The notes were then 212 KB.
+
+After the third pass of that round, which has a taking ask of each change of this workspace's that
+the other has no more why it went (`src/warrant.rs`), the medians of seven were 510 ms, and 507 with
+the binary from before, 16 and 18 with nothing new there, on a slow hour of the machine; behind forty
+takings 460 to 553 and 17 to 19, and behind those and a thousand snapshots 505 to 541 and 30 to 31.
+One file of 5,000 lines with twenty takings in it and a thousand states since had been the slow case:
+4.7 s with nothing new there, and 9.3 s for the other to take it. Lines are looked up by hash now,
+and it is 190 to 219 ms and 428 to 447.
+
 ## Diffs as Git chooses them
 
 `nv git show`, `diff`, `log -p` and `blame` used a Myers diff of nv's own for
