@@ -581,6 +581,9 @@ to before it, in … ms
   other writer's work out of their own files at their next taking. To keep it
   out, commit with it in and then commit without it: that says so, and is
   followed by everybody. Part of it taken out is an edit like any other.
+  What a fork began with that was in no commit is as what was taken in: put
+  back in the fork (to begin from the commit, say), it comes with the next
+  taking.
 - **What the other writer took back goes.** A line they wrote and took out
   themselves is taken out here, and in whoever has it from here.
 - **What is yours leaves your files only for a reason.** Where the other had a

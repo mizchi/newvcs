@@ -9425,6 +9425,39 @@ was a file, a directory and a file again, are refused; a removal is not settled 
 `nv take` stays outside the safe range: the rule is that a review finds nothing that loses work, and
 none of the three was that.
 
+**What the third pass left open.** Its one new failure among the second reviewer's seeds, and what a
+reader of the pull request had pointed at, gone through one by one. Each of these was fixed with a test
+that failed first:
+
+- **A checkpoint taken in, gone back from and taken in again within a second was noted once.** The two
+  states have one id, which has whole seconds in it, and the second taking was not written down: what
+  went with it looked like something this writer had taken out, and what its own writer did next was
+  "in already". A taking is told by where in the log it is, too. That was the failure.
+- **What a fork began with, uncommitted, and put back was "in already",** with nothing of it there. It
+  comes again, as what was taken in does.
+- **A workspace that recorded while another read it was read half before and half after.** Its log said
+  a state it did not yet stand on, and it was noted as one gone back from that. Nothing was found that
+  this lost. It is read again.
+- **Two takings into one workspace at once: the one that ended first let go of the other's note,** and
+  a line taken in then and changed by its writer since could meet itself.
+- **A tracked file in a directory that could not be looked in was taken for one that is gone,** while
+  the files were written. It is an error, and the taking is finished later.
+- **What was kept of a file saved while the files were written was not said where a later file stopped
+  the taking.** The same for `nv git` commands that write files.
+- A note of a taking with no tree to be read is no note, where it was one of a state with no files; and
+  `HEAD` of the other's repository is followed to a branch in it only.
+- **A line that came by a merge of Git's and was committed out again came back,** where nv had looked
+  at neither: the file was as nv had last seen it, and the commits between were not asked. The same the
+  other way: its own writer's commit without it was "in already" where the other had it. What the
+  commits between changed is asked about now. Found by making the failing seeds smaller.
+
+Of 40 of the second reviewer's seeds with Git and stashes, 25 pass, and 24 with the binary from before.
+Sixteen failing ones, of these and others, were made smaller. Twelve still have a `git switch`, a
+`git reset` or an amended commit among their few steps, which say nothing of the line that is gone with
+them (`docs/limitations.md`); not each was followed to its end. Two are errors of the tester's own, one
+has its model behind what was taken, and one is refused as the same lines changed in both.
+`tools/take-random.py`, 240 new seeds and some 2,900 takings, finds nothing.
+
 ## The open issues, gone through
 
 No round of review: the known problems written down as issues, taken one by one with two testers.

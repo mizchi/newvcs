@@ -1771,9 +1771,10 @@
   taken out here only for a reason (`docs/agents.md`), so that a line, a file
   or a mode may stay that both writers thought gone, or the taking be refused.
   The message names the files.
-- **`git commit --amend`, `git reset` and `git rebase` do not say that something
-  is to go.** A line of one's own committed and then amended away, or a commit
-  of it dropped, comes back from whoever has it. A new commit without the line
+- **`git commit --amend`, `git reset`, `git rebase` and `git switch` do not say
+  that something is to go.** A line of one's own committed and then amended away,
+  or a commit of it dropped or left for an earlier one, stays with whoever has it
+  and comes back from them. A new commit without the line
   is what says so. And of a taken change that was gone on with, an amended
   commit of it is a second change to the same lines: refused.
 - **A line put in on one side, and changed by the other together with the lines
@@ -1824,6 +1825,10 @@
   that records it all has it.
 - A file written while the copy is made is found before anything ran, and is
   exit 2 ("take it again"); one written while the conditions run is exit 1.
+- **On macOS a process that a condition leaves running in a session of its own
+  goes on after it.** Linux gives such a process to nv, which stops it; macOS
+  gives it to the system. What stays in the condition's process group is stopped
+  on both. The same holds for a merge driver.
 - The conditions have the environment the command was started in, `NV_TOKEN`
   included, as `nv checkpoint`'s do, and what they print goes to a log of no
   bounded size. The code they run is the other writer's.

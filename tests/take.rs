@@ -1707,22 +1707,52 @@ fn what_a_commit_of_gits_took_out_just_before_a_taking_was_its_writers() {
 /// comes, was not removed: the taking says so and is half done, and is finished once it may be.
 #[test]
 fn a_file_that_cannot_be_removed_is_not_said_to_be() {
-  let dir = several("unremovable", &["a"]);
-  ok(&dir, "mkdir a/d && echo x > a/d/x && echo y > a/d/y && $NV commit a more 2>&1 && $NV fork a b 2>&1 && rm b/d/x");
+  // One that may not be written, and one that may not even be looked in.
+  for mode in ["555", "000"] {
+    let dir = several(&format!("unremovable-{mode}"), &["a"]);
+    ok(&dir, "mkdir a/d && echo x > a/d/x && echo y > a/d/y && $NV commit a more 2>&1 && $NV fork a b 2>&1 && rm b/d/x");
+    checkpoint(&dir, "b");
+    // Root may write anywhere.
+    if ok(&dir, "id -u") == "0" {
+      return;
+    }
+    ok(
+      &dir,
+      &format!(
+        "(NV_PAUSE_AT=take-looked $NV take a b > said 2>&1; echo $? > code) & \
+         until [ -e a/.nv/taking ] || [ -e code ]; do sleep 0.02; done; sleep 0.5; chmod {mode} a/d; wait; chmod 755 a/d"
+      ),
+    );
+    let said = ok(&dir, "cat code said");
+    assert!(said.starts_with('2') && said.contains("d/x"), "{mode}: {said}");
+    assert!(dir.join("a/d/x").exists(), "{mode}");
+    ok(&dir, "$NV take a b 2>&1");
+    assert_eq!(ok(&dir, "ls a/d"), "y", "{mode}");
+  }
+}
+
+/// What was saved over while the files were written is kept, and where that is said, though a later
+/// file stops the taking.
+#[test]
+fn what_was_kept_is_said_where_a_later_file_stops_the_taking() {
+  let dir = several("kept-said", &["a"]);
+  ok(&dir, "mkdir a/z && echo z > a/z/z && $NV commit a more 2>&1 && $NV fork a b 2>&1 && echo b > b/f && echo b > b/z/z");
   checkpoint(&dir, "b");
-  // Root may write anywhere.
   if ok(&dir, "id -u") == "0" {
     return;
   }
   ok(
     &dir,
     "(NV_PAUSE_AT=take-looked $NV take a b > said 2>&1; echo $? > code) & \
-     until [ -e a/.nv/taking ] || [ -e code ]; do sleep 0.02; done; sleep 0.5; chmod 555 a/d; wait; chmod 755 a/d",
+     until [ -e a/.nv/taking ] || [ -e code ]; do sleep 0.02; done; sleep 0.5; echo saved > a/f; chmod 555 a/z; wait; chmod 755 a/z",
   );
   let said = ok(&dir, "cat code said");
-  assert!(said.starts_with('2') && said.contains("cannot remove d/x"), "{said}");
+  let kept =
+    said.split("(`nv restore <dir> ").nth(1).and_then(|rest| rest.split('`').next()).unwrap_or_else(|| panic!("{said}")).to_string();
+  assert!(said.starts_with('2') && said.contains("Part of it is written"), "{said}");
   ok(&dir, "$NV take a b 2>&1");
-  assert_eq!(ok(&dir, "ls a/d"), "y");
+  assert_eq!(ok(&dir, "cat a/f a/z/z"), "b\nb");
+  assert_eq!(ok(&dir, &format!("$NV restore a {kept} 2>&1 > /dev/null; cat a/f")), "saved");
 }
 
 /// A link put in the place of an empty directory while that makes way: what is beyond it stays.
@@ -1738,4 +1768,158 @@ fn an_empty_directory_made_a_link_as_it_makes_way_is_not_followed() {
   );
   assert!(dir.join("away/child").exists(), "it was not in time: {}", ok(&dir, "cat said"));
   assert!(dir.join("outside/child").exists(), "{}", ok(&dir, "cat said"));
+}
+
+/// Taken in, put back and taken in again within a second is two takings, and one state by its id:
+/// the line that went with the second went with a taking, and was not taken out by its writer.
+#[test]
+fn a_taking_that_comes_to_a_state_there_was_is_noted_where_it_was_made() {
+  let dir = several_beside_git("twice", &["b"]);
+  edit(&dir, "b/f", &[(10, "first")]);
+  checkpoint(&dir, "b");
+  ok(&dir, "$NV fork b a 2>&1 && git -C a add -A && git -C a commit -qm first");
+  takes(&dir, "a", "b");
+  edit(&dir, "a/f", &[(10, "second")]);
+  checkpoint(&dir, "a");
+  let next_second = "s=$(date +%s); while [ $(date +%s) = $s ]; do sleep 0.02; done";
+  ok(&dir, &format!("{next_second}; $NV take b a 2>&1 && $NV restore b checkpoint-t 2>&1 && $NV take b a 2>&1"));
+  assert_eq!(line(&dir, "b/f", 10), "second");
+  edit(&dir, "a/f", &[(10, "first")]);
+  checkpoint(&dir, "a");
+  takes(&dir, "b", "a");
+  assert_eq!(line(&dir, "b/f", 10), "first");
+}
+
+/// Work not committed that a fork began with is as what was taken in: put back in the fork, it is
+/// not "in already", and comes again, said. Committed with it in and then without it, it stays out.
+#[test]
+fn what_a_fork_began_with_and_put_back_comes_again() {
+  for (n, back) in
+    ["$NV restore a base", "git -C a add -A && git -C a reset -q --hard", "cp p/f a/f && rm a/n && $NV snapshot a"].iter().enumerate()
+  {
+    let dir = several_beside_git(&format!("fork-back-{n}"), &["b"]);
+    edit(&dir, "b/f", &[(10, "ten")]);
+    ok(&dir, "echo n > b/n");
+    checkpoint(&dir, "b");
+    ok(&dir, "$NV fork b a 2>&1");
+    checkpoint(&dir, "a");
+    ok(&dir, &format!("{back} 2>&1"));
+    checkpoint(&dir, "a");
+    // Its writer keeps it.
+    takes(&dir, "b", "a");
+    assert_eq!(ok(&dir, "sed -n 10p b/f; cat b/n"), "ten\nn", "{back}");
+    let said = takes(&dir, "a", "b");
+    assert!(said.contains("taken in before, put back since"), "{back}: {said}");
+    assert_eq!(ok(&dir, "sed -n 10p a/f; cat a/n"), "ten\nn", "{back}");
+    ok(&dir, "git -C a add -A && git -C a commit -qm with && cp p/f a/f && rm a/n && git -C a add -A && git -C a commit -qm without");
+    checkpoint(&dir, "a");
+    assert!(takes(&dir, "a", "b").contains("in already"), "{back}");
+    takes(&dir, "b", "a");
+    assert_eq!(ok(&dir, "sed -n 10p b/f; ls b"), "10\nf\ng\nnv.toml", "{back}");
+  }
+}
+
+/// Another's workspace is read without its lock, and may be recording: a state is said in its log
+/// first, and then is where it stands. Read in between, the one before was taken for one gone back
+/// to since.
+#[test]
+fn another_that_records_while_it_is_read_is_read_as_it_was_or_is() {
+  // It records between the two readings here; and it is read while it is between the two there.
+  let meets = [
+    "NV_PAUSE_AT=take-other-opened $NV take a b > said 2>&1 & sleep 0.5; $NV snapshot b; wait",
+    "NV_PAUSE_AT=snapshot-logged $NV snapshot b > said 2>&1 & sleep 0.5; $NV take a b; wait",
+  ];
+  for (n, meet) in meets.iter().enumerate() {
+    let dir = several(&format!("recording-{n}"), &["a", "b", "c"]);
+    edit(&dir, "b/f", &[(3, "three")]);
+    checkpoint(&dir, "b");
+    edit(&dir, "b/f", &[(9, "nine")]);
+    ok(&dir, meet);
+    ok(&dir, "$NV take c b 2>&1");
+    // What is noted of it is what one that came later read.
+    let noted = |of: &str| ok(&dir, &format!("cat {of}/.nv/takings/*"));
+    assert_eq!(noted("a"), noted("c"), "{meet}");
+  }
+}
+
+/// Two takings into one workspace at once: what the one has noted of what it is about to bring is
+/// not let go of by the other, which ends first.
+#[test]
+fn two_takings_at_once_keep_what_each_noted() {
+  let dir = several("at-once", &[]);
+  // The conditions take as long as what is taken in says.
+  std::fs::write(dir.join("p/nv.toml"), "[checks.t]\nrun = \"sleep $(cat wait 2>/dev/null || echo 0)\"\n").unwrap();
+  ok(&dir, "$NV commit p slow 2>&1 && for of in a b c; do $NV fork p $of; done");
+  edit(&dir, "b/f", &[(5, "one")]);
+  ok(&dir, "echo 2 > b/wait");
+  checkpoint(&dir, "b");
+  ok(&dir, "touch c/f && echo x > c/x && $NV snapshot c && rm c/x");
+  checkpoint(&dir, "c");
+  ok(&dir, "$NV take a b > said 2>&1 & sleep 1; $NV take a c 2>&1; wait; cat said");
+  assert_eq!(line(&dir, "a/f", 5), "one");
+  let noted = ok(&dir, "cut -d' ' -f2 a/.nv/taken | sort");
+  assert_eq!((noted.lines().count(), noted), (2, ok(&dir, "ls a/.nv/takings | sort")));
+  edit(&dir, "b/f", &[(5, "two")]);
+  ok(&dir, "echo 0 > b/wait");
+  checkpoint(&dir, "b");
+  takes(&dir, "a", "b");
+  assert_eq!(line(&dir, "a/f", 5), "two");
+}
+
+/// Killed once its state is in the log and before the workspace is said to be at it, and a file of
+/// it made another since: it is put back, and comes whole the next time.
+#[test]
+fn a_taking_killed_between_the_log_and_the_head_comes_again() {
+  let dir = several("logged", &["a", "b"]);
+  edit(&dir, "b/f", &[(5, "five")]);
+  ok(&dir, "echo n > b/n");
+  checkpoint(&dir, "b");
+  code_of(&dir, "NV_DIE_AT=take-logged:2 $NV take a b 2>&1");
+  assert!(dir.join("a/.nv/taking").exists());
+  edit(&dir, "a/g", &[(2, "mine")]);
+  ok(&dir, "echo mine > a/n");
+  let (_, said) = code_of(&dir, "$NV take a b 2>&1");
+  assert!(said.contains("put back"), "{said}");
+  ok(&dir, "rm a/n");
+  takes(&dir, "a", "b");
+  assert_eq!(ok(&dir, "sed -n 5p a/f; cat a/n; sed -n 2p a/g"), "five\nn\nmine");
+}
+
+/// A line that came by a merge of Git's and was taken out by the next commit, both before nv looked
+/// again: the file is as it was when nv last saw it, and it is the commit that says so.
+#[test]
+fn what_came_by_a_merge_and_was_committed_out_stays_out_where_nv_saw_neither() {
+  for changed_here in [false, true] {
+    let dir = several_beside_git(&format!("merged-out-{changed_here}"), &["a", "b"]);
+    ok(&dir, "perl -pi -e 's/^15$/15\\nof-b/' b/f && git -C b commit -qam of-b");
+    if changed_here {
+      edit(&dir, "a/f", &[(3, "of-a")]);
+    }
+    ok(&dir, "echo a > a/own && $NV commit a own 2>&1");
+    ok(&dir, "git -C a pull -q --no-rebase --no-edit ../b main 2>&1 && grep of-b a/f");
+    ok(&dir, "perl -ni -e 'print unless /of-b/' a/f && git -C a commit -qam without && git -C a diff --quiet HEAD~2 -- f");
+    checkpoint(&dir, "a");
+    checkpoint(&dir, "b");
+    assert!(takes(&dir, "a", "b").contains("in already"), "{changed_here}");
+    assert_eq!(ok(&dir, "grep -c of-b a/f || true"), "0", "{changed_here}");
+    // It was meant, and its writer has it so.
+    takes(&dir, "b", "a");
+    assert_eq!(ok(&dir, "grep -c of-b b/f || true; cat b/own"), "0\na", "{changed_here}");
+  }
+}
+
+/// The same, by the writer of the line, who had taken in from the other before.
+#[test]
+fn what_was_committed_and_committed_out_again_goes_where_nv_saw_neither() {
+  let dir = several_beside_git("out-again", &["a", "b"]);
+  for of in ["a", "b"] {
+    checkpoint(&dir, of);
+  }
+  takes(&dir, "a", "b");
+  takes(&dir, "b", "a");
+  ok(&dir, "perl -pi -e 's/^15$/15\\nof-b/' b/f && git -C b commit -qam of-b && git -C a pull -q ../b main 2>&1 && grep of-b a/f");
+  ok(&dir, "perl -ni -e 'print unless /of-b/' b/f && git -C b commit -qam without");
+  checkpoint(&dir, "b");
+  takes(&dir, "a", "b");
+  assert_eq!(ok(&dir, "grep -c of-b a/f || true"), "0");
 }

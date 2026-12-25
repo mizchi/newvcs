@@ -28,7 +28,7 @@ use crate::{Id, Result, hex, unhex};
 use std::cell::RefCell;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Which state, and which time a workspace was at it: a snapshot is its own id the first time, and
 /// anything a workspace can be at more than once, or two workspaces can, has the time in it.
@@ -49,6 +49,8 @@ pub(crate) const PATHS_UP_TO: usize = 512 << 20;
 /// by the commit both have, or refused as changes that meet.
 const KEPT_OF_ONE: usize = 32;
 const KEPT: usize = 256;
+/// How long a taking may be at work where no command has a limit.
+const ONE_AT_WORK: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
 /// A state of another workspace taken in here.
 #[derive(Clone, Debug)]
@@ -143,7 +145,7 @@ pub(crate) fn noted(root: &Path, key: &Key) -> bool {
 /// Note one more, last.
 pub(crate) fn note(ws: &Workspace, event: Event) -> Result<()> {
   let mut all = events(&ws.root);
-  if all.iter().any(|e| e.key == event.key && e.into == event.into) {
+  if all.iter().any(|e| (e.key, e.into, e.at) == (event.key, event.into, event.at)) {
     return Ok(());
   }
   while all.iter().filter(|e| e.whose == event.whose).count() >= KEPT_OF_ONE {
@@ -167,9 +169,14 @@ pub(crate) fn note(ws: &Workspace, event: Event) -> Result<()> {
     }
     next += 1;
   }
+  // One of a taking that has not come to its end yet is not noted here: written a while ago at most.
+  let young = |entry: &std::fs::DirEntry| {
+    let age = entry.metadata().and_then(|meta| meta.modified()).map(|time| time.elapsed().unwrap_or_default());
+    age.is_ok_and(|age| age < crate::limits::command().unwrap_or(ONE_AT_WORK))
+  };
   let keep: HashSet<String> = led_to.iter().take(POINTS_UP_TO).map(|key| hex(key)).collect();
   for entry in std::fs::read_dir(ws.root.join(META).join("takings")).into_iter().flatten().flatten() {
-    if entry.file_name().to_str().is_some_and(|name| name.len() == 64 && !keep.contains(name)) {
+    if entry.file_name().to_str().is_some_and(|name| name.len() == 64 && !keep.contains(name)) && !young(&entry) {
       let _ = std::fs::remove_file(entry.path());
     }
   }
@@ -212,13 +219,15 @@ impl Point {
     if lines.next() != Some("nv take 2") {
       return None;
     }
-    let (tree, line, bases) = (None, Vec::new(), Vec::new());
-    let mut point = Point { tree, end: 0, line, after: None, chain: Vec::new(), bases, size: text.len(), files: HashMap::new() };
+    let (line, bases) = (Vec::new(), Vec::new());
+    let mut tree: Option<Option<Id>> = None;
+    let mut point = Point { tree: None, end: 0, line, after: None, chain: Vec::new(), bases, size: text.len(), files: HashMap::new() };
     let (mut whole, mut file): (bool, Vec<u8>) = (false, Vec::new());
     for line in lines {
       let fields: Vec<&str> = line.split(' ').collect();
       match fields[..] {
-        ["tree", id] => point.tree = id_of(id),
+        ["tree", "-"] => tree = Some(None),
+        ["tree", id] => tree = Some(Some(id_of(id)?)),
         ["end", at] => point.end = at.parse().ok()?,
         ["after", key] => point.after = Some(id_of(key)?),
         ["chain", id] => point.chain.push(id_of(id)?),
@@ -235,6 +244,8 @@ impl Point {
         _ => return None,
       }
     }
+    // One with no files and one that does not say are not the same.
+    point.tree = tree?;
     // In order, as it is searched: a file somebody else wrote may say anything.
     let sorted =
       point.bases.is_sorted_by_key(|(at, _)| *at) && point.files.values().all(|all| all.steps.is_sorted_by_key(|step| step.place));
@@ -358,7 +369,7 @@ pub(crate) fn place_of_line(at: usize) -> usize {
 }
 
 /// Whether this line of a log says a state the workspace was at.
-fn says_a_state(what: &str) -> bool {
+pub(crate) fn says_a_state(what: &str) -> bool {
   matches!(what, "snapshot" | "commit" | "restore" | "sync" | "fork")
 }
 
@@ -368,6 +379,10 @@ pub(crate) fn git_head_of(root: &Path) -> Option<crate::store::GitOid> {
   let head = read_note(&dir.join("HEAD"))?;
   let oid = match head.trim().strip_prefix("ref: ") {
     None => head.trim().to_string(),
+    // A branch of this repository by its name, and no file anywhere else.
+    Some(name) if !name.starts_with("refs/") || Path::new(name).components().any(|part| !matches!(part, Component::Normal(_))) => {
+      return None;
+    }
     Some(name) => match read_note(&dir.join(name)) {
       Some(oid) => oid.trim().to_string(),
       None => {
@@ -901,6 +916,7 @@ fn live(store: &mut Store, side: &Side, taken: Vec<Event>, private: &HashSet<Id>
 
   let mut changed: HashMap<Vec<u8>, Vec<At>> = HashMap::new();
   let mut moved: HashMap<Vec<u8>, Vec<At>> = HashMap::new();
+  let mut passed_over = HashMap::new();
   let files = |store: &mut Store, a: Option<Id>, b: Option<Id>| -> Result<Vec<crate::manifest::Change>> {
     let changes = diff_within(store, a, b, &HashSet::new(), PATHS_UP_TO)?;
     expand(store, a, &changes)
@@ -955,10 +971,18 @@ fn live(store: &mut Store, side: &Side, taken: Vec<Event>, private: &HashSet<Id>
     if let (Some(was), Some(base)) = (was, base) {
       states[at].passed = passed(store, was, base)?;
     }
+    for id in &states[at].passed {
+      for (path, _) in Commit::load(store, id)?.changes {
+        let all: &mut Vec<usize> = passed_over.entry(path).or_default();
+        if all.last() != Some(&at) {
+          all.push(at);
+        }
+      }
+    }
   }
   let at = states.iter().enumerate().map(|(at, state)| (state.key, at)).collect();
   let whose = hex(std::os::unix::ffi::OsStrExt::as_bytes(side.ws.root.as_os_str()));
-  Ok(Live { whose, states, cut: from > 0, at, events, changed, moved, view: view - from })
+  Ok(Live { whose, states, cut: from > 0, at, events, changed, moved, passed_over, view: view - from })
 }
 
 /// The versions of a file two others are merged from (`Between::at`).
@@ -1012,4 +1036,55 @@ pub(crate) fn copy_content(from: &mut Store, into: &mut Store, id: &Id, near: Op
   }
   let bytes = from.get(id)?.ok_or_else(|| format!("the content {} is missing", hex(id)))?;
   into.put(Kind::Blob, &bytes, near).map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn directory(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("nv-taken-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+  }
+
+  /// A note whose tree is not to be read is none: taken for a state of no files, everything in it was
+  /// removed there.
+  #[test]
+  fn a_point_with_no_tree_to_be_read_is_none() {
+    let root = directory("tree");
+    let key = [7; 32];
+    let write = |tree: &str| {
+      std::fs::create_dir_all(root.join(META).join("takings")).unwrap();
+      std::fs::write(point_file(&root, &key), format!("nv take 2\n{tree}end 1\nwhole\n")).unwrap();
+      Point::read(&root, &key).map(|point| point.tree)
+    };
+    let id = [9; 32];
+    assert_eq!(write(&format!("tree {}\n", hex(&id))), Some(Some(id)));
+    assert_eq!(write("tree -\n"), Some(None));
+    assert_eq!(write("tree 0123\n"), None);
+    assert_eq!(write(""), None);
+    std::fs::remove_dir_all(root).unwrap();
+  }
+
+  /// Where Git is at in another repository is a branch of it, by its name: `HEAD` leads to no file
+  /// elsewhere.
+  #[test]
+  fn a_head_that_leads_out_of_the_repository_is_not_followed() {
+    let root = directory("head");
+    std::fs::create_dir_all(root.join(".git/refs/heads")).unwrap();
+    let oid = "1234567890123456789012345678901234567890";
+    std::fs::write(root.join("outside"), oid).unwrap();
+    std::fs::write(root.join(".git/refs/heads/main"), oid).unwrap();
+    let at = |head: &str| {
+      std::fs::write(root.join(".git/HEAD"), head).unwrap();
+      git_head_of(&root).is_some()
+    };
+    assert!(at("ref: refs/heads/main\n") && at(oid));
+    for head in ["ref: ../outside\n", "ref: refs/../../outside\n", &format!("ref: {}\n", root.join("outside").display())] {
+      assert!(!at(head), "{head}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+  }
 }
