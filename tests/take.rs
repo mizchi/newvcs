@@ -1438,7 +1438,7 @@ fn what_was_copied_to_settle_and_gone_back_from_stays_with_its_writer() {
 /// and do not come back from there.
 #[test]
 fn what_its_writer_took_out_is_out_of_a_third_as_well() {
-  let dir = several_beside_git("third", &["a", "b", "c"]);
+  let dir = several_beside_git("of-a-third", &["a", "b", "c"]);
   edit(&dir, "a/f", &[(10, "ten, as a had it")]);
   ok(&dir, "echo file > a/n && $NV checkpoint a 2>&1");
   takes(&dir, "b", "a");
@@ -1597,7 +1597,7 @@ fn what_its_writer_goes_on_with_arrives_by_way_of_a_third() {
 /// change to give that other: and the change comes again.
 #[test]
 fn a_file_checked_out_again_is_neither_ones_own_nor_the_others_to_lose() {
-  let dir = several_beside_git("again", &["a", "b"]);
+  let dir = several_beside_git("checked-out-again", &["a", "b"]);
   ok(&dir, r"printf '\000\001 one' > b/bin && git -C b add bin && git -C b commit -qm bin");
   ok(&dir, "git -C a fetch -q ../b HEAD && git -C a merge -q FETCH_HEAD && $NV snapshot a");
   ok(&dir, r"printf '\000\001 two' > b/bin");
@@ -1677,4 +1677,41 @@ fn what_a_commit_of_gits_took_out_just_before_a_taking_was_its_writers() {
   checkpoint(&dir, "a");
   takes(&dir, "b", "a");
   assert_eq!(ok(&dir, "cat b/odd"), "three");
+}
+
+/// A file that cannot be removed, for its directory may not be written any more by when its turn
+/// comes, was not removed: the taking says so and is half done, and is finished once it may be.
+#[test]
+fn a_file_that_cannot_be_removed_is_not_said_to_be() {
+  let dir = several("unremovable", &["a"]);
+  ok(&dir, "mkdir a/d && echo x > a/d/x && echo y > a/d/y && $NV commit a more 2>&1 && $NV fork a b 2>&1 && rm b/d/x");
+  checkpoint(&dir, "b");
+  // Root may write anywhere.
+  if ok(&dir, "id -u") == "0" {
+    return;
+  }
+  ok(
+    &dir,
+    "(NV_PAUSE_AT=take-looked $NV take a b > said 2>&1; echo $? > code) & \
+     until [ -e a/.nv/taking ] || [ -e code ]; do sleep 0.02; done; sleep 0.5; chmod 555 a/d; wait; chmod 755 a/d",
+  );
+  let said = ok(&dir, "cat code said");
+  assert!(said.starts_with('2') && said.contains("cannot remove d/x"), "{said}");
+  ok(&dir, "$NV take a b 2>&1");
+  assert_eq!(ok(&dir, "ls a/d"), "y");
+}
+
+/// A link put in the place of an empty directory while that makes way: what is beyond it stays.
+#[test]
+fn an_empty_directory_made_a_link_as_it_makes_way_is_not_followed() {
+  let dir = several("empty-link", &["a", "b"]);
+  ok(&dir, "echo x > b/d && mkdir -p a/d/child outside/child");
+  checkpoint(&dir, "b");
+  ok(
+    &dir,
+    "(NV_PAUSE_AT=take-empty $NV take a b > said 2>&1; echo $? > code) & \
+     until ls -d a/.nv/taking > /dev/null 2>&1 || [ -e code ]; do sleep 0.02; done; sleep 0.8; mv a/d away; ln -s ../outside a/d; wait",
+  );
+  assert!(dir.join("away/child").exists(), "it was not in time: {}", ok(&dir, "cat said"));
+  assert!(dir.join("outside/child").exists(), "{}", ok(&dir, "cat said"));
 }

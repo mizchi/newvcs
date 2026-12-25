@@ -11688,7 +11688,7 @@ impl Over {
     let full = ws.root.join(to_path(path));
     placing(&ws.root, "take-placing")?;
     if entry.is_some_and(|entry| entry.mode != MODE_GITLINK) && link_on_the_way(&ws.root, path).is_none() {
-      remove_empty_below(&full);
+      remove_empty_below(&ws.root, path);
     }
     let (written, displaced) = match entry {
       Some(entry) => {
@@ -11699,6 +11699,14 @@ impl Over {
       None => {
         self.ways.forget();
         let (_, aside) = unplace_setting_aside(&ws.root, path);
+        // Still there, in a directory that may not be written, it is not one that was removed.
+        if aside.is_none() && link_on_the_way(&ws.root, path).is_none() && std::fs::symlink_metadata(&full).is_ok_and(|meta| !meta.is_dir())
+        {
+          return Err(format!(
+            "cannot remove {}: may the directory it is in be written?",
+            String::from_utf8_lossy(&crate::gitcli::quoted(path, false))
+          ));
+        }
         (Ok(None), aside.map(|aside| (full, aside)).into_iter().collect())
       }
     };
@@ -11866,13 +11874,19 @@ fn moved_past_taking(ws: &Workspace) -> bool {
   matches!((ids.next(), ids.next()), (Some(Some(target)), Some(was)) if ws.head != Some(target) && ws.head != was)
 }
 
-/// Remove a directory where it has nothing in it but directories with nothing in them.
-fn remove_empty_below(dir: &Path) {
-  if std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()) && !holds_a_file(dir) {
-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-      remove_empty_below(&entry.path());
+/// Remove a directory where it has nothing in it but directories with nothing in them. Each is
+/// removed from the directory it is in as that is held open: a link put in the place of one since
+/// is not followed.
+fn remove_empty_below(root: &Path, path: &[u8]) {
+  let dir = root.join(to_path(path));
+  if std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()) && !holds_a_file(&dir) {
+    for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+      remove_empty_below(root, &[path, b"/", entry.file_name().as_bytes()].concat());
     }
-    let _ = std::fs::remove_dir(dir);
+    crate::limits::pause_at("take-empty");
+    if let Ok(at) = under(root, path, false) {
+      let _ = remove_at(&at, true);
+    }
   }
 }
 

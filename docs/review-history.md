@@ -9391,6 +9391,10 @@ common commit instead, and refused if they meet. What lost work before:
   again, up to four times, and then says why.
 - **What a killed command had left in `.nv/writing` came into every copy,** and was said to be work
   saved there.
+- **A file that could not be removed, its directory made read-only while the taking wrote, was noted
+  as removed,** and was one put back at the next look. It is an error now, and finished later.
+- **A link put in the place of an empty directory as it made way was followed,** and empty directories
+  beyond it removed.
 - **A long chain of notes in the other's `.nv` exhausted the stack.** It is followed to a depth.
 - **A thousand states of one large file took 4.7 s with nothing new there.** See
   [Performance](performance.md).

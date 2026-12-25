@@ -262,12 +262,12 @@ impl Asked<'_> {
     let in_new: HashSet<&[u8]> = new_lines.iter().copied().collect();
     let (mut items, mut of): (Vec<Item>, Vec<(usize, usize)>) = (Vec::new(), Vec::new());
     for (n, change) in to_do.iter().enumerate() {
-      for (m, hunk) in made.iter().enumerate() {
-        let gone = |line: &usize| (change.old.0..change.old.1).contains(line);
-        let back: HashSet<&[u8]> = new_lines[change.new.0..change.new.1].iter().copied().collect();
+      let gone = |line: &usize| (change.old.0..change.old.1).contains(line);
+      let back = std::cell::LazyCell::new(|| new_lines[change.new.0..change.new.1].iter().copied().collect::<HashSet<&[u8]>>());
+      for (m, hunk) in made.iter().enumerate().filter(|(_, hunk)| meet(change.old, hunk.new)) {
         let removed = &was_lines[hunk.old.0..hunk.old.1];
         let undoes = match hunk.new.0 == hunk.new.1 {
-          true => meet(change.old, hunk.new) && removed.iter().any(|line| back.contains(line)),
+          true => removed.iter().any(|line| back.contains(line)),
           false => (hunk.new.0..hunk.new.1).any(|line| gone(&line)),
         };
         if !undoes {
