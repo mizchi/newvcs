@@ -8369,7 +8369,6 @@ fn restore_noted_as(
     }
     crate::colocated::note_restored_over(&ws.root, &wrote, back, !moved)?;
   }
-  ws.log("restore", &target)?;
   if stand_on.is_some() {
     ws.base = stand_on;
   }
@@ -8377,10 +8376,11 @@ fn restore_noted_as(
   // commit made since, or an older commit) is its files on that commit: recorded so, and the
   // workspace at that, never at the state itself (thirty-second round: at the state, the next
   // `restore pushed` set it aside again under its old id, without the commit made since).
-  ws.head = Some(match going {
+  let (stands, made) = match going {
     Going::State => on_where_it_stands(store, ws, target, author)?,
-    _ => target,
-  });
+    _ => (target, false),
+  };
+  ws.head = Some(stands);
   // A restore finished from a state it kept may write a file where the index still has one of
   // its directories as a file, or a file where it has files below: the state has neither, and
   // neither has the index (fifty-fifth round: `sub`, a file in the index and a directory of the
@@ -8426,6 +8426,14 @@ fn restore_noted_as(
     }
   }
   placed.into_index(&mut index);
+  // Said last, right before the workspace is there: another that reads the two without the lock
+  // takes a state said and not stood on, for long, as one gone back from.
+  ws.log("restore", &target)?;
+  // One made for this is logged as where a restore went, not as a state recorded: `~N` counts what
+  // was recorded, and `~0` after a restore is still what was on disk when it ran.
+  if made {
+    ws.log("restore", &stands)?;
+  }
   // On the disk before the note goes: a file system that keeps renames in no order could keep the
   // note's removal and not the workspace's file, and the files written be taken for an edit of
   // the state it stood on (`formal/crash`, the weak file system).
@@ -8473,17 +8481,19 @@ fn restore_noted_as(
 }
 
 /// The state a restore to `target` leaves the workspace at: `target` where it stands on the commit
-/// the workspace stands on, and otherwise a state of its own on that commit with `target`'s files.
+/// the workspace stands on, and otherwise a state of its own on that commit with `target`'s files,
+/// and whether that was made just now.
 /// What lies between is snapshots; the first commit met that this workspace published, synced to
 /// or was made at, and is not that commit, is one `target` stands on instead.
-fn on_where_it_stands(store: &mut Store, ws: &Workspace, target: Id, author: &str) -> Result<Id> {
-  let Some(base) = ws.base.filter(|base| *base != target) else { return Ok(target) };
+fn on_where_it_stands(store: &mut Store, ws: &Workspace, target: Id, author: &str) -> Result<(Id, bool)> {
+  crate::limits::pause_at("restore-stands");
+  let Some(base) = ws.base.filter(|base| *base != target) else { return Ok((target, false)) };
   // Usually a few snapshots on it: found so without reading the log.
   let mut at = Some(target);
   for _ in 0..64 {
     let Some(id) = at.filter(|id| Some(*id) != ws.pushed && Some(*id) != ws.start) else { break };
     if id == base {
-      return Ok(target);
+      return Ok((target, false));
     }
     at = Commit::parents_of(store, &id)?.first().copied();
   }
@@ -8494,7 +8504,7 @@ fn on_where_it_stands(store: &mut Store, ws: &Workspace, target: Id, author: &st
   for _ in 0..65536 {
     let Some(id) = at else { break };
     if id == base {
-      return Ok(target);
+      return Ok((target, false));
     }
     if Some(id) == ws.pushed || Some(id) == ws.start || published.contains(hex(&id).as_str()) {
       break;
@@ -8506,16 +8516,13 @@ fn on_where_it_stands(store: &mut Store, ws: &Workspace, target: Id, author: &st
   let (from, to) = (root_of(store, &base)?, root_of(store, &target)?);
   let changes = crate::manifest::diff_keeping(store, from, to, &whole)?;
   if changes.is_empty() {
-    return Ok(base);
+    return Ok((base, false));
   }
   let said = format!("the files of {}, gone back to on the commit the workspace stands on", &hex(&target)[..12]);
   let id = Commit { parents: vec![base], rest: rest_of(author, &said), changes }.store(store)?;
   root_of(store, &id)?;
   store.durable()?;
-  // Logged as where a restore went, not as a state recorded: `~N` counts what was recorded, and
-  // `~0` after a restore is still what was on disk when it ran.
-  ws.log("restore", &id)?;
-  Ok(id)
+  Ok((id, true))
 }
 
 /// Where a workspace stood before it last caught up with its ref: enough to

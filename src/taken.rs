@@ -49,8 +49,6 @@ pub(crate) const PATHS_UP_TO: usize = 512 << 20;
 /// by the commit both have, or refused as changes that meet.
 const KEPT_OF_ONE: usize = 32;
 const KEPT: usize = 256;
-/// How long a taking may be at work where no command has a limit.
-const ONE_AT_WORK: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
 /// A state of another workspace taken in here.
 #[derive(Clone, Debug)]
@@ -142,6 +140,18 @@ pub(crate) fn noted(root: &Path, key: &Key) -> bool {
   events(root).iter().any(|event| event.key == *key)
 }
 
+fn held(root: &Path) -> Option<std::fs::File> {
+  std::fs::File::open(root.join(META).join("takings")).ok()
+}
+
+/// Held by a taking from before it notes what it is about to bring until it has the workspace's lock
+/// again and notes that it did: nothing of the kind is let go of meanwhile. None waits for it.
+pub(crate) fn under_way(ws: &Workspace) -> Result<Option<std::fs::File>> {
+  let dir = ws.root.join(META).join("takings");
+  std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+  Ok(held(&ws.root).filter(|dir| dir.try_lock_shared().is_ok()))
+}
+
 /// Note one more, last.
 pub(crate) fn note(ws: &Workspace, event: Event) -> Result<()> {
   let mut all = events(&ws.root);
@@ -169,14 +179,12 @@ pub(crate) fn note(ws: &Workspace, event: Event) -> Result<()> {
     }
     next += 1;
   }
-  // One of a taking that has not come to its end yet is not noted here: written a while ago at most.
-  let young = |entry: &std::fs::DirEntry| {
-    let age = entry.metadata().and_then(|meta| meta.modified()).map(|time| time.elapsed().unwrap_or_default());
-    age.is_ok_and(|age| age < crate::limits::command().unwrap_or(ONE_AT_WORK))
-  };
+  // Where another taking is under way, what it noted of what it is about to bring is led to by
+  // nothing yet: all is left to the next.
+  let Some(_alone) = held(&ws.root).filter(|dir| dir.try_lock().is_ok()) else { return Ok(()) };
   let keep: HashSet<String> = led_to.iter().take(POINTS_UP_TO).map(|key| hex(key)).collect();
   for entry in std::fs::read_dir(ws.root.join(META).join("takings")).into_iter().flatten().flatten() {
-    if entry.file_name().to_str().is_some_and(|name| name.len() == 64 && !keep.contains(name)) && !young(&entry) {
+    if entry.file_name().to_str().is_some_and(|name| name.len() == 64 && !keep.contains(name)) {
       let _ = std::fs::remove_file(entry.path());
     }
   }
@@ -375,18 +383,20 @@ pub(crate) fn says_a_state(what: &str) -> bool {
 
 /// The commit a repository of Git's is at, read as somebody else's files are.
 pub(crate) fn git_head_of(root: &Path) -> Option<crate::store::GitOid> {
-  let dir = root.join(".git");
-  let head = read_note(&dir.join("HEAD"))?;
+  let dir = std::fs::canonicalize(root.join(".git")).ok()?;
+  // What a link in it leads to is read where that is in it too.
+  let read = |name: &str| read_note(&std::fs::canonicalize(dir.join(name)).ok().filter(|file| file.starts_with(&dir))?);
+  let head = read("HEAD")?;
   let oid = match head.trim().strip_prefix("ref: ") {
     None => head.trim().to_string(),
     // A branch of this repository by its name, and no file anywhere else.
     Some(name) if !name.starts_with("refs/") || Path::new(name).components().any(|part| !matches!(part, Component::Normal(_))) => {
       return None;
     }
-    Some(name) => match read_note(&dir.join(name)) {
+    Some(name) => match read(name) {
       Some(oid) => oid.trim().to_string(),
       None => {
-        let packed = read_note(&dir.join("packed-refs"))?;
+        let packed = read("packed-refs")?;
         packed.lines().find_map(|line| line.strip_suffix(name).and_then(|oid| oid.strip_suffix(' ')))?.to_string()
       }
     },
@@ -1085,6 +1095,17 @@ mod tests {
     for head in ["ref: ../outside\n", "ref: refs/../../outside\n", &format!("ref: {}\n", root.join("outside").display())] {
       assert!(!at(head), "{head}");
     }
+    // Nor does a link in place of the branch, of the directory it is in, or of `HEAD`.
+    let (git, link) = (root.join(".git"), |to: &str, from: &Path| std::os::unix::fs::symlink(to, from).unwrap());
+    std::fs::create_dir_all(root.join("heads")).unwrap();
+    std::fs::write(root.join("heads/x"), oid).unwrap();
+    link("../../../outside", &git.join("refs/heads/file"));
+    link("../../../heads", &git.join("refs/heads/dir"));
+    link("main", &git.join("refs/heads/same"));
+    assert!(!at("ref: refs/heads/file\n") && !at("ref: refs/heads/dir/x\n") && at("ref: refs/heads/same\n"));
+    std::fs::remove_file(git.join("HEAD")).unwrap();
+    link("../outside", &git.join("HEAD"));
+    assert_eq!(git_head_of(&root), None);
     std::fs::remove_dir_all(root).unwrap();
   }
 }

@@ -1855,7 +1855,9 @@ fn two_takings_at_once_keep_what_each_noted() {
   checkpoint(&dir, "b");
   ok(&dir, "touch c/f && echo x > c/x && $NV snapshot c && rm c/x");
   checkpoint(&dir, "c");
-  ok(&dir, "$NV take a b > said 2>&1 & sleep 1; $NV take a c 2>&1; wait; cat said");
+  // However long ago it was noted.
+  let old = "touch -t 200001010000 a/.nv/takings/*";
+  ok(&dir, &format!("$NV take a b > said 2>&1 & sleep 1; {old}; $NV take a c 2>&1; wait; cat said"));
   assert_eq!(line(&dir, "a/f", 5), "one");
   let noted = ok(&dir, "cut -d' ' -f2 a/.nv/taken | sort");
   assert_eq!((noted.lines().count(), noted), (2, ok(&dir, "ls a/.nv/takings | sort")));
@@ -1922,4 +1924,24 @@ fn what_was_committed_and_committed_out_again_goes_where_nv_saw_neither() {
   checkpoint(&dir, "b");
   takes(&dir, "a", "b");
   assert_eq!(ok(&dir, "grep -c of-b a/f || true"), "0");
+}
+
+/// What a restore works out before the workspace stands where it went is worked out before the log says
+/// so: one that reads the two in between, for however long that is, reads them as they were.
+#[test]
+fn a_restore_says_where_it_went_once_the_workspace_is_about_to_be_there() {
+  let dir = several("restoring", &["a"]);
+  edit(&dir, "a/f", &[(3, "three")]);
+  ok(&dir, "$NV snapshot a");
+  let before = ok(&dir, "tail -1 a/.nv/oplog | awk '{print $NF}'");
+  edit(&dir, "a/f", &[(9, "nine")]);
+  ok(&dir, "$NV commit a nine 2>&1");
+  let said = ok(
+    &dir,
+    &format!(
+      "cp a/.nv/oplog was; NV_PAUSE_AT=restore-stands $NV restore a {} > said 2>&1 & sleep 1; cmp a/.nv/oplog was && echo as it was; wait; tail -2 a/.nv/oplog",
+      before.trim()
+    ),
+  );
+  assert!(said.starts_with("as it was\n") && said.contains(" restore "), "{said}");
 }

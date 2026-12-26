@@ -131,7 +131,7 @@ pub fn take(root: &Path, other: &Path, only_try: bool, author: &str) -> Result<T
   let state = other.state;
   // What the two come to is worked out before anything is copied or run: most often nothing is
   // new there, or their changes meet, and either is said at once.
-  let (files, changes, config, key, on) = {
+  let (files, changes, config, key, on, under_way) = {
     let _held = workspace::lock(root)?;
     let (mut ws, mut store) = opened(root)?;
     // One cut short while it wrote the files here is what the other's checkpoint was already.
@@ -161,6 +161,7 @@ pub fn take(root: &Path, other: &Path, only_try: bool, author: &str) -> Result<T
     let changes = together(&ws, &mut store, files, &other, &mut reader, &mut between)?;
     store.flush()?;
     // A trial leaves nothing behind it, nor a note of what it found.
+    let under_way = if only_try { None } else { taken::under_way(&ws)? };
     if !only_try {
       between.keep_theirs(&mut reader, &mut store, &ws)?;
     }
@@ -171,10 +172,11 @@ pub fn take(root: &Path, other: &Path, only_try: bool, author: &str) -> Result<T
       if only_try || between.undone[0].is_empty() && taken::noted(root, &key) {
         return Ok(Taken::Already(state));
       }
+      drop(under_way);
       taken::note(&ws, Event { key, state, before: here, into: here, from: ws.base, on, at, whose: said_as(other.root()) })?;
       return Ok(Taken::Already(state));
     }
-    (files, changes, config, key, on)
+    (files, changes, config, key, on, under_way)
   };
   let logs = checks::logs_of_takes(root).join(std::process::id().to_string());
   let Some(run) = tried(root, files, &changes, &config, &logs, author)? else {
@@ -223,6 +225,7 @@ pub fn take(root: &Path, other: &Path, only_try: bool, author: &str) -> Result<T
     ));
   }
   crate::limits::die_at("take-written");
+  drop(under_way);
   settle_pending(&ws, &mut store)?;
   let held = if configured { checks::arrived(root) } else { None };
   Ok(Taken::Passed { state, run, files: listed, before: Some(before), held })
