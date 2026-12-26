@@ -619,7 +619,8 @@ pub fn trace_step(line: &str) {
 /// of the conditions done with its rounds and about to let go of its lock; `branch-looked`,
 /// `checkout -b`, or `checkout` of a branch only origin has, sure the branch is not there and not
 /// yet making it; `snapshot-logged`, a snapshot said in the log and not yet where the workspace is;
-/// `take-other-opened`, a taking that knows where the other is and not yet its log). Several,
+/// `take-other-opened`, a taking that knows where the other is and not yet its log;
+/// `restore-stands`, a restore that has written its files and not yet said where it went). Several,
 /// between commas, are each paused at. Nothing else reads it.
 pub fn pause_at(point: &str) {
   if std::env::var("NV_PAUSE_AT").is_ok_and(|at| at.split(',').any(|at| at == point)) {

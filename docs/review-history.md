@@ -9458,6 +9458,16 @@ them (`docs/limitations.md`); not each was followed to its end. Two are errors o
 has its model behind what was taken, and one is refused as the same lines changed in both.
 `tools/take-random.py`, 240 new seeds and some 2,900 takings, finds nothing.
 
+Read once more after it was merged, three of these held less than they said:
+
+- **What a taking under way had noted was kept for as long as the command that tidied up may run,**
+  which says nothing of the other: with a short `NV_TIMEOUT` there, or a clock set forward, it was
+  removed. A taking holds `.nv/takings` until its note is written, and nothing is removed while one does.
+- **`nv restore` said in the log where it went, and then worked out where that stands.** It is said last,
+  right before the workspace is there, so that what another reads in between is short.
+- **`HEAD` of the other's repository was held to a name in it, and a link of that name was followed
+  out of it.** What a link leads to has to be in the repository too.
+
 ## The open issues, gone through
 
 No round of review: the known problems written down as issues, taken one by one with two testers.
